@@ -33,6 +33,62 @@ $
 
 - **Why $f \in L^1(ℝ) \cap L^2(ℝ)$:** Requiring $f$ to lie in the intersection guarantees both **pointwise convergence** of the direct Lebesgue integral formula ($L^1$) and **unitary invertibility / energy conservation** ($L^2$). Notably, neither space contains the other on $ℝ$ (e.g., $(1 + |x|)^{-1} \in L^2(ℝ) \setminus L^1(ℝ)$, while $|x|^{-1/2}\mathbf{1}_{|x| \le 1} \in L^1(ℝ) \setminus L^2(ℝ)$), whereas smooth, bounded, rapidly decaying densities such as the Gaussian and Generalized Hyperbolic PDFs lie in $L^1(ℝ) \cap L^2(ℝ)$.
 
+## Operational Properties ##
+
+### Linearity ###
+
+For any complex scalars $u, v \in ℂ$ and functions $f, g \in L^1(ℝ) \cap L^2(ℝ)$:
+
+$$ℒ_M[u f + v g](t) = u ℒ_M[f](t) + v ℒ_M[g](t)$$
+
+### Composition and Invertibility ###
+
+For any two unimodular matrices $M_1, M_2 \in SL(2, ℝ)$, successive application of the Linear Canonical Transform follows the group multiplication of $SL(2, ℝ)$ (up to the metaplectic Maslov phase factor):
+
+$$ℒ_{M_2}\!\left[ℒ_{M_1}[f]\right](t) = ℒ_{M_2 M_1}[f](t), \qquad ℒ_M^{-1} = ℒ_{M^{-1}}, \quad M^{-1} = \begin{pmatrix} d & -b \\ -c & a \end{pmatrix}$$
+
+Because matrix multiplication in $SL(2, ℝ)$ is associative but generally non-commutative ($M_2 M_1 \neq M_1 M_2$), LCT composition is **associative** ($ℒ_{M_3}(ℒ_{M_2} ℒ_{M_1}) = (ℒ_{M_3} ℒ_{M_2}) ℒ_{M_1}$) but **non-commutative** unless $M_1$ and $M_2$ belong to the same one-parameter commuting subgroup (such as the Fractional Fourier rotation subgroup $SO(2)$).
+
+### Differentiation and Coordinate Multiplication ###
+
+Integrating by parts against the LCT kernel $K_M(t, x) = \frac{1}{\sqrt{2π i b}} e^{\frac{i}{2b}[a x^2 - 2 x t + d t^2]}$ and using the unimodular constraint $a d - b c = 1$ yields the dual pair of differential and coordinate-multiplication identities:
+
+- **Spatial Differentiation ($f'(x)$ and $f^{(n)}(x)$):**
+
+  $$ℒ_M[f'(x)](t) = a \frac{∂}{∂t} ℒ_M[f](t) - i c t \, ℒ_M[f](t) = \left(a \frac{∂}{∂t} - i c t\right) ℒ_M[f](t)$$
+
+  $$ℒ_M[f^{(n)}(x)](t) = \left(a \frac{∂}{∂t} - i c t\right)^n ℒ_M[f](t), \quad n \in ℕ$$
+
+- **Coordinate Multiplication ($x f(x)$):**
+
+  $$ℒ_M[x f(x)](t) = i b \frac{∂}{∂t} ℒ_M[f](t) + d t \, ℒ_M[f](t) = \left(i b \frac{∂}{∂t} + d t\right) ℒ_M[f](t)$$
+
+### Convolution ###
+
+In the LCT domain ($b \neq 0$), standard shift-invariant convolution $\int_{ℝ} f(τ) g(x - τ)\,dτ$ does not factor into a pointwise product because the quadratic chirp term $\frac{i a x^2}{2b}$ in the LCT kernel couples the integration variables via $(x - τ)^2 = x^2 - 2xτ + τ^2$.
+
+To restore factorization in the transform domain, define the **chirp-modulated functions**
+
+$$\overset{⇀}{f}(x) = f(x) e^{\frac{i a x^2}{2b}}, \qquad \overset{⇀}{g}(x) = g(x) e^{\frac{i a x^2}{2b}}$$
+
+and define the **LCT convolution operator** $*$ of $f$ and $g$ by pre-chirping the inputs, applying the classical Lebesgue convolution $\star$ on $ℝ$, and de-chirping the result with the LCT normalization constant $c_M = \frac{1}{\sqrt{2π i b}}$:
+
+$$h(x) = (f * g)(x) = \frac{1}{\sqrt{2π i b}} e^{-\frac{i a x^2}{2b}} \big(\overset{⇀}{f} \star \overset{⇀}{g}\big)(x) = \frac{1}{\sqrt{2π i b}} e^{-\frac{i a x^2}{2b}} \int_{ℝ} f(τ) e^{\frac{i a τ^2}{2b}} \, g(x - τ) e^{\frac{i a (x - τ)^2}{2b}} \, dτ$$
+
+Expanding $τ^2 + (x - τ)^2 - x^2 = -2τ(x - τ)$ gives the direct single-integral form of the LCT convolution operator $*$:
+
+$$h(x) = (f * g)(x) = \frac{1}{\sqrt{2π i b}} \int_{ℝ} f(τ)\,g(x - τ)\,e^{-\frac{i a}{b} τ (x - τ)} \, dτ$$
+
+Letting $F_M(t) = ℒ_M[f](t)$, $G_M(t) = ℒ_M[g](t)$, and $H_M(t) = ℒ_M[h](t)$, the LCT of $h = f * g$ satisfies the **LCT Convolution Theorem**:
+
+$$H_M(t) = e^{-\frac{i d t^2}{2 b}} F_M(t) G_M(t) \qquad \Longleftrightarrow \qquad e^{\frac{i d t^2}{2 b}} H_M(t) = F_M(t) G_M(t)$$
+
+#### Properties and Special Cases of the LCT Convolution Operator $*$ ####
+
+- **Commutativity, Associativity, and Distributivity:** Because the coupling phase $e^{-\frac{i a}{b} τ(x - τ)}$ is symmetric under $τ \leftrightarrow x - τ$, the operator $*$ is commutative ($f * g = g * f$), associative ($(f * g) * k = f * (g * k)$), and bilinear.
+- **Reduction to Classical Fourier Convolution ($a = 0, b = 1, c = -1, d = 0$):** When $a = 0$ and $d = 0$, the chirp factors $e^{\pm \frac{i a x^2}{2b}}$ and $e^{-\frac{i d t^2}{2b}}$ become unity ($1$), so $*$ reduces to the normalized classical convolution on $ℝ$ and $H_M(t) = F_M(t) G_M(t)$.
+- **Reduction to Fractional Fourier Convolution ($M = \begin{pmatrix} \cos θ & \sin θ \\ -\sin θ & \cos θ \end{pmatrix}$):** Substituting $\frac{a}{2b} = \frac{\cot θ}{2} = a(θ)$ and $\frac{d}{2b} = \frac{\cot θ}{2} = a(θ)$ recovers the fractional convolution theorem in [FractionalIntegralTransforms.md](FractionalIntegralTransforms.md).
+
 ## General Fractional Packet ##
 
 Consider a sequence of $n$ distinct unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(2, ℝ)$ ($\det(M_j) = a_j d_j - b_j c_j = 1$) sampled from a well-conditioned Iwasawa $KAN$ dictionary ($M_j = K(θ_j) A(s_j) N(τ_j)$ with $b_j > 0$), where $ℒ_{M_j}[f_k](x_k)$ denotes the Linear Canonical Transform associated with $M_j$ and $\mathcal{F}[f_{k-1}](x_k)$ denotes the classical Fourier transform.
@@ -50,16 +106,6 @@ $$
 \end{aligned}
 \end{cases}
 $$
-
-## Operational Properties ##
-
-### Linearity ###
-
-$ℒ_M\{u f + v g\}=u ℒ_M[f] + v ℒ_M[g]$ where $a,b \in ℂ$
-
-### Differentiation ###
-
-$ℒ_M[x f(x)](t) = a \frac{∂}{∂t}$
 
 When this system admits a least-squares solution achieving $R^2 > τ$ (with $τ = 0.95$), we define the **general fractional packet** as the tuple $\{f, M_0, \ldots, M_{n-1}, α_0, \ldots, α_{n-1}\}$.
 

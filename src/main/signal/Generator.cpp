@@ -32,8 +32,8 @@ namespace strategy {
         const auto higher_high = nearest_higher_high(bars_span_1);
         const double x_log_min = lower_low.has_value() ? lower_low->log_return : 0.0;
         const double x_log_max = higher_high.has_value() ? higher_high->log_return : 0.0;
-        const double x_min = lower_low.has_value() ? lower_low->price : 0.0;
-        const double x_max = higher_high.has_value() ? higher_high->price : 0.0;
+        double x_min = lower_low.has_value() ? lower_low->price : 0.0;
+        double x_max = higher_high.has_value() ? higher_high->price : 0.0;
         const sys_seconds timestamp = series.back().timestamp();
 
         const bool has_extremes = lower_low.has_value() && higher_high.has_value();
@@ -99,8 +99,25 @@ namespace strategy {
             } else if (acceleration < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
             }
+
+            if(direction_ != SignalDirection::IDLE) {
+                const double center = (M + last) / 2.0;
+                const double d_min = abs(M - x_min);
+                const double d_max = abs(x_max - M);
+                const double distance = (max(d_min, d_max) + ((d_min + d_max) / 2.0)) / 2.0;
+                const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
+                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (1.0 + delta_ratio) : distance);
+                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (1.0 + delta_ratio) : distance);
+                const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - last) : (last - x_min_adjusted);
+                const double sl_dist = (direction_ == SignalDirection::LONG) ? (last - x_min_adjusted) : (x_max_adjusted - last);
+                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 0.65) && ((tp_dist / last) >= 0.04);
+                direction_ = (x_min_adjusted < x_max_adjusted) && (last > x_min_adjusted && last < x_max_adjusted) && valid_rr ? direction_ : SignalDirection::IDLE;
+                x_min = x_min_adjusted;
+                x_max = x_max_adjusted;
+            }
         }
 
+        
         signals.emplace_back(Signal(timestamp, symbol, direction_, μ_, σ_, r_, window_size, 0, x_min, x_max, x_log_min, x_log_max, ν, M, δ, acceleration));
     }
 

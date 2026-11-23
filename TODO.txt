@@ -1,2 +1,3 @@
 TODO.
-- Forward Test
+- EMA 9 y 21
+- VWAP 14
