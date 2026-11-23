@@ -51,6 +51,16 @@ $$
 \end{cases}
 $$
 
+## Operational Properties ##
+
+### Linearity ###
+
+$ℒ_M\{u f + v g\}=u ℒ_M[f] + v ℒ_M[g]$ where $a,b \in ℂ$
+
+### Differentiation ###
+
+$ℒ_M[x f(x)](t) = a \frac{∂}{∂t}$
+
 When this system admits a least-squares solution achieving $R^2 > τ$ (with $τ = 0.95$), we define the **general fractional packet** as the tuple $\{f, M_0, \ldots, M_{n-1}, α_0, \ldots, α_{n-1}\}$.
 
 #### Inference at $mn + 1$ ####
