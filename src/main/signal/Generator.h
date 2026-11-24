@@ -15,8 +15,6 @@ using namespace data;
 using namespace events;
 
 namespace strategy {
-    constexpr size_t MIN_WINDOW_SIZE = 7;
-
     class Generator {
         protected:
             map<string, vector<Bar>> bars_;

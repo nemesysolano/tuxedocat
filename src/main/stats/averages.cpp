@@ -6,9 +6,12 @@
 #include <ranges>
 #include <span>
 #include "stats/differences.h"
+#include "utils/constants.h"
+
 using namespace std;
 using namespace data;
 using namespace stats;
+using namespace constants;
 
 namespace stats {
     optional<Extreme> nearest_higher_high(span<const Bar> series){
@@ -81,11 +84,41 @@ namespace stats {
         double σ = sqrt(diff_sum / (series.size()-1));
         int ν = (int)(series.size()-1);
 
-        optional<vector<double>> diff_1 = first_order_diff(series, [](const Bar & bar) {return bar.close_price();});        
-        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
-        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
-        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+        const auto [velocity, acceleration] = weighted_kinematics(
+            series,
+            [](const Bar & bar) { return bar.close_price(); }
+        );
         return LogReturnMoments(μ, σ, ν, velocity, acceleration, log_series);         
+    }
+
+    pair<double, double> weighted_kinematics(span<const double> series) {
+        const optional<vector<double>> diff_1 = first_order_diff(series);
+        if (!diff_1.has_value() || diff_1->empty()) {
+            return {0.0, 0.0};
+        }
+        const double velocity = weighted_average(diff_1.value());
+
+        const optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        if (!diff_2.has_value() || diff_2->empty()) {
+            return {velocity, 0.0};
+        }
+        const double acceleration = weighted_average(diff_2.value());
+        return {velocity, acceleration};
+    }
+
+    pair<double, double> weighted_kinematics(span<const Bar> series, function<double(const Bar&)> mapper) {
+        const optional<vector<double>> diff_1 = first_order_diff(series, std::move(mapper));
+        if (!diff_1.has_value() || diff_1->empty()) {
+            return {0.0, 0.0};
+        }
+        const double velocity = weighted_average(diff_1.value());
+
+        const optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        if (!diff_2.has_value() || diff_2->empty()) {
+            return {velocity, 0.0};
+        }
+        const double acceleration = weighted_average(diff_2.value());
+        return {velocity, acceleration};
     }
 
     expected<Moments, TuxedoError> simple_moving_moments(span<const double> series) {
@@ -106,10 +139,7 @@ namespace stats {
         }
         double σ = sqrt(diff_sum / (series.size()-1));
         int ν = (int)(series.size()-1);
-        optional<vector<double>> diff_1 = first_order_diff(series);        
-        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
-        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
-        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+        const auto [velocity, acceleration] = weighted_kinematics(series);
 
         return Moments(μ, σ, ν, velocity, acceleration);
 
@@ -133,10 +163,7 @@ namespace stats {
         const double R = abs(x_max - x_min);
         const double σ = R / d2;
         int ν = (int)(series.size()-1);
-        optional<vector<double>> diff_1 = first_order_diff(series);        
-        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
-        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
-        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+        const auto [velocity, acceleration] = weighted_kinematics(series);
 
         return Moments(μ, σ, ν, velocity, acceleration);
     }
@@ -156,10 +183,7 @@ namespace stats {
         const double μ = (x_max + x_min) / 2;
         const double σ = R / divisor;
         int ν = (int)(series.size()-1);
-        optional<vector<double>> diff_1 = first_order_diff(series);        
-        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
-        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
-        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+        const auto [velocity, acceleration] = weighted_kinematics(series);
 
         return Moments(μ, σ, ν, velocity, acceleration);
     }

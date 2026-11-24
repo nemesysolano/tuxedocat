@@ -45,7 +45,8 @@ namespace strategy {
         const double r_ = (last > 0.0 && second_to_last > 0.0) ? log(last / second_to_last) : 0.0;
         SignalDirection direction_ = SignalDirection::IDLE;
         double acceleration = 0;
-        
+        double velocity = 0;
+
         const auto log_return_result = log_return_moments(bars_span);
         const auto price_moment_result = simple_moving_moments(bars_span, [](const Bar & bar) { return bar.close_price(); });
 
@@ -53,6 +54,7 @@ namespace strategy {
             M = price_moment_result->μ;
             δ = price_moment_result->σ;
             acceleration = price_moment_result->a;
+            velocity = price_moment_result->v;
         }
 
         bool has_dist_moments = false;
@@ -82,10 +84,11 @@ namespace strategy {
             const double m2 = (δ > 0.0) ? (distributions::normal::standard_cdf((last - M) / δ) - 0.5) : 0.0;
             const double upper_bound = compare_against_extremes ? x_log_max : 0.0;
             const double lower_bound = compare_against_extremes ? x_log_min : 0.0;
+            const double momentum = velocity + acceleration * window_size;
 
-            if (acceleration > 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
+            if (momentum > 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
                 direction_ = SignalDirection::LONG;
-            } else if (acceleration < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
+            } else if (momentum < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
             }
 
