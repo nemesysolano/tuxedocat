@@ -101,16 +101,17 @@ namespace strategy {
             }
 
             if(direction_ != SignalDirection::IDLE) {
-                const double center = last; //(M + last) / 2.0;
+                const double center = last; 
                 const double d_min = abs(M - x_min);
                 const double d_max = abs(x_max - M);
                 const double distance = (d_max + d_min) / 2.0;
                 const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
-                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio) : distance);
-                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio) : distance);
-                const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - last) : (last - x_min_adjusted);
-                const double sl_dist = (direction_ == SignalDirection::LONG) ? (last - x_min_adjusted) : (x_max_adjusted - last);
-                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15); // && ((tp_dist / last) >= 0.04);
+                const double accel_ratio = (M != 0.0 ? abs(acceleration) / abs(M) : 0.0);
+                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + accel_ratio) : distance);
+                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + accel_ratio) : distance);
+                const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - center) : (center - x_min_adjusted);
+                const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
+                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15);
                 direction_ = (x_min_adjusted < x_max_adjusted) && (last > x_min_adjusted && last < x_max_adjusted) && valid_rr ? direction_ : SignalDirection::IDLE;
                 x_min = x_min_adjusted;
                 x_max = x_max_adjusted;

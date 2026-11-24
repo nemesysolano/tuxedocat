@@ -1,3 +1,5 @@
 TODO.
 - EMA 9 y 21
 - VWAP 14
+
+ Array.from(document.querySelectorAll('[data-row-key]')).map(it => it.getAttribute("data-row-key"))
