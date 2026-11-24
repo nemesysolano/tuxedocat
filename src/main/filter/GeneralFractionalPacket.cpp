@@ -512,9 +512,15 @@ namespace filter {
                 processed_signals.emplace_back(signal);
             }
 
-            r.push_back(signal.r());
-            μ.push_back(signal.μ());
-            σ.push_back(signal.σ());
+            if (isfinite(signal.r()) && isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) {
+                r.push_back(signal.r());
+                μ.push_back(signal.μ());
+                σ.push_back(signal.σ());
+            } else if (isfinite(signal.r()) && !μ.empty() && !σ.empty()) {
+                r.push_back(signal.r());
+                μ.push_back(μ.back());
+                σ.push_back(σ.back());
+            }
         }
         return processed_signals;
     }

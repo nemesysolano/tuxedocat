@@ -24,28 +24,19 @@ namespace strategy {
         }
 
         const auto & series = bars_.at(symbol);
-        const span<const Bar> bars_span_1 = span<const Bar>(series).subspan(
-            series.size() - MIN_FILTER_BARS - 1,
-            MIN_FILTER_BARS
-        );
-        const auto lower_low = nearest_lower_low(bars_span_1);
-        const auto higher_high = nearest_higher_high(bars_span_1);
+        const span<const Bar> bars_span = span<const Bar>(series).subspan(series.size() - MIN_FILTER_BARS, MIN_FILTER_BARS);
+        const auto lower_low = nearest_lower_low(bars_span);
+        const auto higher_high = nearest_higher_high(bars_span);
         const double x_log_min = lower_low.has_value() ? lower_low->log_return : 0.0;
         const double x_log_max = higher_high.has_value() ? higher_high->log_return : 0.0;
         double x_min = lower_low.has_value() ? lower_low->price : 0.0;
         double x_max = higher_high.has_value() ? higher_high->price : 0.0;
         const sys_seconds timestamp = series.back().timestamp();
-
         const bool has_extremes = lower_low.has_value() && higher_high.has_value();
         const size_t window_size = has_extremes ? max(lower_low.value().index, higher_high.value().index) : 0;
-
         auto iterator = series.rbegin();
-        const double last = (*iterator).close_price(); ++iterator;
-        const double second_to_last = (*iterator).close_price(); ++iterator;
-        const double third_to_last = (*iterator).close_price(); ++iterator;
-        const double fourth_to_last = (*iterator).close_price();
-        const double acceleration = (second_to_last - third_to_last) - (third_to_last - fourth_to_last);
-
+        const double last = series.rbegin()->close_price(); ++iterator;
+        const double second_to_last = (*iterator).close_price();;        
         double M = 0.0;
         double δ = 0.0;
         double μ_ = 0.0;
@@ -53,16 +44,15 @@ namespace strategy {
         int ν = 0;
         const double r_ = (last > 0.0 && second_to_last > 0.0) ? log(last / second_to_last) : 0.0;
         SignalDirection direction_ = SignalDirection::IDLE;
-
-        const auto log_return_result = log_return_moments(bars_span_1);
-        const auto price_moment_result = simple_moving_moments(
-            bars_span_1,
-            [](const Bar & bar) { return bar.close_price(); }
-        );
+        double acceleration = 0;
+        
+        const auto log_return_result = log_return_moments(bars_span);
+        const auto price_moment_result = simple_moving_moments(bars_span, [](const Bar & bar) { return bar.close_price(); });
 
         if (price_moment_result.has_value()) {
             M = price_moment_result->μ;
             δ = price_moment_result->σ;
+            acceleration = price_moment_result->a;
         }
 
         bool has_dist_moments = false;
@@ -86,8 +76,7 @@ namespace strategy {
             }
         }
 
-        if (has_extremes && window_size > MIN_AVERAGE_BARS &&
-            log_return_result.has_value() && price_moment_result.has_value() && has_dist_moments) {
+        if (window_size > MIN_WINDOW_SIZE && log_return_result.has_value() && price_moment_result.has_value() && has_dist_moments) {
             const double base_σ = log_return_result->σ;
             const double m1 = (base_σ > 0.0) ? (distributions::normal::standard_cdf(log_return_result->μ / base_σ) - 0.5) : 0.0;
             const double m2 = (δ > 0.0) ? (distributions::normal::standard_cdf((last - M) / δ) - 0.5) : 0.0;
@@ -100,8 +89,8 @@ namespace strategy {
                 direction_ = SignalDirection::SHORT;
             }
 
-            if(direction_ != SignalDirection::IDLE) {
-                const double center = last; 
+            if (direction_ != SignalDirection::IDLE) {
+                const double center = last;
                 const double d_min = abs(M - x_min);
                 const double d_max = abs(x_max - M);
                 const double distance = (d_max + d_min) / 2.0;
@@ -111,13 +100,12 @@ namespace strategy {
                 const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + accel_ratio) : distance);
                 const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - center) : (center - x_min_adjusted);
                 const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
-                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15);
+                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15) && ((tp_dist / last) >= 0.04);
                 direction_ = (x_min_adjusted < x_max_adjusted) && (last > x_min_adjusted && last < x_max_adjusted) && valid_rr ? direction_ : SignalDirection::IDLE;
                 x_min = x_min_adjusted;
                 x_max = x_max_adjusted;
             }
         }
-
         
         signals.emplace_back(Signal(timestamp, symbol, direction_, μ_, σ_, r_, window_size, 0, x_min, x_max, x_log_min, x_log_max, ν, M, δ, acceleration));
     }

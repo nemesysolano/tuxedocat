@@ -5,9 +5,11 @@
 #include <vector>
 #include <ranges>
 #include <span>
-
+#include "stats/differences.h"
 using namespace std;
 using namespace data;
+using namespace stats;
+
 namespace stats {
     optional<Extreme> nearest_higher_high(span<const Bar> series){
         if (series.size() < 2) {
@@ -78,7 +80,12 @@ namespace stats {
         }
         double σ = sqrt(diff_sum / (series.size()-1));
         int ν = (int)(series.size()-1);
-        return LogReturnMoments(μ, σ, ν, log_series);         
+
+        optional<vector<double>> diff_1 = first_order_diff(series, [](const Bar & bar) {return bar.close_price();});        
+        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
+        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+        return LogReturnMoments(μ, σ, ν, velocity, acceleration, log_series);         
     }
 
     expected<Moments, TuxedoError> simple_moving_moments(span<const double> series) {
@@ -88,7 +95,6 @@ namespace stats {
 
         double sum = 0;
         auto end = series.end();
-        
         for(auto iterator = series.begin(); iterator != end; iterator++) {
             sum += *iterator;
         }
@@ -100,7 +106,12 @@ namespace stats {
         }
         double σ = sqrt(diff_sum / (series.size()-1));
         int ν = (int)(series.size()-1);
-        return Moments(μ, σ, ν);
+        optional<vector<double>> diff_1 = first_order_diff(series);        
+        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
+        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+
+        return Moments(μ, σ, ν, velocity, acceleration);
 
     }
 
@@ -122,7 +133,12 @@ namespace stats {
         const double R = abs(x_max - x_min);
         const double σ = R / d2;
         int ν = (int)(series.size()-1);
-        return Moments(μ, σ, ν);
+        optional<vector<double>> diff_1 = first_order_diff(series);        
+        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
+        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+
+        return Moments(μ, σ, ν, velocity, acceleration);
     }
 
     expected<Moments, TuxedoError> log_variance_moments(double x_min, double x_max, span<const double> series) {
@@ -140,6 +156,11 @@ namespace stats {
         const double μ = (x_max + x_min) / 2;
         const double σ = R / divisor;
         int ν = (int)(series.size()-1);
-        return Moments(μ, σ, ν);
+        optional<vector<double>> diff_1 = first_order_diff(series);        
+        double velocity = stats::sum(diff_1.value()) / diff_1.value().size();
+        optional<vector<double>> diff_2 = first_order_diff(diff_1.value());
+        double acceleration = stats::sum(diff_2.value()) / diff_2.value().size();    
+
+        return Moments(μ, σ, ν, velocity, acceleration);
     }
 }
