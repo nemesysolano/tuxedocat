@@ -85,10 +85,11 @@ namespace strategy {
             const double upper_bound = compare_against_extremes ? x_log_max : 0.0;
             const double lower_bound = compare_against_extremes ? x_log_min : 0.0;
             const double momentum = velocity + acceleration * window_size;
+            const double position = last + velocity * window_size + (acceleration * window_size) / 2;
 
-            if (momentum > 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
+            if (position > x_max && momentum > 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
                 direction_ = SignalDirection::LONG;
-            } else if (momentum < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
+            } else if (position < x_min  && momentum < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
             }
 
@@ -98,9 +99,10 @@ namespace strategy {
                 const double d_max = abs(x_max - M);
                 const double distance = (d_max + d_min) / 2.0;
                 const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
-                const double accel_ratio = (M != 0.0 ? abs(acceleration) / abs(M) : 0.0);
-                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + accel_ratio) : distance);
-                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + accel_ratio) : distance);
+                const double acceleration_ratio = (M != 0.0 ? abs(acceleration) / abs(M) : 0.0);
+                const double velocity_ratio = (M != 0.0 ? (abs(velocity) * window_size) / abs(M) : 0.0);
+                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
+                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
                 const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - center) : (center - x_min_adjusted);
                 const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
                 const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15) && ((tp_dist / last) >= 0.04);

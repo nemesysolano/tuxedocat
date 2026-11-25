@@ -13,6 +13,10 @@ PLAY_LOG_VARIANCE_GENERATOR = "log-variance"
 
 PLAY_GAUSSIAN_FRACTIONAL_FILTER = "gaussian-fractional"
 PLAY_HYPERBOLIC_FRACTIONAL_FILTER = "hyperbolic-fractional"
+PLAY_GAUSSIAN_GENERAL_FILTER = "gaussian-general"
+PLAY_HYPERBOLIC_GENERAL_FILTER = "hyperbolic-general"
+
+INITIAL_CAPITAL = 10000.0
 
 GENERATOR_NAMES = (
     PLAY_NORMALIZED_Z_GENERATOR,
@@ -23,7 +27,65 @@ GENERATOR_NAMES = (
 FILTER_NAMES = (
     PLAY_GAUSSIAN_FRACTIONAL_FILTER,
     PLAY_HYPERBOLIC_FRACTIONAL_FILTER,
+    PLAY_GAUSSIAN_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_GENERAL_FILTER,
 )
+
+
+def _parse_currency_or_float(value, default=np.nan) -> float:
+    if pd.isna(value):
+        return default
+    try:
+        cleaned = str(value).replace("$", "").replace(",", "").replace("%", "").strip()
+        return float(cleaned) if cleaned else default
+    except (ValueError, TypeError):
+        return default
+
+
+def extract_symbol_metrics_after_fees(row, col_map, initial_capital: float = INITIAL_CAPITAL):
+    """
+    Extract (is_profitable_after_fees, profit_factor, net_pnl_after_fees) from an ensemble.csv row.
+    In ensemble.py, each trade updates capital via:
+        net_pnl = gross_pnl - total_fees
+        capital += net_pnl
+    so Final Capital ($) - INITIAL_CAPITAL already represents Net P/L after Total Fees ($).
+    """
+    fc_col = col_map.get("final capital ($)") or col_map.get("final capital")
+    ret_col = col_map.get("return (%)") or col_map.get("return")
+    fees_col = col_map.get("total fees ($)") or col_map.get("total fees")
+    pf_col = col_map.get("profit factor")
+
+    total_fees = _parse_currency_or_float(row[fees_col], default=0.0) if fees_col else 0.0
+    if not np.isfinite(total_fees) or total_fees < 0.0:
+        total_fees = 0.0
+
+    profit_factor = _parse_currency_or_float(row[pf_col], default=np.nan) if pf_col else np.nan
+
+    net_pnl_after_fees = np.nan
+    if fc_col is not None:
+        final_capital = _parse_currency_or_float(row[fc_col])
+        if np.isfinite(final_capital):
+            net_pnl_after_fees = final_capital - initial_capital
+
+    if not np.isfinite(net_pnl_after_fees) and ret_col is not None:
+        return_pct = _parse_currency_or_float(row[ret_col])
+        if np.isfinite(return_pct):
+            net_pnl_after_fees = (return_pct / 100.0) * initial_capital
+
+    if np.isfinite(net_pnl_after_fees):
+        gross_pnl = net_pnl_after_fees + total_fees
+        is_profitable = (gross_pnl - total_fees) > 0.0
+        return is_profitable, round(float(profit_factor), 2) if np.isfinite(profit_factor) else np.nan, round(float(net_pnl_after_fees), 2)
+
+    if np.isfinite(profit_factor):
+        return profit_factor > 1.0, round(float(profit_factor), 2), np.nan
+
+    return True, np.nan, np.nan
+
+
+def is_symbol_profitable_after_fees(row, col_map, initial_capital: float = INITIAL_CAPITAL) -> bool:
+    is_profitable, _, _ = extract_symbol_metrics_after_fees(row, col_map, initial_capital)
+    return is_profitable
 
 
 def resolve_input_dir(candidate_dir=None, ensemble_output_path=None) -> Path:
@@ -81,11 +143,15 @@ def _evaluate_hit_window(sig, target_low, target_high, open_arr, high_arr, low_a
 
 def evaluate_symbol_task(task_args):
     """
-    Evaluates signal accuracy for a single symbol using its Best (Generator, Filter) CSV file,
+    Evaluates signal summary for a single symbol using its Best (Generator, Filter) CSV file,
     and optionally writes the selected signal CSV file to output_dir.
-    task_args: (symbol, best_gen, best_fil, csv_path[, output_dir_path])
+    task_args: (symbol, best_gen, best_fil, csv_path[, output_dir_path[, profit_factor, net_pnl]])
     """
-    if len(task_args) == 5:
+    profit_factor = np.nan
+    net_pnl = np.nan
+    if len(task_args) == 7:
+        symbol, best_gen, best_fil, csv_path, output_dir_path, profit_factor, net_pnl = task_args
+    elif len(task_args) == 5:
         symbol, best_gen, best_fil, csv_path, output_dir_path = task_args
     else:
         symbol, best_gen, best_fil, csv_path = task_args
@@ -133,12 +199,6 @@ def evaluate_symbol_task(task_args):
     x_maxs = df['x_max'].values
 
     evaluations = 0
-    hits = 0
-    misses = 0
-    long_hits = 0
-    short_hits = 0
-    direction_evaluations = 0
-    direction_hits = 0
 
     latest_sig_idx = None
     latest_w = 0
@@ -162,13 +222,6 @@ def evaluate_symbol_task(task_args):
 
         if t + 1 >= n_bars:
             continue
-
-        open_t1 = open_arr[t + 1]
-        close_t1 = close_arr[t + 1]
-        if pd.notna(open_t1) and pd.notna(close_t1):
-            direction_evaluations += 1
-            if (sig_dir == 1 and close_t1 > open_t1) or (sig_dir == -1 and close_t1 < open_t1):
-                direction_hits += 1
 
         w = windows[t]
         if pd.isna(w) or w <= 0:
@@ -194,20 +247,6 @@ def evaluate_symbol_task(task_args):
             continue
 
         evaluations += 1
-        if win:
-            hits += 1
-            if sig_dir == 1:
-                long_hits += 1
-            else:
-                short_hits += 1
-        else:
-            misses += 1
-
-    hit_accuracy = (hits / evaluations) * 100.0 if evaluations > 0 else 0.0
-    direction_accuracy = (
-        (direction_hits / direction_evaluations) * 100.0 if direction_evaluations > 0 else 0.0
-    )
-    avg_accuracy = (hit_accuracy + direction_accuracy) / 2.0
 
     # Determine if the latest signal is still valid/tradable within [x_min, x_max]
     is_tradable = False
@@ -227,14 +266,8 @@ def evaluate_symbol_task(task_args):
         'Best Generator': best_gen,
         'Best Filter': best_fil,
         'Evaluations': evaluations,
-        'Hit Count': hits,
-        'Long Hits': long_hits,
-        'Short Hits': short_hits,
-        'Misses': misses,
-        'Hit Accuracy (%)': round(hit_accuracy, 2),
-        'Direction Count': direction_hits,
-        'Direction Accuracy (%)': round(direction_accuracy, 2),
-        'Avg Accuracy (%)': round(avg_accuracy, 2),
+        'Profit Factor': round(float(profit_factor), 2) if pd.notna(profit_factor) else np.nan,
+        'Net P/L': round(float(net_pnl), 2) if pd.notna(net_pnl) else np.nan,
         'timestamp': latest_timestamp,
         'direction': latest_direction,
         'x_min': latest_x_min,
@@ -248,7 +281,7 @@ def process_signal_accuracy(
     input_dir=None,
     output_dir=None,
     workers=None,
-    sort="hit-accuracy",
+    sort="net-pl",
     sort_order="desc",
 ):
     ensemble_output_path = Path(ensemble_output)
@@ -279,18 +312,35 @@ def process_signal_accuracy(
         output_dir_path.mkdir(parents=True, exist_ok=True)
 
     tasks = []
+    excluded_unprofitable = 0
     for _, row in df_ensemble.iterrows():
         sym = str(row[sym_col]).strip()
         gen = str(row[gen_col]).strip()
         fil = str(row[fil_col]).strip()
         if not sym or gen.lower() in ("n/a", "nan", "") or fil.lower() in ("n/a", "nan", ""):
             continue
+        is_profitable, profit_factor, net_pnl = extract_symbol_metrics_after_fees(row, col_map)
+        if not is_profitable:
+            excluded_unprofitable += 1
+            if output_dir_path is not None:
+                stale_csv = output_dir_path / f"{sym}.csv"
+                if stale_csv.is_file():
+                    try:
+                        stale_csv.unlink()
+                    except OSError:
+                        pass
+            continue
         csv_path = resolved_input_dir / gen / fil / f"{sym}.csv"
-        tasks.append((sym, gen, fil, csv_path, output_dir_path))
+        tasks.append((sym, gen, fil, csv_path, output_dir_path, profit_factor, net_pnl))
 
     n_workers = int(workers) if workers and workers > 0 else cpu_count()
+    if excluded_unprofitable > 0:
+        print(
+            f"Excluded {excluded_unprofitable} unprofitable symbol(s) after fees "
+            f"(kept {len(tasks)}/{len(tasks) + excluded_unprofitable} profitable symbols)."
+        )
     print(
-        f"Evaluating signal accuracy for {len(tasks)} symbols from '{ensemble_output}' "
+        f"Evaluating signal accuracy for {len(tasks)} profitable symbols from '{ensemble_output}' "
         f"using {n_workers} CPU cores..."
     )
 
@@ -320,47 +370,26 @@ def process_signal_accuracy(
 
     # Sort results according to --sort and --sort-order
     sort_col_map = {
-        "hit-rate": "Hit Accuracy (%)",
-        "hit-accuracy": "Hit Accuracy (%)",
-        "direction-accuracy": "Direction Accuracy (%)",
-        "avg-accuracy": "Avg Accuracy (%)",
+        "net-pl": "Net P/L",
+        "pl": "Net P/L",
+        "profit-factor": "Profit Factor",
         "timestamp": "timestamp",
     }
-    sort_col = sort_col_map.get(sort, "Hit Accuracy (%)")
+    sort_col = sort_col_map.get(sort, "Net P/L")
     is_ascending = (str(sort_order).strip().lower() == "asc")
     if sort_col == "timestamp":
         df_results["_ts_sort"] = pd.to_datetime(df_results["timestamp"], errors="coerce")
         df_results = df_results.sort_values(
-            by=["_ts_sort", "Avg Accuracy (%)"],
-            ascending=[is_ascending, False],
-            na_position="last",
-        ).drop(columns=["_ts_sort"]).reset_index(drop=True)
-    elif sort_col == "Avg Accuracy (%)":
-        df_results["_ts_sort"] = pd.to_datetime(df_results["timestamp"], errors="coerce")
-        df_results = df_results.sort_values(
-            by=["Avg Accuracy (%)", "_ts_sort"],
+            by=["_ts_sort", "Net P/L"],
             ascending=[is_ascending, False],
             na_position="last",
         ).drop(columns=["_ts_sort"]).reset_index(drop=True)
     else:
         df_results = df_results.sort_values(
-            by=[sort_col, "Evaluations"],
-            ascending=[is_ascending, False],
+            by=[sort_col],
+            ascending=[is_ascending],
             na_position="last",
         ).reset_index(drop=True)
-
-    # Ensure the selected --sort column is placed to the left of the other non-selected column
-    selected_col = sort_col
-    unselected_col = "Avg Accuracy (%)" if sort_col == "timestamp" else "timestamp"
-    cols = list(df_results.columns)
-    if selected_col in cols and unselected_col in cols:
-        sel_idx = cols.index(selected_col)
-        unsel_idx = cols.index(unselected_col)
-        if sel_idx > unsel_idx:
-            cols.remove(selected_col)
-            new_unsel_idx = cols.index(unselected_col)
-            cols.insert(new_unsel_idx, selected_col)
-            df_results = df_results[cols]
 
     df_results.to_csv(output_path, index=False)
 
@@ -406,9 +435,9 @@ def parse_args():
     )
     parser.add_argument(
         "--sort",
-        choices=["hit-accuracy", "direction-accuracy", "avg-accuracy", "hit-rate", "timestamp"],
-        default="hit-accuracy",
-        help="Field to sort results by ('hit-accuracy', 'direction-accuracy', 'avg-accuracy', 'hit-rate', or 'timestamp', default: hit-accuracy).",
+        choices=["net-pl", "pl", "profit-factor", "timestamp"],
+        default="net-pl",
+        help="Field to sort results by ('net-pl'/'pl', 'profit-factor', or 'timestamp', default: net-pl).",
     )
     parser.add_argument(
         "--sort-order",
@@ -419,7 +448,7 @@ def parse_args():
     return parser.parse_args()
 
 
-if __name__ == '__main__': # python3 toolchain/signal-accuracy.py documents/ensemble.csv results/ensemble documents/signal-accuracy.csv results/signals --sort hit-accuracy --sort-order desc
+if __name__ == '__main__': # python3 toolchain/signal-accuracy.py documents/ensemble.csv results/ensemble documents/signal-accuracy.csv results/signals --sort net-pl --sort-order desc
     args = parse_args()
     process_signal_accuracy(
         ensemble_output=args.ensemble_output,
