@@ -91,6 +91,10 @@ namespace strategy {
                 direction_ = SignalDirection::LONG;
             } else if (position < x_min  && momentum < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
+            } else if (momentum < 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
+                 direction_ = SignalDirection::SHORT;
+            } else if (momentum > 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
+                direction_ = SignalDirection::LONG;
             }
 
             if (direction_ != SignalDirection::IDLE) {
@@ -99,7 +103,7 @@ namespace strategy {
                 const double d_max = abs(x_max - M);
                 const double distance = (d_max + d_min) / 2.0;
                 const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
-                const double acceleration_ratio = (M != 0.0 ? abs(acceleration) / abs(M) : 0.0);
+                const double acceleration_ratio = (M != 0.0 ? (abs(acceleration) * window_size) / (2*abs(M)) : 0.0);
                 const double velocity_ratio = (M != 0.0 ? (abs(velocity) * window_size) / abs(M) : 0.0);
                 const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
                 const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
