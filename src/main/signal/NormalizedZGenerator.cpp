@@ -20,6 +20,6 @@ namespace strategy {
     }
 
     void NormalizedZGenerator::add_signal(const string & symbol, vector<Signal> & signals){
-        emit_signal(symbol, signals, {}, true);
+        emit_signal(symbol, signals);
     }
 }

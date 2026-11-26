@@ -39,8 +39,7 @@ namespace strategy {
             [](double x_log_min, double x_log_max, const LogReturnMoments & log_moments) -> optional<Moments> {
                 const auto result = log_variance_moments(x_log_min, x_log_max, log_moments.log_returns);
                 return result.has_value() ? optional<Moments>(result.value()) : nullopt;
-            },
-            false
+            }
         );
     }
 

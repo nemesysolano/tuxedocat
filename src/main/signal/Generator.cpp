@@ -16,8 +16,7 @@ namespace strategy {
     void Generator::emit_signal(
         const string & symbol,
         vector<Signal> & signals,
-        const MomentsTransform & transform_moments,
-        bool compare_against_extremes
+        const MomentsTransform & transform_moments
     ) {
         if (!bars_.contains(symbol) || bars_.at(symbol).size() <= MIN_FILTER_BARS) {
             return;
@@ -82,18 +81,16 @@ namespace strategy {
             const double base_σ = log_return_result->σ;
             const double m1 = (base_σ > 0.0) ? (distributions::normal::standard_cdf(log_return_result->μ / base_σ) - 0.5) : 0.0;
             const double m2 = (δ > 0.0) ? (distributions::normal::standard_cdf((last - M) / δ) - 0.5) : 0.0;
-            const double upper_bound = compare_against_extremes ? x_log_max : 0.0;
-            const double lower_bound = compare_against_extremes ? x_log_min : 0.0;
             const double momentum = velocity + acceleration * window_size;
             const double position = last + velocity * window_size + (acceleration * window_size) / 2;
 
-            if (position > x_max && momentum > 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
+            if (position > x_max && momentum > 0 && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
                 direction_ = SignalDirection::LONG;
-            } else if (position < x_min  && momentum < 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
+            } else if (position < x_min && momentum < 0 && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
-            } else if (momentum < 0 && (μ_ + σ_) > upper_bound && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
-                 direction_ = SignalDirection::SHORT;
-            } else if (momentum > 0 && (μ_ - σ_) < lower_bound && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
+            } else if (momentum < 0 && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
+                direction_ = SignalDirection::SHORT;
+            } else if (momentum > 0 && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::LONG;
             }
 

@@ -29,8 +29,7 @@ namespace strategy {
             void emit_signal(
                 const string & symbol,
                 vector<Signal> & signals,
-                const MomentsTransform & transform_moments,
-                bool compare_against_extremes
+                const MomentsTransform & transform_moments = {}
             );
         public:
             Generator(): bars_({}){};

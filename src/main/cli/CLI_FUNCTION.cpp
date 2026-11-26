@@ -7,6 +7,8 @@
 #include "signal/EstimatedDevGenerator.h"
 #include "signal/LogVarianceGenerator.h"
 #include "filter/GeneralFractionalPacket.h"
+#include "filter/Baseline.h"
+
 using namespace std;
 using namespace dataframe;
 using namespace feed;
@@ -18,13 +20,14 @@ namespace cli {
     const string PLAY_ESTIMATED_STDEV_STRATEGY("estimated-stdev");
     const string PLAY_LOG_VARIANCE_STRATEGY("log-variance");
 
+    const string PLAY_BASELINE_FILTER("baseline");
     const string PLAY_GAUSSIAN_FRACTIONAL_FILTER("gaussian-fractional"); //
     const string PLAY_HYPERBOLIC_FRACTIONAL_FILTER("hyperbolic-fractional"); //     
     const string PLAY_GAUSSIAN_GENERAL_FILTER("gaussian-general"); //
     const string PLAY_HYPERBOLIC_GENERAL_FILTER("hyperbolic-general"); // 
 
     const set<string> generator_names({PLAY_SMALL_CAPS_STRATEGY, PLAY_ESTIMATED_STDEV_STRATEGY, PLAY_LOG_VARIANCE_STRATEGY});
-    const set<string> filter_names({PLAY_GAUSSIAN_FRACTIONAL_FILTER, PLAY_HYPERBOLIC_FRACTIONAL_FILTER, PLAY_GAUSSIAN_GENERAL_FILTER, PLAY_HYPERBOLIC_GENERAL_FILTER});
+    const set<string> filter_names({PLAY_BASELINE_FILTER, PLAY_GAUSSIAN_FRACTIONAL_FILTER, PLAY_HYPERBOLIC_FRACTIONAL_FILTER, PLAY_GAUSSIAN_GENERAL_FILTER, PLAY_HYPERBOLIC_GENERAL_FILTER});
     
     journal_map create_journal_map(const vector<Signal> & signals, const DataFrameFeed & dataframe_feed) {
         journal_map journal;
@@ -75,7 +78,9 @@ namespace cli {
     }
 
     unique_ptr<Filter> filter_factory(const string & name){
-        if(name == PLAY_GAUSSIAN_FRACTIONAL_FILTER) {
+        if(name == PLAY_BASELINE_FILTER) {
+            return make_unique<Baseline>();
+        } else if(name == PLAY_GAUSSIAN_FRACTIONAL_FILTER) {
             return make_unique<GuassianFractionalPacket>();
         } else if (name == PLAY_HYPERBOLIC_FRACTIONAL_FILTER) {
             return make_unique<HyperbolicFractionalPacket>();
