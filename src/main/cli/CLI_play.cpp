@@ -66,7 +66,7 @@ namespace cli {
 
         // Output `journal` into standard output as json format.
         
-        output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,window_size,r,x_min,x_max,acceleration" << endl;
+        output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,reason,window_size,r,x_min,x_max,acceleration" << endl;
         for (const auto & [symbol, entries] : journal) {
             bool first = true;
             for(const auto & [timestamp, pair]: entries) {
@@ -76,7 +76,7 @@ namespace cli {
                 }
 
                 output << format(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     pair.first.symbol(),
                     pair.first.timestamp(),
                     pair.first.open_price(),
@@ -89,6 +89,7 @@ namespace cli {
                     pair.second.M(),
                     pair.second.δ(),
                     to_underlying(pair.second.direction()),
+                    (const string &)pair.second.reason(),
                     pair.second.window_size(),
                     pair.second.r(),
                     pair.second.x_min(),

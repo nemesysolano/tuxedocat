@@ -21,6 +21,30 @@ PLAY_BASELINE_FILTER = "baseline"
 
 INITIAL_CAPITAL = 10000.0
 
+# Kinematic & 3-Stage REVERSAL Probe Constants (aligned with toolchain/ensemble.py)
+KINEMATIC_FILTER_BARS = 60
+REVERSAL_MAX_OVERSHOOT_SL_RATIO = 0.50
+REVERSAL_SL_CUSHION_FRAC = 0.50
+REVERSAL_PULLBACK_LIMIT_FRAC = 0.35
+
+_VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
+_VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
+
+
+def compute_weighted_velocity_series(closes: np.ndarray) -> np.ndarray:
+    """
+    Exact vectorized counterpart of C++ stats::weighted_kinematics velocity over trailing
+    KINEMATIC_FILTER_BARS closes (linearly weighted average of the 59 first-order close differences).
+    """
+    n = len(closes)
+    vel = np.zeros(n, dtype=float)
+    if n < KINEMATIC_FILTER_BARS:
+        return vel
+    diffs = np.diff(closes)
+    conv = np.convolve(diffs, _VELOCITY_WEIGHTS[::-1], mode="valid") / _VELOCITY_WEIGHT_SUM
+    vel[KINEMATIC_FILTER_BARS - 1:] = conv
+    return vel
+
 GENERATOR_NAMES = (
     PLAY_NORMALIZED_Z_GENERATOR,
     PLAY_ESTIMATED_STDEV_GENERATOR,
@@ -123,7 +147,10 @@ def resolve_input_dir(candidate_dir=None, ensemble_output_path=None) -> Path:
 
 
 def _evaluate_hit_window(sig, target_low, target_high, open_arr, high_arr, low_arr, t, end_idx):
-    """Return (hit, stopped) over [t + 1, end_idx): hit target bound strictly before opposite bound."""
+    """
+    Return (hit, stopped, resolve_idx) over [t + 1, end_idx):
+    hit target bound strictly before opposite bound.
+    """
     sign = 1.0 if sig == 1 else -1.0
     fav_bound = sign * (target_high if sig == 1 else target_low)
     adv_bound = sign * (target_low if sig == 1 else target_high)
@@ -133,18 +160,18 @@ def _evaluate_hit_window(sig, target_low, target_high, open_arr, high_arr, low_a
     for k in range(t + 1, end_idx):
         ok = open_arr[k]
         if pd.isna(ok):
-            return False, True
+            return False, True, k
         if sign * ok <= adv_bound:
-            return False, True
+            return False, True, k
         if sign * ok >= fav_bound:
-            return True, False
+            return True, False, k
         ak = adv_arr[k]
         if pd.notna(ak) and sign * ak <= adv_bound:
-            return False, True
+            return False, True, k
         fk = fav_arr[k]
         if pd.notna(fk) and sign * fk >= fav_bound:
-            return True, False
-    return False, False
+            return True, False, k
+    return False, False, end_idx - 1
 
 
 def evaluate_symbol_task(task_args):
@@ -198,20 +225,30 @@ def evaluate_symbol_task(task_args):
     open_arr = df['open'].values if 'open' in df.columns else df['close'].values
     high_arr = df['high'].values if 'high' in df.columns else df['close'].values
     low_arr = df['low'].values if 'low' in df.columns else df['close'].values
-    close_arr = df['close'].values
+    close_arr = df['close'].astype(float).values
+    vel_arr = compute_weighted_velocity_series(close_arr)
+    acc_arr = df['acceleration'].astype(float).values if 'acceleration' in df.columns else np.zeros(n_bars, dtype=float)
     signals = df['signal'].values
+    reasons = df['reason'].values if 'reason' in df.columns else None
     windows = df['window_size'].values
     x_mins = df['x_min'].values
     x_maxs = df['x_max'].values
 
     evaluations = 0
+    sl_count = 0
+    sl_whipsaw_to_tp = 0
+    win_mae_ratios = []
 
     latest_sig_idx = None
     latest_w = 0
     latest_timestamp = None
     latest_direction = None
+    latest_reason = "NONE"
     latest_x_min = np.nan
     latest_x_max = np.nan
+    latest_tau_bars = 0.0
+    latest_pullback_limit = np.nan
+    latest_sl_cushioned = np.nan
 
     for t in range(n_bars):
         sig = signals[t]
@@ -223,8 +260,54 @@ def evaluate_symbol_task(task_args):
         latest_w = int(windows[t]) if pd.notna(windows[t]) and windows[t] > 0 else 0
         latest_timestamp = str(df.at[t, 'timestamp'])
         latest_direction = sig_dir
-        latest_x_min = round(float(x_mins[t]), 4) if pd.notna(x_mins[t]) else np.nan
-        latest_x_max = round(float(x_maxs[t]), 4) if pd.notna(x_maxs[t]) else np.nan
+
+        v_t = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
+        a_t = float(acc_arr[t]) if np.isfinite(acc_arr[t]) else 0.0
+        if reasons is not None and pd.notna(reasons[t]) and str(reasons[t]).strip() != "":
+            raw_reason = str(reasons[t]).strip().upper()
+            latest_reason = raw_reason if raw_reason != "NONE" else (
+                "REVERSAL" if (sig_dir * v_t < 0.0 and sig_dir * a_t > 0.0) else "CONTINUATION"
+            )
+        else:
+            latest_reason = "REVERSAL" if (sig_dir * v_t < 0.0 and sig_dir * a_t > 0.0) else "CONTINUATION"
+
+        raw_xmin_t = float(x_mins[t]) if pd.notna(x_mins[t]) else np.nan
+        raw_xmax_t = float(x_maxs[t]) if pd.notna(x_maxs[t]) else np.nan
+        latest_x_min = round(raw_xmin_t, 4) if np.isfinite(raw_xmin_t) else np.nan
+        latest_x_max = round(raw_xmax_t, 4) if np.isfinite(raw_xmax_t) else np.nan
+
+        sig_close = float(close_arr[t]) if np.isfinite(close_arr[t]) else np.nan
+        raw_sl_t = raw_xmin_t if sig_dir == 1 else raw_xmax_t
+        tau_star = 0.0
+        overshoot_c = 0.0
+        if (
+            latest_reason == "REVERSAL"
+            and np.isfinite(sig_close)
+            and np.isfinite(raw_sl_t)
+            and (sig_dir * v_t < 0.0)
+            and (sig_dir * a_t > 0.0)
+            and abs(a_t) > 1e-12
+        ):
+            base_sl_dist = abs(sig_close - raw_sl_t)
+            tau_star = abs(v_t) / abs(a_t)
+            raw_overshoot = (v_t * v_t) / (2.0 * abs(a_t))
+            overshoot_c = min(raw_overshoot, REVERSAL_MAX_OVERSHOOT_SL_RATIO * base_sl_dist)
+
+        latest_tau_bars = round(float(tau_star), 2)
+        if np.isfinite(raw_sl_t):
+            sl_cush = raw_sl_t - sig_dir * (REVERSAL_SL_CUSHION_FRAC * overshoot_c)
+            latest_sl_cushioned = round(float(sl_cush), 4)
+        else:
+            latest_sl_cushioned = np.nan
+
+        if np.isfinite(sig_close):
+            pb_lim = sig_close - sig_dir * (REVERSAL_PULLBACK_LIMIT_FRAC * overshoot_c)
+            if np.isfinite(latest_sl_cushioned):
+                if (sig_dir == 1 and pb_lim <= latest_sl_cushioned) or (sig_dir == -1 and pb_lim >= latest_sl_cushioned):
+                    pb_lim = sig_close
+            latest_pullback_limit = round(float(pb_lim), 4)
+        else:
+            latest_pullback_limit = np.nan
 
         if t + 1 >= n_bars:
             continue
@@ -244,7 +327,7 @@ def evaluate_symbol_task(task_args):
         if end_idx <= t + 1:
             continue
 
-        win, stopped = _evaluate_hit_window(
+        win, stopped, resolve_idx = _evaluate_hit_window(
             sig_dir, target_low, target_high, open_arr, high_arr, low_arr, t, end_idx
         )
 
@@ -254,8 +337,29 @@ def evaluate_symbol_task(task_args):
 
         evaluations += 1
 
-    # Determine if the latest signal is still valid/tradable within [x_min, x_max]
+        if win and np.isfinite(sig_close):
+            sl_dist_hist = (sig_close - float(target_low)) if sig_dir == 1 else (float(target_high) - sig_close)
+            if sl_dist_hist > 0.0:
+                if sig_dir == 1:
+                    min_low = float(np.nanmin(low_arr[t + 1 : resolve_idx + 1]))
+                    adv_exc = max(0.0, sig_close - min_low) if np.isfinite(min_low) else 0.0
+                else:
+                    max_high = float(np.nanmax(high_arr[t + 1 : resolve_idx + 1]))
+                    adv_exc = max(0.0, max_high - sig_close) if np.isfinite(max_high) else 0.0
+                win_mae_ratios.append(min(1.0, adv_exc / sl_dist_hist))
+        elif stopped:
+            sl_count += 1
+            for k in range(resolve_idx + 1, end_idx):
+                if sig_dir == 1 and pd.notna(high_arr[k]) and float(high_arr[k]) >= float(target_high):
+                    sl_whipsaw_to_tp += 1
+                    break
+                if sig_dir == -1 and pd.notna(low_arr[k]) and float(low_arr[k]) <= float(target_low):
+                    sl_whipsaw_to_tp += 1
+                    break
+
+    # Determine if the latest signal is still valid/tradable within active cushioned bounds
     is_tradable = False
+    latest_close_val = round(float(close_arr[-1]), 4) if n_bars > 0 and np.isfinite(close_arr[-1]) else np.nan
     if latest_sig_idx is not None and pd.notna(latest_direction) and pd.notna(latest_x_min) and pd.notna(latest_x_max):
         ref_close = (
             float(close_arr[-1])
@@ -263,9 +367,13 @@ def evaluate_symbol_task(task_args):
             else float(close_arr[latest_sig_idx])
         )
         if pd.notna(ref_close):
-            is_tradable = (latest_x_min < ref_close < latest_x_max)
+            low_bound = min(latest_x_min, latest_sl_cushioned) if np.isfinite(latest_sl_cushioned) else latest_x_min
+            high_bound = max(latest_x_max, latest_sl_cushioned) if np.isfinite(latest_sl_cushioned) else latest_x_max
+            is_tradable = (low_bound < ref_close < high_bound)
 
     symbol_display = f"{symbol} ✅" if is_tradable else f"{symbol} 💀"
+    whipsaw_pct = round((sl_whipsaw_to_tp / sl_count) * 100.0, 2) if sl_count > 0 else 0.0
+    win_mae_pct = round(float(np.percentile(win_mae_ratios, 75)) * 100.0, 2) if win_mae_ratios else 0.0
 
     return {
         'Symbol': symbol_display,
@@ -276,8 +384,16 @@ def evaluate_symbol_task(task_args):
         'Net P/L': round(float(net_pnl), 2) if pd.notna(net_pnl) else np.nan,
         'timestamp': latest_timestamp,
         'direction': latest_direction,
+        'reason': latest_reason,
+        'window_size': latest_w,
+        'tau_bars': latest_tau_bars,
+        'close': latest_close_val,
+        'pullback_limit': latest_pullback_limit,
+        'sl_cushioned': latest_sl_cushioned,
         'x_min': latest_x_min,
         'x_max': latest_x_max,
+        'whipsaw_pct': whipsaw_pct,
+        'win_mae_pct': win_mae_pct,
     }
 
 

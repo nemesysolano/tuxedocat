@@ -45,7 +45,7 @@ namespace strategy {
         SignalDirection direction_ = SignalDirection::IDLE;
         double acceleration = 0;
         double velocity = 0;
-
+        SignalReason reason_ = SignalReason::NONE;        
         const auto log_return_result = log_return_moments(bars_span);
         const auto price_moment_result = simple_moving_moments(bars_span, [](const Bar & bar) { return bar.close_price(); });
 
@@ -86,12 +86,16 @@ namespace strategy {
 
             if (position > x_max && momentum > 0 && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
                 direction_ = SignalDirection::LONG;
+                reason_ = SignalReason::CONTINUATION;
             } else if (position < x_min && momentum < 0 && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::SHORT;
+                reason_ = SignalReason::CONTINUATION;
             } else if (momentum < 0 && m1 > 0.0 && m2 > 0.0 && m2 < 0.15) {
                 direction_ = SignalDirection::SHORT;
+                reason_ = SignalReason::REVERSAL;
             } else if (momentum > 0 && m1 < 0.0 && m2 < 0.0 && m2 > -0.15) {
                 direction_ = SignalDirection::LONG;
+                reason_ = SignalReason::REVERSAL;
             }
 
             if (direction_ != SignalDirection::IDLE) {
@@ -108,12 +112,15 @@ namespace strategy {
                 const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
                 const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15) && ((tp_dist / last) >= 0.04);
                 direction_ = (x_min_adjusted < x_max_adjusted) && (last > x_min_adjusted && last < x_max_adjusted) && valid_rr ? direction_ : SignalDirection::IDLE;
+                if (direction_ == SignalDirection::IDLE) {
+                    reason_ = SignalReason::NONE;
+                }
                 x_min = x_min_adjusted;
                 x_max = x_max_adjusted;
             }
         }
         
-        signals.emplace_back(Signal(timestamp, symbol, direction_, μ_, σ_, r_, window_size, 0, x_min, x_max, x_log_min, x_log_max, ν, M, δ, acceleration));
+        signals.emplace_back(Signal(timestamp, symbol, direction_, reason_, μ_, σ_, r_, window_size, 0, x_min, x_max, x_log_min, x_log_max, ν, M, δ, acceleration));
     }
 
     unique_ptr<SignalEvent> Generator::process_market(const MarketEvent & market_event) {

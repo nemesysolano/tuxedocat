@@ -249,6 +249,7 @@ namespace filter {
                 signal.timestamp(),
                 signal.symbol(),
                 direction,
+                direction == SignalDirection::IDLE ? SignalReason::NONE : signal.reason(),
                 direction == SignalDirection::IDLE ? 0 : signal.μ(),
                 direction == SignalDirection::IDLE ? 0 : signal.σ(),
                 direction == SignalDirection::IDLE ? 0 : signal.r(),

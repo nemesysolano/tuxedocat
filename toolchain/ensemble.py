@@ -57,6 +57,33 @@ SPLIT_DISCONTINUITY_MAX_RATIO = 4.0  # > 300% jump/drop filter
 MIN_RR_RATIO = 0.65         # Reject inverted setups where TP/SL < 0.65
 MIN_TP_PCT = 0.04           # Require >= 4% TP move so fees don't eat small targets
 
+# 3-Stage Non-Conflicting REVERSAL Execution Constants
+KINEMATIC_FILTER_BARS = 60            # Matches C++ constants::MIN_FILTER_BARS = 60
+REVERSAL_MAX_TURNAROUND_RATIO = 0.85  # Stage 1 (Inflection Gate): require tau* / W <= 0.85
+REVERSAL_MAX_OVERSHOOT_SL_RATIO = 0.50  # Cap kinematic overshoot C = min(v^2/(2|a|), 0.50 * base_sl_dist)
+REVERSAL_SL_CUSHION_FRAC = 0.50       # Stage 2 (SL Cushion): pad SL outward by 0.50 * C
+REVERSAL_PULLBACK_TRANCHE_WEIGHT = 0.15  # Stage 3 (Staged Entry): 85% market-on-open + 15% pullback limit
+REVERSAL_PULLBACK_LIMIT_FRAC = 0.35   # Pullback limit offset = close[t] - direction * (0.35 * C)
+REVERSAL_PULLBACK_MAX_TTL = 2         # Max bars (<= ceil(tau*)) for resting pullback limit tranche
+
+_VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
+_VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
+
+
+def compute_weighted_velocity_series(closes: np.ndarray) -> np.ndarray:
+    """
+    Exact vectorized counterpart of C++ stats::weighted_kinematics velocity over trailing
+    KINEMATIC_FILTER_BARS closes (linearly weighted average of the 59 first-order close differences).
+    """
+    n = len(closes)
+    vel = np.zeros(n, dtype=float)
+    if n < KINEMATIC_FILTER_BARS:
+        return vel
+    diffs = np.diff(closes)
+    conv = np.convolve(diffs, _VELOCITY_WEIGHTS[::-1], mode="valid") / _VELOCITY_WEIGHT_SUM
+    vel[KINEMATIC_FILTER_BARS - 1:] = conv
+    return vel
+
 
 def round_up_cent(value: float) -> float:
     if value <= 0.0:
@@ -319,6 +346,7 @@ def load_symbol_ensemble_data(symbol_entries):
     """
     base_df = None
     ts_to_idx = None
+    vel_arr = None
     signals_by_bar = {}
 
     for gen_name, fil_name, csv_path in symbol_entries:
@@ -340,6 +368,7 @@ def load_symbol_ensemble_data(symbol_entries):
             base_df = df[["timestamp", "open", "high", "low", "close"]].copy() if "open" in df.columns else df[["timestamp", "close"]].copy()
             ts_list = base_df["timestamp"].astype(str).tolist()
             ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+            vel_arr = compute_weighted_velocity_series(base_df["close"].astype(float).values)
 
         sig_Mask = df["signal"].isin([1, -1, 1.0, -1.0])
         if not sig_Mask.any():
@@ -356,6 +385,9 @@ def load_symbol_ensemble_data(symbol_entries):
         mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
         sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
         rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
+        accs = active_rows["acceleration"].astype(float).values if "acceleration" in active_rows.columns else np.zeros(len(active_rows))
+        has_reason_col = "reason" in active_rows.columns
+        reasons = active_rows["reason"].astype(str).values if has_reason_col else None
 
         for i in range(len(active_rows)):
             t_idx = ts_to_idx.get(timestamps[i])
@@ -364,11 +396,25 @@ def load_symbol_ensemble_data(symbol_entries):
             w = windows[i]
             if pd.isna(w) or int(w) < 1:
                 continue
+            d_val = int(directions[i])
+            v_val = float(vel_arr[t_idx]) if (vel_arr is not None and np.isfinite(vel_arr[t_idx])) else 0.0
+            a_val = float(accs[i]) if pd.notna(accs[i]) and np.isfinite(accs[i]) else 0.0
+            if has_reason_col:
+                raw_reason = reasons[i].strip().upper()
+                reason_str = raw_reason if raw_reason in ("REVERSAL", "CONTINUATION") else (
+                    "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+                )
+            else:
+                reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+
             r_val = float(rs[i]) if pd.notna(rs[i]) else 0.0
             cand = {
                 "generator": gen_name,
                 "filter": fil_name,
-                "direction": int(directions[i]),
+                "direction": d_val,
+                "reason": reason_str,
+                "velocity": v_val,
+                "acceleration": a_val,
                 "window_size": int(w),
                 "x_min": float(x_mins[i]),
                 "x_max": float(x_maxs[i]),
@@ -408,6 +454,9 @@ def select_best_candidate_at_bar(
 
     for cand in candidates:
         direction = cand["direction"]
+        reason = cand.get("reason", "CONTINUATION")
+        velocity = float(cand.get("velocity", 0.0))
+        acceleration = float(cand.get("acceleration", 0.0))
         x_min_val = cand["x_min"]
         x_max_val = cand["x_max"]
         delta = cand["delta"]
@@ -416,23 +465,79 @@ def select_best_candidate_at_bar(
         r_sq = cand["r_sq"]
         window_size = cand["window_size"]
 
-        tp_price, sl_price = compute_barriers(direction, last_close, x_min_val, x_max_val, delta)
-        if tp_price is None or sl_price is None:
+        tp_price, sl_raw = compute_barriers(direction, last_close, x_min_val, x_max_val, delta)
+        if tp_price is None or sl_raw is None:
             skipped += 1
             continue
 
-        tp_distance = abs(tp_price - last_close)
-        sl_distance = abs(last_close - sl_price)
-        if sl_distance <= 0.0 or (tp_distance / sl_distance) < MIN_RR_RATIO or (tp_distance / last_close) < MIN_TP_PCT:
+        base_sl_dist = abs(last_close - sl_raw)
+        tau_star = 0.0
+        overshoot_c = 0.0
+
+        if (
+            reason == "REVERSAL"
+            and (direction * velocity < 0.0)
+            and (direction * acceleration > 0.0)
+            and abs(acceleration) > 1e-12
+        ):
+            tau_star = abs(velocity) / abs(acceleration)
+            turnaround_ratio = tau_star / max(float(window_size), 1.0)
+            # Stage 1: Inflection Confirmation Gate (reject sluggish reversals that turn too late in W)
+            if turnaround_ratio > REVERSAL_MAX_TURNAROUND_RATIO:
+                skipped += 1
+                continue
+            raw_overshoot = (velocity * velocity) / (2.0 * abs(acceleration))
+            overshoot_c = min(raw_overshoot, REVERSAL_MAX_OVERSHOOT_SL_RATIO * base_sl_dist)
+
+        # Stage 2: Bounded Kinematic Overshoot Cushion on SL
+        sl_price = sl_raw - direction * (REVERSAL_SL_CUSHION_FRAC * overshoot_c)
+        if not np.isfinite(sl_price) or sl_price <= 0.0:
             skipped += 1
             continue
+
+        # Stage 3 Planning: Two-Tranche Staged Limit/Pullback Entry when tau* >= 1.0 bar
+        use_staged_pb = (
+            reason == "REVERSAL"
+            and REVERSAL_PULLBACK_TRANCHE_WEIGHT > 0.0
+            and REVERSAL_PULLBACK_LIMIT_FRAC > 0.0
+            and overshoot_c > 0.0
+            and tau_star >= 1.0
+        )
+        pb_limit_price = last_close - direction * (REVERSAL_PULLBACK_LIMIT_FRAC * overshoot_c)
+        if use_staged_pb and (
+            not np.isfinite(pb_limit_price)
+            or pb_limit_price <= 0.0
+            or (direction == 1 and pb_limit_price <= sl_price)
+            or (direction == -1 and pb_limit_price >= sl_price)
+        ):
+            use_staged_pb = False
+
+        eff_entry_ref = (
+            (1.0 - REVERSAL_PULLBACK_TRANCHE_WEIGHT) * last_close
+            + REVERSAL_PULLBACK_TRANCHE_WEIGHT * pb_limit_price
+        ) if use_staged_pb else last_close
+
+        tp_distance = direction * (tp_price - eff_entry_ref)
+        sl_distance = direction * (eff_entry_ref - sl_price)
+        if (
+            sl_distance <= 0.0
+            or tp_distance <= 0.0
+            or (tp_distance / sl_distance) < MIN_RR_RATIO
+            or (tp_distance / eff_entry_ref) < MIN_TP_PCT
+        ):
+            skipped += 1
+            continue
+
+        x_min_eff = min(x_min_val, sl_price) if direction == 1 else x_min_val
+        x_max_eff = max(x_max_val, sl_price) if direction == -1 else x_max_val
+
         leverage = compute_optimal_leverage(
             direction=direction,
-            entry_price=last_close,
+            entry_price=eff_entry_ref,
             sl_price=sl_price,
             tp_price=tp_price,
-            x_min=x_min_val,
-            x_max=x_max_val,
+            x_min=x_min_eff,
+            x_max=x_max_eff,
             delta=delta,
             mu=mu,
             sigma=sigma,
@@ -442,7 +547,7 @@ def select_best_candidate_at_bar(
 
         risk_budget = capital * RISK_PCT * leverage
         desired_shares = risk_budget / sl_distance
-        max_shares_by_capital = (capital * MAX_POSITION_PCT * leverage) / last_close
+        max_shares_by_capital = (capital * MAX_POSITION_PCT * leverage) / eff_entry_ref
         shares = float(math.floor(min(desired_shares, max_shares_by_capital)))
         if shares < 1.0:
             skipped += 1
@@ -450,10 +555,10 @@ def select_best_candidate_at_bar(
 
         est_exit_price = tp_price
         unit_fee_info = compute_alpaca_fees_and_costs(
-            shares=1.0, entry_price=last_close, exit_price=est_exit_price, direction=direction
+            shares=1.0, entry_price=eff_entry_ref, exit_price=est_exit_price, direction=direction
         )
         pos_fee_info = compute_alpaca_fees_and_costs(
-            shares=shares, entry_price=last_close, exit_price=est_exit_price, direction=direction
+            shares=shares, entry_price=eff_entry_ref, exit_price=est_exit_price, direction=direction
         )
         required_min_delta = max(unit_fee_info["per_share_cost"], pos_fee_info["per_share_cost"])
         if delta < required_min_delta:
@@ -465,11 +570,11 @@ def select_best_candidate_at_bar(
 
         score = score_signal_candidate(
             direction=direction,
-            entry_price=last_close,
+            entry_price=eff_entry_ref,
             tp_price=tp_price,
             sl_price=sl_price,
-            x_min=x_min_val,
-            x_max=x_max_val,
+            x_min=x_min_eff,
+            x_max=x_max_eff,
             delta=delta,
             mu=mu,
             sigma=sigma,
@@ -482,6 +587,7 @@ def select_best_candidate_at_bar(
 
         if score > best_score:
             best_score = score
+            pb_ttl = min(int(math.ceil(tau_star)), REVERSAL_PULLBACK_MAX_TTL) if use_staged_pb else 0
             best_cand = {
                 **cand,
                 "tp_price": tp_price,
@@ -489,6 +595,9 @@ def select_best_candidate_at_bar(
                 "leverage": leverage,
                 "shares": shares,
                 "score": score,
+                "use_staged_pb": use_staged_pb,
+                "pb_limit_price": pb_limit_price,
+                "pb_ttl": pb_ttl,
             }
 
     return best_cand, skipped
@@ -523,11 +632,19 @@ def extract_today_signal_from_loaded(symbol: str, base_df: pd.DataFrame, signals
         return None
 
     direction = best_cand["direction"]
+    reason = best_cand.get("reason", "CONTINUATION")
     tp_price = best_cand["tp_price"]
     sl_price = best_cand["sl_price"]
-    sl_dist = abs(last_close - sl_price)
-    tp_dist = abs(tp_price - last_close)
+    use_pb = bool(best_cand.get("use_staged_pb", False))
+    pb_lim = float(best_cand.get("pb_limit_price", last_close))
+    eff_ref = (
+        (1.0 - REVERSAL_PULLBACK_TRANCHE_WEIGHT) * last_close
+        + REVERSAL_PULLBACK_TRANCHE_WEIGHT * pb_lim
+    ) if use_pb else last_close
+    sl_dist = abs(eff_ref - sl_price)
+    tp_dist = abs(tp_price - eff_ref)
     rr_ratio = round(tp_dist / sl_dist, 2) if sl_dist > 0.0 else 0.0
+    entry_plan = f"85% MKT + 15% LMT@{pb_lim:.2f}" if use_pb else "100% MKT"
 
     return {
         "Symbol": symbol,
@@ -535,6 +652,8 @@ def extract_today_signal_from_loaded(symbol: str, base_df: pd.DataFrame, signals
         "Generator": best_cand["generator"],
         "Filter": best_cand["filter"],
         "Signal": "BUY (LONG)" if direction == 1 else "SELL (SHORT)",
+        "Reason": reason,
+        "Entry Plan": entry_plan,
         "Close ($)": round(last_close, 4),
         "TP ($)": round(tp_price, 4),
         "SL ($)": round(sl_price, 4),
@@ -615,7 +734,36 @@ def evaluate_symbol_task(task_tuple):
         tp_price = best_cand["tp_price"]
         sl_price = best_cand["sl_price"]
         leverage = best_cand["leverage"]
-        shares = best_cand["shares"]
+        total_shares = best_cand["shares"]
+
+        # Stage 3 Execution: Split into core market-on-open tranche + optional pullback limit tranche
+        use_pb = bool(best_cand.get("use_staged_pb", False)) and total_shares >= 2.0
+        pb_limit_price = float(best_cand.get("pb_limit_price", entry_price))
+        pb_ttl = int(best_cand.get("pb_ttl", 0))
+
+        if use_pb:
+            # If open[t+1] already opened at or better than pb_limit_price (without gapping past SL), fill 100% at open
+            if (
+                (direction == 1 and sl_price < entry_price <= pb_limit_price)
+                or (direction == -1 and pb_limit_price <= entry_price < sl_price)
+            ):
+                sh_core = total_shares
+                sh_pb = 0.0
+                use_pb = False
+            else:
+                sh_pb = float(math.floor(total_shares * REVERSAL_PULLBACK_TRANCHE_WEIGHT))
+                sh_core = total_shares - sh_pb
+                if sh_pb < 1.0 or sh_core < 1.0:
+                    sh_core = total_shares
+                    sh_pb = 0.0
+                    use_pb = False
+        else:
+            sh_core = total_shares
+            sh_pb = 0.0
+
+        pb_filled = False
+        pb_fill_price = 0.0
+        pb_max_idx = t + pb_ttl
 
         evaluations += 1
         leverages_used.append(leverage)
@@ -637,6 +785,23 @@ def evaluate_symbol_task(task_tuple):
                 t1_exit_idx = idx - 1
                 t1_exit_reason = "TIMEOUT"
                 break
+
+            # Fill resting pullback limit tranche if price probes pb_limit_price within [t + 1, t + pb_ttl]
+            if use_pb and not pb_filled and idx <= pb_max_idx:
+                if direction == 1 and b_open > sl_price:
+                    if b_open <= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = b_open
+                    elif b_low <= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = pb_limit_price
+                elif direction == -1 and b_open < sl_price:
+                    if b_open >= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = b_open
+                    elif b_high >= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = pb_limit_price
 
             if direction == 1:
                 if b_open <= sl_price:
@@ -677,13 +842,20 @@ def evaluate_symbol_task(task_tuple):
         else:
             timeout_exits += 1
 
-        t1_fees = compute_alpaca_fees_and_costs(
-            shares=shares, entry_price=entry_price, exit_price=t1_exit_price, direction=direction
+        core_fees = compute_alpaca_fees_and_costs(
+            shares=sh_core, entry_price=entry_price, exit_price=t1_exit_price, direction=direction
         )
-        total_fees = t1_fees["total_cost"]
-        total_fees_paid += total_fees
+        total_fees = core_fees["total_cost"]
+        gross_pnl = sh_core * (t1_exit_price - entry_price) * direction
 
-        gross_pnl = shares * (t1_exit_price - entry_price) * direction
+        if pb_filled and sh_pb > 0.0:
+            pb_fees = compute_alpaca_fees_and_costs(
+                shares=sh_pb, entry_price=pb_fill_price, exit_price=t1_exit_price, direction=direction
+            )
+            total_fees += pb_fees["total_cost"]
+            gross_pnl += sh_pb * (t1_exit_price - pb_fill_price) * direction
+
+        total_fees_paid += total_fees
         net_pnl = gross_pnl - total_fees
 
         capital += net_pnl
@@ -806,7 +978,8 @@ def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
 
     df_signals = pd.DataFrame(active_signals)
     ordered_cols = [
-        "Symbol", "Timestamp", "Generator", "Filter", "Signal", "Close ($)", "TP ($)", "SL ($)",
+        "Symbol", "Timestamp", "Generator", "Filter", "Signal", "Reason", "Entry Plan",
+        "Close ($)", "TP ($)", "SL ($)",
         "R/R", "Leverage", "Horizon (Bars)", "μ (%)", "σ (%)", "δ ($)",
         "Hist Win (%)", "Hist PF", "Hist DD (%)", "Hist Ret (%)"
     ]

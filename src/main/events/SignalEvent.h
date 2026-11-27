@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include "data/SignalDirection.h"
+#include "data/SignalReason.h"
 
 using namespace std;
 using namespace std::chrono;
@@ -20,6 +21,7 @@ namespace events {
             sys_seconds timestamp_;
             string symbol_;
             SignalDirection direction_;
+            SignalReason reason_;
             double μ_;
             double σ_;
             double r_;
@@ -35,21 +37,14 @@ namespace events {
             double a_;
         public:
             Signal(
-                sys_seconds timestamp, const string & symbol, SignalDirection direction, double μ, double σ, double r, size_t window_size, double p, double x_min, double x_max, double x_log_min, double x_log_max, int ν, double M, double δ, double a
-            ): timestamp_(timestamp), symbol_(symbol), direction_(direction), μ_(μ), σ_(σ), r_(r), window_size_(window_size), p_(p), x_min_(x_min), x_max_(x_max), x_log_min_(x_log_min), x_log_max_(x_log_max), ν_(ν), M_(M), δ_(δ), a_(a) {}
-
-            // Signal(
-            //     sys_seconds timestamp, const string & symbol, SignalDirection direction, double μ, double σ, double r, size_t window_size, double p
-            // ): Signal(timestamp, symbol, direction, μ, σ, r, window_size, p, 0, 0, 0, 0, 0, 0, 0, 0, 0) {}
-
-            // Signal(
-            //     sys_seconds timestamp, const string & symbol, SignalDirection direction, double μ, double σ, double r, size_t window_size
-            // ): Signal(timestamp, symbol, direction, μ, σ, r, window_size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {}
+                sys_seconds timestamp, const string & symbol, SignalDirection direction, SignalReason reason, double μ, double σ, double r, size_t window_size, double p, double x_min, double x_max, double x_log_min, double x_log_max, int ν, double M, double δ, double a
+            ): timestamp_(timestamp), symbol_(symbol), direction_(direction), reason_(reason), μ_(μ), σ_(σ), r_(r), window_size_(window_size), p_(p), x_min_(x_min), x_max_(x_max), x_log_min_(x_log_min), x_log_max_(x_log_max), ν_(ν), M_(M), δ_(δ), a_(a) {}
 
 
             sys_seconds timestamp() const { return timestamp_; }
             const string & symbol() const { return symbol_; }
             SignalDirection direction() const { return direction_; }
+            SignalReason reason() const { return reason_; }
             double μ() const { return μ_; }
             size_t window_size() const { return window_size_; }
             double σ() const { return σ_; }
