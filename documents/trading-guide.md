@@ -157,7 +157,29 @@ Suppose a row shows `direction = 1`, `reason = CONTINUATION`, `window_size = 18`
 - **Sizing**: Risk budget `= $100.00`; stop distance `= 108.90 - 102.90 = $6.00/sh` $\implies \lfloor 100 / 6.00 \rfloor = 16$ shares (`$1,742.40 <= $2,500` max position cap).
 - **Orders**: Buy **`16` shares Market-on-Open** (`100%`), place hard stop at **`$102.90`**, take-profit limit at **`$121.40`**, and time-stop after **`18` bars**.
 
-### Example B — `REVERSAL` (`SHORT`) ###
+### Example B — `CONTINUATION` (`SHORT`) ###
+
+Suppose a row shows `direction = -1`, `reason = CONTINUATION`, `window_size = 16`, `tau_bars = 0.0`, `close = 150.00`, `pullback_limit = 150.00`, `sl_cushioned = 157.50`, `x_min = 136.50`, `x_max = 157.50`:
+
+- **Gate**: `Symbol` is `✅`, `tau_bars == 0.0`, `TP` move `= (150.00 - 136.50) / 150.00 = +9.00% >= 4%`, `R/R = 13.50 / 7.50 = 1.80`.
+- **Sizing**: Risk budget `= $100.00`; stop distance `= 157.50 - 150.00 = $7.50/sh` $\implies \min(\lfloor 100 / 7.50 \rfloor, \lfloor 2500 / 150.00 \rfloor) = 13$ shares (`$1,950.00 <= $2,500` max position cap).
+- **Orders**: Sell short **`13` shares Market-on-Open** (`100%`), place hard buy-stop at **`$157.50`** (`x_max`), cover at take-profit limit **`$136.50`** (`x_min`), and time-stop after **`16` bars**.
+
+### Example C — `REVERSAL` (`LONG`) ###
+
+Suppose a row shows `direction = 1`, `reason = REVERSAL`, `window_size = 15`, `tau_bars = 1.40`, `close = 80.00`, `pullback_limit = 79.30`, `sl_cushioned = 74.00`, `x_min = 75.00`, `x_max = 87.60` ($C = 2.00$):
+
+- **Stage 1 (Inflection Gate)**: $\rho = 1.40 / 15 = 0.09 \le 0.85$ (**PASS**; adverse downward probe expected to bottom within `~2` bars).
+- **Stage 2 (`SL` Cushion & Sizing)**:
+  - Effective entry reference $= 0.85 \times 80.00 + 0.15 \times 79.30 = \$79.895$.
+  - Cushioned stop distance $= 79.895 - 74.00 = \$5.895/\text{sh}$; `TP` distance $= 87.60 - 79.895 = \$7.705/\text{sh}$ (`+9.64% >= 4%`, `R/R = 1.31`).
+  - For `$100.00` risk budget: `Shares` $= \min(\lfloor 100 / 5.895 \rfloor, \lfloor 2500 / 79.895 \rfloor) = 16$ shares.
+- **Stage 3 (Two-Tranche Execution)**:
+  - **Core Tranche (`85%`)**: Buy **`14` shares at Market-on-Open** (`t + 1`).
+  - **Pullback Limit Tranche (`15%`)**: Rest a buy **Limit Order for `2` shares at `$79.30`** valid for **`TTL = min(ceil(1.40), 2) = 2` sessions** (cancel after 2 sessions if unfilled).
+  - **Exits**: Protect all filled shares with a hard sell-stop at **`sl_cushioned = $74.00`**, sell at take-profit limit **`x_max = $87.60`**, or close at session `15` if neither barrier is hit.
+
+### Example D — `REVERSAL` (`SHORT`) ###
 
 Suppose a row shows `direction = -1`, `reason = REVERSAL`, `window_size = 14`, `tau_bars = 1.80`, `close = 200.00`, `pullback_limit = 201.40`, `sl_cushioned = 210.00`, `x_min = 184.00`, `x_max = 208.00` ($C = 4.00$):
 
@@ -170,3 +192,33 @@ Suppose a row shows `direction = -1`, `reason = REVERSAL`, `window_size = 14`, `
   - **Core Tranche (`85%`)**: Sell short **`9` shares at Market-on-Open** (`t + 1`).
   - **Pullback Limit Tranche (`15%`)**: Rest a short **Limit Order for `1` share at `$201.40`** valid for **`TTL = min(ceil(1.80), 2) = 2` sessions** (cancel after 2 sessions if unfilled).
   - **Exits**: Protect all filled shares with a hard buy-stop at **`sl_cushioned = $210.00`**, cover at take-profit limit **`x_min = $184.00`**, or close at session `14` if neither barrier is hit.
+
+---
+
+## 7. Automated Playbook Simulation (`toolchain/trade` & `toolchain/trading.py`) ##
+
+[`toolchain/trade`](../toolchain/trade) and [`toolchain/trading.py`](../toolchain/trading.py) automate the execution rules in Sections 2–5 across the full 21-stream `(generator, filter)` ensemble in a strictly causal walk-forward simulation (open-channel and gap-past-stop guardrails, large-gap `1%` risk share caps, stream and symbol conviction sizing, adaptive `STOP-HUNTER` / `CLEAN-INFLECT` / `STANDARD` ticker probe profiles, 2-tranche `REVERSAL` execution, and `1–2` bar mid-probe pullback entries).
+
+### Usage ###
+
+```bash
+# Run simulation (add --generate-input to regenerate C++ ensemble CSVs first)
+toolchain/trade results/ensemble documents/trading.csv --notify-today
+
+# Feed trading.csv directly into signal-accuracy.py
+./pydevs/bin/python toolchain/signal-accuracy.py \
+    documents/trading.csv \
+    results/ensemble \
+    documents/signal-accuracy.csv \
+    results/signals \
+    --sort timestamp \
+    --sort-order desc
+```
+
+### Optional `toolchain/trade` / `toolchain/trading.py` Flags ###
+
+- `--generate-input` (`toolchain/trade` first flag): Rebuilds `bin/tuxedocat` and regenerates all `3 × 7 = 21` `(generator, filter)` CSV directories under `results/ensemble/` before running `trading.py`.
+- `--notify-today`: Prints actionable signals generated on today's session bar $t$ for execution at next open ($t + 1$), including `Reason`, `Profile`, `Entry Plan`, `Pullback ($)`, `TP ($)`, `SL ($)`, `Tau (Bars)`, `Whipsaw (%)`, and `Win MAE (%)`.
+- `--strict-open-rr`: Also aborts entries at `open[t + 1]` if an overnight gap compresses remaining open `R/R < 0.65` or remaining `TP < 3.0%`.
+- `--no-adaptive-profiles`, `--no-conviction-sizing`, `--no-mid-probe`: Selectively disable individual walk-forward playbook layers for ablation testing.
+

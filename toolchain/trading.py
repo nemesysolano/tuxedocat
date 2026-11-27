@@ -1,0 +1,1641 @@
+import argparse
+import datetime
+import math
+from collections import Counter
+from multiprocessing import Pool, cpu_count
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+PLAY_SMALL_CAPS_STRATEGY = "normalized-z"
+PLAY_ESTIMATED_STDEV_STRATEGY = "estimated-stdev"
+PLAY_LOG_VARIANCE_STRATEGY = "log-variance"
+
+PLAY_BASELINE_FILTER = "baseline"
+PLAY_GAUSSIAN_FRACTIONAL_FILTER = "gaussian-fractional"
+PLAY_HYPERBOLIC_FRACTIONAL_FILTER = "hyperbolic-fractional"
+PLAY_GAUSSIAN_GENERAL_FILTER = "gaussian-general"
+PLAY_HYPERBOLIC_GENERAL_FILTER = "hyperbolic-general"
+PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER = "gaussian-matrix-product"
+PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER = "hyperbolic-matrix-product"
+
+GENERATOR_NAMES = (
+    PLAY_SMALL_CAPS_STRATEGY,
+    PLAY_ESTIMATED_STDEV_STRATEGY,
+    PLAY_LOG_VARIANCE_STRATEGY,
+)
+
+FILTER_NAMES = (
+    PLAY_BASELINE_FILTER,
+    PLAY_GAUSSIAN_FRACTIONAL_FILTER,
+    PLAY_HYPERBOLIC_FRACTIONAL_FILTER,
+    PLAY_GAUSSIAN_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_GENERAL_FILTER,
+    PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+)
+
+# ==============================================================================
+# FIXED TRADING & BROKERAGE FEE CONSTANTS (from alpaca-trade.py & trading-guide.md)
+# ==============================================================================
+
+INITIAL_CAPITAL = 10000.0
+RISK_PCT = 0.01                       # Base 1.0% account risk per trade at sl_cushioned
+MAX_POSITION_PCT = 0.25               # Maximum 25% portfolio buying power per position
+MAX_LEVERAGE = 4.0                    # Max margin leverage cap
+MIN_RECORDS = 500                     # Minimum history length in CSV
+SLIPPAGE_BPS = 5.0                    # 5.0 bps (0.05%) execution slippage per leg
+SEC_FEE_RATE = 0.0000206              # SEC fee on sell side
+FINRA_TAF_RATE = 0.0                  # FINRA TAF rate (equities capped at $8.30)
+FINRA_CAT_RATE = 0.000003             # FINRA CAT rate per executed share
+ALPACA_MIN_MARGINABLE_PRICE = 5.0     # Under $5.00 leverage capped at 1x
+SPLIT_DISCONTINUITY_MAX_RATIO = 4.0   # > 300% jump/drop split filter
+MIN_RR_RATIO = 0.65                   # Sec 3 Rule 3: Minimum effective reward-to-risk ratio
+MIN_TP_PCT = 0.04                     # Sec 3 Rule 3: >= 4.0% TP target floor at signal bar
+MIN_OPEN_TP_PCT = 0.03                # Sec 3 Rule 3: Minimum remaining TP% after overnight open gap
+OPEN_RISK_WIDEN_TOLERANCE = 1.25      # Sec 3 Rule 4: Recalculate share cap if large gap widens SL distance > 25%
+
+# ==============================================================================
+# TRADING-GUIDE.MD KINEMATIC, REVERSAL & WALK-FORWARD ADAPTATION CONSTANTS
+# ==============================================================================
+
+KINEMATIC_FILTER_BARS = 60                  # Trailing window matching C++ stats::weighted_kinematics
+REVERSAL_MAX_TURNAROUND_RATIO = 0.85        # Sec 5 Stage 1: Inflection Gate (tau_bars / window_size <= 0.85)
+REVERSAL_MAX_OVERSHOOT_SL_RATIO = 0.50      # Sec 5 Stage 2: Overshoot cap C = min(v^2/(2|a|), 0.50 * base_sl_dist)
+REVERSAL_SL_CUSHION_FRAC = 0.50             # Sec 5 Stage 2: Default sl_cushioned = sl_raw - d * (0.50 * C)
+REVERSAL_PULLBACK_TRANCHE_WEIGHT = 0.15     # Sec 5 Stage 3: Default 85% Market-on-Open + 15% Limit @ pullback_limit
+REVERSAL_PULLBACK_LIMIT_FRAC = 0.35         # Sec 5 Stage 3: pullback_limit = close - d * (0.35 * C)
+REVERSAL_PULLBACK_MAX_TTL = 2               # Sec 5 Stage 3: Limit order TTL = min(ceil(tau_bars), 2) bars
+
+# Sec 5 Probe Profile Thresholds (Causal Walk-Forward whipsaw_pct & win_mae_pct)
+PROFILE_MIN_SAMPLES = 5                     # Minimum resolved SL or winning trades before adapting profile
+STOP_HUNTER_WHIPSAW_PCT = 25.0              # Chronic stop-hunter threshold (whipsaw_pct >= 25%)
+DEEP_PROBER_WIN_MAE_PCT = 75.0              # Extreme deep-probing winner threshold (75th-pct win_mae >= 75%)
+CLEAN_INFLECTOR_WHIPSAW_PCT = 15.0          # Clean inflector upper whipsaw bound (< 15%)
+CLEAN_INFLECTOR_WIN_MAE_PCT = 40.0          # Clean inflector upper winner MAE bound (< 40%)
+STOP_HUNTER_SL_CUSHION_FRAC = 0.55          # Expanded stop cushion for chronic stop-hunters / deep probers
+STOP_HUNTER_PULLBACK_WEIGHT = 0.18          # 82% Market-on-Open + 18% Limit @ pullback_limit on stop-hunters
+
+# Sec 5 Mid-Probe Delayed Entry Constants (1-2 bars post-signal inside probe zone)
+MID_PROBE_MIN_RR_RATIO = 1.25               # Require superior R/R (>= 1.25) when entering mid-probe
+
+# Sec 2 Walk-Forward Conviction Scoring & Sizing Constants (Evaluations & Profit Factor)
+STREAM_CONVICTION_MIN_TRADES = 3            # Minimum resolved trades per (generator, filter) stream
+HIGH_CONVICTION_MIN_EVALS = 12              # Sec 2: Evaluations >= 12 for high-conviction sizing
+PROVEN_CONVICTION_MIN_EVALS = 8             # Minimum resolved trades for moderate conviction boost
+HIGH_CONVICTION_PF = 1.50                   # Sec 2: Profit Factor >= 1.50 high-conviction threshold
+PROVEN_CONVICTION_PF = 1.25                 # Sec 2: Profit Factor >= 1.25 proven-edge threshold
+HIGH_CONVICTION_RISK_MULT = 1.20            # Risk multiplier on high-conviction symbols (PF >= 1.50, N >= 12)
+PROVEN_CONVICTION_RISK_MULT = 1.10          # Risk multiplier on proven-edge symbols (PF >= 1.25, N >= 8)
+
+_VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
+_VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
+
+
+def compute_weighted_velocity_series(closes: np.ndarray) -> np.ndarray:
+    """
+    Exact vectorized counterpart of C++ stats::weighted_kinematics velocity over trailing
+    KINEMATIC_FILTER_BARS closes (linearly weighted average of the 59 first-order close differences).
+    """
+    n = len(closes)
+    vel = np.zeros(n, dtype=float)
+    if n < KINEMATIC_FILTER_BARS:
+        return vel
+    diffs = np.diff(closes)
+    conv = np.convolve(diffs, _VELOCITY_WEIGHTS[::-1], mode="valid") / _VELOCITY_WEIGHT_SUM
+    vel[KINEMATIC_FILTER_BARS - 1:] = conv
+    return vel
+
+
+def round_up_cent(value: float) -> float:
+    if value <= 0.0:
+        return 0.0
+    return math.ceil((value - 1e-12) * 100.0) / 100.0
+
+
+def is_split_discontinuity(
+    prev_close: float,
+    b_open: float,
+    b_high: float = None,
+    b_low: float = None,
+    max_ratio: float = SPLIT_DISCONTINUITY_MAX_RATIO,
+) -> bool:
+    if not np.isfinite(prev_close) or prev_close <= 0.0 or not np.isfinite(b_open) or b_open <= 0.0:
+        return True
+    min_ratio = 1.0 / max_ratio
+    open_ratio = b_open / prev_close
+    if open_ratio > max_ratio or open_ratio < min_ratio:
+        return True
+    if b_high is not None and np.isfinite(b_high) and b_high > 0.0:
+        if (b_high / prev_close) > max_ratio:
+            return True
+    if b_low is not None and np.isfinite(b_low) and b_low > 0.0:
+        if (b_low / prev_close) < min_ratio:
+            return True
+    return False
+
+
+def compute_optimal_leverage(
+    direction: int,
+    entry_price: float,
+    sl_price: float,
+    tp_price: float,
+    x_min: float,
+    x_max: float,
+    delta: float,
+    mu: float,
+    sigma: float,
+    r_sq: float,
+    max_leverage: float = MAX_LEVERAGE,
+) -> int:
+    if (
+        not np.isfinite(entry_price) or entry_price <= 0.0
+        or not np.isfinite(delta) or delta <= 0.0
+        or not np.isfinite(sigma) or sigma <= 0.0
+    ):
+        return 1
+
+    if entry_price < ALPACA_MIN_MARGINABLE_PRICE:
+        return 1
+
+    channel_width = abs(x_max - x_min)
+    if not np.isfinite(channel_width) or channel_width <= 0.0:
+        channel_width = 2.0 * delta
+
+    tp_dist = abs(tp_price - entry_price)
+    sl_dist = abs(entry_price - sl_price)
+
+    if not np.isfinite(sl_dist) or sl_dist <= 0.0:
+        sl_dist = 0.5 * delta
+    if not np.isfinite(tp_dist) or tp_dist <= 0.0:
+        tp_dist = 1.5 * delta
+
+    b = tp_dist / sl_dist
+    vol_ratio = delta / channel_width
+    z_drift = (direction * mu) / sigma if np.isfinite(mu) else 0.0
+    drift_term = 1.0 + 0.5 * math.tanh(z_drift)
+
+    r_sq_clean = float(r_sq) if (np.isfinite(r_sq) and r_sq >= 0.0) else 0.0
+    if 0.5 <= r_sq_clean <= 1.0:
+        r2_term = r_sq_clean
+    else:
+        denom = sigma * sigma + r_sq_clean
+        r2_term = 1.0 + (r_sq_clean / denom) if denom > 0.0 else 1.0
+
+    raw_leverage = b * vol_ratio * drift_term * r2_term
+    return int(math.ceil(float(np.clip(raw_leverage, 0.5, max_leverage))))
+
+
+def compute_alpaca_fees_and_costs(
+    shares: float,
+    entry_price: float,
+    exit_price: float,
+    direction: int,
+    sec_rate: float = SEC_FEE_RATE,
+    taf_rate: float = FINRA_TAF_RATE,
+    cat_rate: float = FINRA_CAT_RATE,
+    slippage_bps: float = SLIPPAGE_BPS,
+    round_to_cent: bool = True,
+) -> dict:
+    qty = abs(float(shares))
+    if qty <= 0.0 or entry_price <= 0.0 or exit_price <= 0.0:
+        return {
+            "commission": 0.0, "sec_fee": 0.0, "taf_fee": 0.0, "cat_fee": 0.0,
+            "slippage_cost": 0.0, "total_cost": 0.0, "per_share_cost": 0.0,
+        }
+
+    if direction == 1:
+        buy_price = entry_price
+        sell_price = exit_price
+    else:
+        sell_price = entry_price
+        buy_price = exit_price
+
+    sell_notional = qty * sell_price
+    commission = 0.0
+
+    raw_sec = sec_rate * sell_notional
+    raw_taf = min(taf_rate * qty, 8.30) if taf_rate > 0.0 else 0.0
+    raw_cat = cat_rate * qty * 2.0
+
+    if round_to_cent:
+        sec_fee = round_up_cent(raw_sec)
+        taf_fee = round_up_cent(raw_taf)
+        cat_fee = round_up_cent(raw_cat)
+    else:
+        sec_fee = raw_sec
+        taf_fee = raw_taf
+        cat_fee = raw_cat
+
+    slippage_cost = qty * (buy_price + sell_price) * (slippage_bps * 1e-4) if slippage_bps > 0.0 else 0.0
+    total_cost = commission + sec_fee + taf_fee + cat_fee + slippage_cost
+
+    return {
+        "commission": commission, "sec_fee": sec_fee, "taf_fee": taf_fee, "cat_fee": cat_fee,
+        "slippage_cost": slippage_cost, "total_cost": total_cost, "per_share_cost": total_cost / qty,
+    }
+
+
+def compute_barriers(direction: int, last_close: float, x_min: float, x_max: float, delta: float):
+    """
+    Long entry:  take_profit = x_max, raw stop_loss = x_min
+    Short entry: take_profit = x_min, raw stop_loss = x_max
+    """
+    if (
+        not np.isfinite(last_close) or last_close <= 0.0
+        or not np.isfinite(x_min) or x_min <= 0.0
+        or not np.isfinite(x_max) or x_max <= 0.0
+        or not np.isfinite(delta) or delta < 0.0
+    ):
+        return None, None
+
+    if direction == 1:
+        tp_price = x_max
+        sl_price = x_min
+    else:
+        tp_price = x_min
+        sl_price = x_max
+
+    if not np.isfinite(tp_price) or tp_price <= 0.0 or not np.isfinite(sl_price) or sl_price <= 0.0:
+        return None, None
+
+    tp_dist = direction * (tp_price - last_close)
+    sl_dist = direction * (last_close - sl_price)
+    if tp_dist <= 0.0 or sl_dist <= 0.0:
+        return None, None
+
+    return float(tp_price), float(sl_price)
+
+
+def score_signal_candidate(
+    direction: int,
+    entry_price: float,
+    tp_price: float,
+    sl_price: float,
+    x_min: float,
+    x_max: float,
+    delta: float,
+    mu: float,
+    sigma: float,
+    r_sq: float,
+    window_size: int,
+    consensus_ratio: float,
+    filter_agreement_ratio: float,
+    selectivity: float = 0.0,
+    stream_conviction_mult: float = 1.0,
+) -> float:
+    """
+    Score a candidate signal at time t across all (generator, filter) models, incorporating
+    walk-forward (generator, filter) Profit Factor conviction from trading-guide.md Section 2.
+    """
+    tp_dist = abs(tp_price - entry_price)
+    sl_dist = abs(entry_price - sl_price)
+    if sl_dist <= 0.0 or tp_dist <= 0.0:
+        return -1.0
+
+    rr_ratio = tp_dist / sl_dist
+    channel_width = abs(x_max - x_min)
+    if not np.isfinite(channel_width) or channel_width <= 0.0:
+        channel_width = 2.0 * max(delta, 1e-6)
+
+    vol_ratio = delta / channel_width
+    sqrt_w = math.sqrt(max(int(window_size), 1))
+    if np.isfinite(mu) and np.isfinite(sigma) and sigma > 0.0:
+        z_drift = (direction * mu * sqrt_w) / sigma
+    else:
+        z_drift = 0.0
+    drift_term = 1.0 + 0.5 * math.tanh(z_drift)
+
+    r_sq_clean = float(r_sq) if (np.isfinite(r_sq) and r_sq >= 0.0) else 0.0
+    if np.isfinite(sigma) and sigma > 0.0:
+        denom = sigma * sigma + r_sq_clean
+        r2_term = 1.0 + (r_sq_clean / denom) if denom > 0.0 else 1.0
+    else:
+        r2_term = 1.0
+
+    selectivity_term = 1.0 + 0.05 * max(0.0, min(1.0, float(selectivity)))
+
+    return float(
+        (0.5 + 0.5 * consensus_ratio)
+        * (0.5 + 0.5 * filter_agreement_ratio)
+        * rr_ratio
+        * drift_term
+        * vol_ratio
+        * r2_term
+        * selectivity_term
+        * stream_conviction_mult
+    )
+
+
+def resolve_probe_profile(
+    hist_sl_total: int,
+    hist_sl_whipsaw: int,
+    hist_win_maes: list,
+    enable_adaptive_profiles: bool = True,
+) -> dict:
+    """
+    Determine the causal ticker probe profile at bar t from strictly resolved past trades
+    (trading-guide.md Section 5: 'Reading Ticker Probe Profiles (whipsaw_pct & win_mae_pct)'):
+      - Chronic stop-hunter / Deep prober (whipsaw_pct >= 25% or win_mae_pct >= 60%):
+          expand SL cushion to 0.55*C and stage 20% in the resting pullback limit order.
+      - Clean inflector (whipsaw_pct < 15% and win_mae_pct < 35%):
+          keep full 0.50*C SL cushion, enter 100% Market-on-Open (avoid adverse limit selection).
+      - Standard baseline otherwise:
+          0.50*C SL cushion and 85% Market-on-Open + 15% Pullback Limit.
+    """
+    whipsaw_pct = (hist_sl_whipsaw / hist_sl_total * 100.0) if hist_sl_total > 0 else np.nan
+    win_mae_pct = float(np.percentile(hist_win_maes, 75)) * 100.0 if hist_win_maes else np.nan
+
+    profile_name = "STANDARD"
+    beta_sl = REVERSAL_SL_CUSHION_FRAC
+    w_pb = REVERSAL_PULLBACK_TRANCHE_WEIGHT
+
+    if enable_adaptive_profiles and (hist_sl_total >= PROFILE_MIN_SAMPLES or len(hist_win_maes) >= PROFILE_MIN_SAMPLES):
+        eff_whip = whipsaw_pct if hist_sl_total >= PROFILE_MIN_SAMPLES else 20.0
+        eff_mae = win_mae_pct if len(hist_win_maes) >= PROFILE_MIN_SAMPLES else 45.0
+
+        if eff_whip >= STOP_HUNTER_WHIPSAW_PCT or eff_mae >= DEEP_PROBER_WIN_MAE_PCT:
+            profile_name = "STOP-HUNTER"
+            beta_sl = STOP_HUNTER_SL_CUSHION_FRAC
+            w_pb = STOP_HUNTER_PULLBACK_WEIGHT
+        elif eff_whip < CLEAN_INFLECTOR_WHIPSAW_PCT and eff_mae < CLEAN_INFLECTOR_WIN_MAE_PCT:
+            profile_name = "CLEAN-INFLECT"
+            beta_sl = REVERSAL_SL_CUSHION_FRAC
+            w_pb = 0.0
+
+    return {
+        "profile": profile_name,
+        "beta_sl": beta_sl,
+        "kappa_max": REVERSAL_MAX_OVERSHOOT_SL_RATIO,
+        "w_pb": w_pb,
+        "eta_lim": REVERSAL_PULLBACK_LIMIT_FRAC,
+        "whipsaw_pct": round(whipsaw_pct, 1) if np.isfinite(whipsaw_pct) else 0.0,
+        "win_mae_pct": round(win_mae_pct, 1) if np.isfinite(win_mae_pct) else 0.0,
+    }
+
+
+def compute_conviction_risk_multiplier(
+    hist_evals: int,
+    hist_gp: float,
+    hist_gl: float,
+    enable_conviction_sizing: bool = True,
+) -> float:
+    """
+    Causal walk-forward position sizing multiplier based on resolved Evaluations and Profit Factor
+    (trading-guide.md Section 2: Evaluations >= 12 & Profit Factor >= 1.25 / >= 1.50).
+    """
+    if not enable_conviction_sizing or hist_evals < PROVEN_CONVICTION_MIN_EVALS:
+        return 1.0
+    net_hist = hist_gp - hist_gl
+    if net_hist <= 0.0:
+        return 1.0
+    shrunk_pf = (hist_gp + 25.0) / (hist_gl + 25.0)
+    if hist_evals >= HIGH_CONVICTION_MIN_EVALS and shrunk_pf >= HIGH_CONVICTION_PF:
+        return HIGH_CONVICTION_RISK_MULT
+    if shrunk_pf >= PROVEN_CONVICTION_PF:
+        return PROVEN_CONVICTION_RISK_MULT
+    return 1.0
+
+
+def discover_symbol_files(input_dir: Path) -> dict:
+    """
+    Discover all CSV files under input_dir/<generator>/<filter>/<symbol>.csv
+    Returns: { symbol: [ (generator_name, filter_name, csv_path), ... ] }
+    """
+    symbol_map = {}
+
+    generators = [g for g in GENERATOR_NAMES if (input_dir / g).is_dir()]
+    if not generators:
+        generators = sorted([p.name for p in input_dir.iterdir() if p.is_dir()])
+
+    for gen_name in generators:
+        gen_dir = input_dir / gen_name
+        filters = [f for f in FILTER_NAMES if (gen_dir / f).is_dir()]
+        if not filters:
+            filters = sorted([p.name for p in gen_dir.iterdir() if p.is_dir()])
+
+        for fil_name in filters:
+            fil_dir = gen_dir / fil_name
+            for csv_path in fil_dir.glob("*.csv"):
+                if csv_path.name.startswith("._"):
+                    continue
+                sym = csv_path.stem
+                symbol_map.setdefault(sym, []).append((gen_name, fil_name, csv_path))
+
+    return symbol_map
+
+
+def load_symbol_ensemble_data(symbol_entries):
+    """
+    Loads the base OHLC series once for a symbol and extracts active signals across all
+    (generator, filter) CSV files indexed by bar index t.
+    """
+    base_df = None
+    ts_to_idx = None
+    vel_arr = None
+    signals_by_bar = {}
+
+    for gen_name, fil_name, csv_path in symbol_entries:
+        try:
+            df = pd.read_csv(csv_path)
+        except Exception:
+            continue
+
+        if df.empty or len(df) < MIN_RECORDS:
+            continue
+
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        required_cols = {"timestamp", "close", "signal", "window_size", "x_min", "x_max"}
+        if not required_cols.issubset(df.columns):
+            continue
+
+        if base_df is None:
+            df = df.sort_values("timestamp").reset_index(drop=True)
+            base_df = (
+                df[["timestamp", "open", "high", "low", "close"]].copy()
+                if "open" in df.columns
+                else df[["timestamp", "close"]].copy()
+            )
+            ts_list = base_df["timestamp"].astype(str).tolist()
+            ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+            vel_arr = compute_weighted_velocity_series(base_df["close"].astype(float).values)
+
+        sig_mask = df["signal"].isin([1, -1, 1.0, -1.0])
+        if not sig_mask.any():
+            continue
+
+        active_rows = df[sig_mask]
+        selectivity = 1.0 - (len(active_rows) / max(len(df), 1))
+        timestamps = active_rows["timestamp"].astype(str).values
+        directions = active_rows["signal"].astype(int).values
+        windows = active_rows["window_size"].values
+        x_mins = active_rows["x_min"].astype(float).values
+        x_maxs = active_rows["x_max"].astype(float).values
+        deltas = active_rows["δ"].astype(float).values if "δ" in active_rows.columns else np.zeros(len(active_rows))
+        mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
+        sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
+        rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
+        accs = active_rows["acceleration"].astype(float).values if "acceleration" in active_rows.columns else np.zeros(len(active_rows))
+        has_reason_col = "reason" in active_rows.columns
+        reasons = active_rows["reason"].astype(str).values if has_reason_col else None
+
+        for i in range(len(active_rows)):
+            t_idx = ts_to_idx.get(timestamps[i])
+            if t_idx is None:
+                continue
+            w = windows[i]
+            if pd.isna(w) or int(w) < 1:
+                continue
+            d_val = int(directions[i])
+            v_val = float(vel_arr[t_idx]) if (vel_arr is not None and np.isfinite(vel_arr[t_idx])) else 0.0
+            a_val = float(accs[i]) if pd.notna(accs[i]) and np.isfinite(accs[i]) else 0.0
+            if has_reason_col:
+                raw_reason = reasons[i].strip().upper()
+                reason_str = raw_reason if raw_reason in ("REVERSAL", "CONTINUATION") else (
+                    "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+                )
+            else:
+                reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+
+            r_val = float(rs[i]) if pd.notna(rs[i]) else 0.0
+            cand = {
+                "generator": gen_name,
+                "filter": fil_name,
+                "direction": d_val,
+                "reason": reason_str,
+                "velocity": v_val,
+                "acceleration": a_val,
+                "window_size": int(w),
+                "x_min": float(x_mins[i]),
+                "x_max": float(x_maxs[i]),
+                "delta": float(deltas[i]) if pd.notna(deltas[i]) else 0.0,
+                "mu": float(mus[i]) if pd.notna(mus[i]) else 0.0,
+                "sigma": float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01,
+                "r_sq": r_val * r_val,
+                "selectivity": selectivity,
+            }
+            signals_by_bar.setdefault(t_idx, []).append(cand)
+
+    return base_df, signals_by_bar
+
+
+def select_best_candidate_at_bar(
+    candidates,
+    last_close: float,
+    capital: float,
+    probe_profile: dict = None,
+    stream_stats: dict = None,
+    risk_mult: float = 1.0,
+):
+    """
+    Evaluate all candidate signals at bar t under the trading-guide.md playbook:
+      - CONTINUATION: 100% Market-on-Open, raw x_min/x_max barriers.
+      - REVERSAL: Stage 1 Inflection Gate (tau* / W <= 0.85), Stage 2 Cushioned SL,
+        Stage 3 Two-Tranche Staged Entry modulated by causal ticker probe profile.
+      - Stream Conviction: weight score by causal (generator, filter) shrunk Profit Factor.
+    Returns: (best_candidate_dict, skipped_invalid_count, best_unentered_reversal_dict)
+    """
+    if not candidates:
+        return None, 0, None
+
+    if probe_profile is None:
+        probe_profile = resolve_probe_profile(0, 0, [], False)
+
+    beta_sl = probe_profile["beta_sl"]
+    kappa_max = probe_profile["kappa_max"]
+    w_pb_cfg = probe_profile["w_pb"]
+    eta_lim = probe_profile["eta_lim"]
+
+    dir_counts = Counter(c["direction"] for c in candidates)
+    total_cands = len(candidates)
+    gen_filter_counts = Counter(c["generator"] for c in candidates)
+    max_filters = max(len(FILTER_NAMES), 1)
+    max_models = max(len(GENERATOR_NAMES) * len(FILTER_NAMES), total_cands, 1)
+
+    best_cand = None
+    best_score = -1.0
+    best_unentered_rev = None
+    best_unentered_rr = -1.0
+    skipped = 0
+
+    for cand in candidates:
+        direction = cand["direction"]
+        reason = cand.get("reason", "CONTINUATION")
+        velocity = float(cand.get("velocity", 0.0))
+        acceleration = float(cand.get("acceleration", 0.0))
+        x_min_val = cand["x_min"]
+        x_max_val = cand["x_max"]
+        delta = cand["delta"]
+        mu = cand["mu"]
+        sigma = cand["sigma"]
+        r_sq = cand["r_sq"]
+        window_size = cand["window_size"]
+
+        tp_price, sl_raw = compute_barriers(direction, last_close, x_min_val, x_max_val, delta)
+        if tp_price is None or sl_raw is None:
+            skipped += 1
+            continue
+
+        base_sl_dist = abs(last_close - sl_raw)
+        tau_star = 0.0
+        overshoot_c = 0.0
+
+        if (
+            reason == "REVERSAL"
+            and (direction * velocity < 0.0)
+            and (direction * acceleration > 0.0)
+            and abs(acceleration) > 1e-12
+        ):
+            tau_star = abs(velocity) / abs(acceleration)
+            turnaround_ratio = tau_star / max(float(window_size), 1.0)
+            # Stage 1: Inflection Confirmation Gate (reject sluggish reversals that turn too late in W)
+            if turnaround_ratio > REVERSAL_MAX_TURNAROUND_RATIO:
+                skipped += 1
+                continue
+            raw_overshoot = (velocity * velocity) / (2.0 * abs(acceleration))
+            overshoot_c = min(raw_overshoot, kappa_max * base_sl_dist)
+
+        # Stage 2: Bounded Kinematic Overshoot Cushion on SL
+        sl_price = sl_raw - direction * (beta_sl * overshoot_c)
+        if not np.isfinite(sl_price) or sl_price <= 0.0:
+            skipped += 1
+            continue
+
+        # Stage 3 Planning: Two-Tranche Staged Limit/Pullback Entry when tau* >= 1.0 bar
+        pb_limit_price = last_close - direction * (eta_lim * overshoot_c)
+        use_staged_pb = (
+            reason == "REVERSAL"
+            and w_pb_cfg > 0.0
+            and eta_lim > 0.0
+            and overshoot_c > 0.0
+            and tau_star >= 1.0
+        )
+        if use_staged_pb and (
+            not np.isfinite(pb_limit_price)
+            or pb_limit_price <= 0.0
+            or (direction == 1 and pb_limit_price <= sl_price)
+            or (direction == -1 and pb_limit_price >= sl_price)
+        ):
+            use_staged_pb = False
+
+        # Track multi-bar REVERSAL setup in case it only becomes actionable after a 1-2 bar pullback probe
+        if (
+            reason == "REVERSAL"
+            and overshoot_c > 0.0
+            and tau_star >= 1.0
+            and np.isfinite(pb_limit_price)
+            and pb_limit_price > 0.0
+            and ((direction == 1 and pb_limit_price > sl_price) or (direction == -1 and pb_limit_price < sl_price))
+        ):
+            pb_rr = abs(tp_price - pb_limit_price) / max(abs(pb_limit_price - sl_price), 1e-9)
+            if pb_rr > best_unentered_rr:
+                best_unentered_rr = pb_rr
+                best_unentered_rev = {
+                    **cand,
+                    "tp_price": tp_price,
+                    "sl_price": sl_price,
+                    "sl_raw": sl_raw,
+                    "pb_limit_price": pb_limit_price,
+                    "tau_star": tau_star,
+                    "pb_ttl": min(int(math.ceil(tau_star)), REVERSAL_PULLBACK_MAX_TTL),
+                }
+
+        eff_entry_ref = (
+            (1.0 - w_pb_cfg) * last_close + w_pb_cfg * pb_limit_price
+        ) if use_staged_pb else last_close
+
+        tp_distance = direction * (tp_price - eff_entry_ref)
+        sl_distance = direction * (eff_entry_ref - sl_price)
+        if (
+            sl_distance <= 0.0
+            or tp_distance <= 0.0
+            or (tp_distance / sl_distance) < MIN_RR_RATIO
+            or (tp_distance / eff_entry_ref) < MIN_TP_PCT
+        ):
+            skipped += 1
+            continue
+
+        x_min_eff = min(x_min_val, sl_price) if direction == 1 else x_min_val
+        x_max_eff = max(x_max_val, sl_price) if direction == -1 else x_max_val
+
+        leverage = compute_optimal_leverage(
+            direction=direction,
+            entry_price=eff_entry_ref,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            x_min=x_min_eff,
+            x_max=x_max_eff,
+            delta=delta,
+            mu=mu,
+            sigma=sigma,
+            r_sq=r_sq,
+            max_leverage=MAX_LEVERAGE,
+        )
+
+        risk_budget = capital * (RISK_PCT * risk_mult) * leverage
+        desired_shares = risk_budget / sl_distance
+        max_shares_by_capital = (capital * MAX_POSITION_PCT * leverage) / eff_entry_ref
+        shares = float(math.floor(min(desired_shares, max_shares_by_capital)))
+        if shares < 1.0:
+            skipped += 1
+            continue
+
+        unit_fee_info = compute_alpaca_fees_and_costs(
+            shares=1.0, entry_price=eff_entry_ref, exit_price=tp_price, direction=direction
+        )
+        pos_fee_info = compute_alpaca_fees_and_costs(
+            shares=shares, entry_price=eff_entry_ref, exit_price=tp_price, direction=direction
+        )
+        required_min_delta = max(unit_fee_info["per_share_cost"], pos_fee_info["per_share_cost"])
+        if delta < required_min_delta:
+            skipped += 1
+            continue
+
+        consensus_ratio = dir_counts[direction] / max_models
+        filter_agreement_ratio = gen_filter_counts[cand["generator"]] / max_filters
+
+        stream_mult = 1.0
+        if stream_stats is not None:
+            st = stream_stats.get((cand["generator"], cand["filter"]))
+            if st is not None and st[0] >= STREAM_CONVICTION_MIN_TRADES:
+                shrunk_stream_pf = (st[1] + 50.0) / (st[2] + 50.0)
+                stream_mult = max(0.75, min(1.35, math.sqrt(shrunk_stream_pf)))
+
+        score = score_signal_candidate(
+            direction=direction,
+            entry_price=eff_entry_ref,
+            tp_price=tp_price,
+            sl_price=sl_price,
+            x_min=x_min_eff,
+            x_max=x_max_eff,
+            delta=delta,
+            mu=mu,
+            sigma=sigma,
+            r_sq=r_sq,
+            window_size=window_size,
+            consensus_ratio=consensus_ratio,
+            filter_agreement_ratio=filter_agreement_ratio,
+            selectivity=cand.get("selectivity", 0.0),
+            stream_conviction_mult=stream_mult,
+        )
+
+        if score > best_score:
+            best_score = score
+            pb_ttl = min(int(math.ceil(tau_star)), REVERSAL_PULLBACK_MAX_TTL) if use_staged_pb else 0
+            best_cand = {
+                **cand,
+                "tp_price": tp_price,
+                "sl_price": sl_price,
+                "sl_raw": sl_raw,
+                "eff_entry_ref": eff_entry_ref,
+                "leverage": leverage,
+                "shares": shares,
+                "score": score,
+                "tau_star": tau_star,
+                "use_staged_pb": use_staged_pb,
+                "pb_limit_price": pb_limit_price if use_staged_pb else last_close,
+                "pb_ttl": pb_ttl,
+                "w_pb": w_pb_cfg if use_staged_pb else 0.0,
+                "profile": probe_profile["profile"],
+            }
+
+    return best_cand, skipped, best_unentered_rev
+
+
+def evaluate_mid_probe_candidate(
+    pending_probes: list,
+    bar_idx: int,
+    decision_price: float,
+    capital: float,
+    risk_mult: float = 1.0,
+):
+    """
+    trading-guide.md Section 5 Table Row 4 ('Signal fired 1-2 bars ago & close is already near pullback_limit'):
+    If an unentered REVERSAL setup from 1-2 bars ago has pulled back into (sl_cushioned, pullback_limit] (LONG)
+    or [pullback_limit, sl_cushioned) (SHORT) with superior R/R >= 1.25 and TP >= 4.0%, enter 100% at next open.
+    """
+    active_probes = [p for p in pending_probes if p["sig_bar"] < bar_idx <= p["max_probe_bar"]]
+    for probe in active_probes:
+        direction = probe["direction"]
+        sl_price = probe["sl_price"]
+        tp_price = probe["tp_price"]
+        pb_limit = probe["pb_limit_price"]
+
+        in_probe_zone = (
+            (sl_price < decision_price <= pb_limit)
+            if direction == 1
+            else (pb_limit <= decision_price < sl_price)
+        )
+        if not in_probe_zone:
+            continue
+
+        tp_dist = direction * (tp_price - decision_price)
+        sl_dist = direction * (decision_price - sl_price)
+        rem_window = max(1, int(probe["window_size"]) - (bar_idx - int(probe["sig_bar"])))
+        if (
+            sl_dist <= 0.0
+            or tp_dist <= 0.0
+            or (tp_dist / sl_dist) < MID_PROBE_MIN_RR_RATIO
+            or (tp_dist / decision_price) < MIN_TP_PCT
+        ):
+            continue
+
+        x_min_eff = min(probe["x_min"], sl_price) if direction == 1 else probe["x_min"]
+        x_max_eff = max(probe["x_max"], sl_price) if direction == -1 else probe["x_max"]
+        leverage = compute_optimal_leverage(
+            direction=direction,
+            entry_price=decision_price,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            x_min=x_min_eff,
+            x_max=x_max_eff,
+            delta=probe["delta"],
+            mu=probe["mu"],
+            sigma=probe["sigma"],
+            r_sq=probe["r_sq"],
+            max_leverage=MAX_LEVERAGE,
+        )
+
+        risk_budget = capital * (RISK_PCT * risk_mult) * leverage
+        shares = float(math.floor(min(risk_budget / sl_dist, (capital * MAX_POSITION_PCT * leverage) / decision_price)))
+        if shares < 1.0:
+            continue
+
+        unit_fee = compute_alpaca_fees_and_costs(1.0, decision_price, tp_price, direction)
+        pos_fee = compute_alpaca_fees_and_costs(shares, decision_price, tp_price, direction)
+        if probe["delta"] < max(unit_fee["per_share_cost"], pos_fee["per_share_cost"]):
+            continue
+
+        cand = {
+            **probe,
+            "window_size": rem_window,
+            "eff_entry_ref": decision_price,
+            "leverage": leverage,
+            "shares": shares,
+            "use_staged_pb": False,
+            "pb_limit_price": decision_price,
+            "pb_ttl": 0,
+            "w_pb": 0.0,
+            "is_mid_probe": True,
+        }
+        return cand, []
+
+    return None, active_probes
+
+
+def format_today_signal_record(
+    symbol: str,
+    timestamp: str,
+    last_close: float,
+    best_cand: dict,
+    probe_profile: dict,
+) -> dict:
+    direction = best_cand["direction"]
+    reason = best_cand.get("reason", "CONTINUATION")
+    tp_price = best_cand["tp_price"]
+    sl_price = best_cand["sl_price"]
+    use_pb = bool(best_cand.get("use_staged_pb", False))
+    w_pb = float(best_cand.get("w_pb", 0.0))
+    pb_lim = float(best_cand.get("pb_limit_price", last_close))
+    eff_ref = float(best_cand.get("eff_entry_ref", last_close))
+    sl_dist = abs(eff_ref - sl_price)
+    tp_dist = abs(tp_price - eff_ref)
+    rr_ratio = round(tp_dist / sl_dist, 2) if sl_dist > 0.0 else 0.0
+
+    if best_cand.get("is_mid_probe", False):
+        entry_plan = "100% MKT (MID-PROBE)"
+    elif use_pb and w_pb > 0.0:
+        core_pct = int(round((1.0 - w_pb) * 100))
+        pb_pct = int(round(w_pb * 100))
+        entry_plan = f"{core_pct}% MKT + {pb_pct}% LMT@{pb_lim:.2f} (TTL={best_cand.get('pb_ttl', 1)}d)"
+    else:
+        entry_plan = "100% MKT"
+
+    return {
+        "Symbol": symbol,
+        "Timestamp": timestamp,
+        "Generator": best_cand["generator"],
+        "Filter": best_cand["filter"],
+        "Signal": "BUY (LONG)" if direction == 1 else "SELL (SHORT)",
+        "Reason": reason,
+        "Profile": probe_profile["profile"],
+        "Entry Plan": entry_plan,
+        "Close ($)": round(last_close, 4),
+        "Pullback ($)": round(pb_lim, 4),
+        "TP ($)": round(tp_price, 4),
+        "SL ($)": round(sl_price, 4),
+        "R/R": rr_ratio,
+        "Leverage": f"{best_cand['leverage']}x",
+        "Tau (Bars)": round(float(best_cand.get("tau_star", 0.0)), 2),
+        "Horizon (Bars)": best_cand["window_size"],
+        "Whipsaw (%)": probe_profile["whipsaw_pct"],
+        "Win MAE (%)": probe_profile["win_mae_pct"],
+        "μ (%)": round(best_cand["mu"] * 100.0, 3),
+        "σ (%)": round(best_cand["sigma"] * 100.0, 3),
+        "δ ($)": round(best_cand["delta"], 4),
+    }
+
+
+def extract_today_signal_from_loaded(
+    symbol: str,
+    base_df: pd.DataFrame,
+    signals_by_bar: dict,
+    probe_profile: dict = None,
+    stream_stats: dict = None,
+    risk_mult: float = 1.0,
+    pending_mid_probes: list = None,
+    enable_mid_probe: bool = True,
+):
+    if base_df is None or base_df.empty or not signals_by_bar:
+        return None
+
+    if probe_profile is None:
+        probe_profile = resolve_probe_profile(0, 0, [], False)
+
+    today_date = datetime.date.today()
+    today_str = today_date.isoformat()
+    ts_str = base_df["timestamp"].astype(str).str.slice(0, 10)
+    is_today = ts_str == today_str
+    if not is_today.any():
+        try:
+            ts_dt = pd.to_datetime(base_df["timestamp"], errors="coerce")
+            is_today = ts_dt.dt.date == today_date
+        except Exception:
+            return None
+
+    matching_rows = list(base_df.index[is_today])
+    if not matching_rows:
+        return None
+
+    t = matching_rows[-1]
+    last_close = float(base_df.at[t, "close"])
+    timestamp = str(base_df.at[t, "timestamp"])
+
+    best_cand = None
+    if t in signals_by_bar:
+        best_cand, _, _ = select_best_candidate_at_bar(
+            signals_by_bar[t],
+            last_close,
+            INITIAL_CAPITAL,
+            probe_profile=probe_profile,
+            stream_stats=stream_stats,
+            risk_mult=risk_mult,
+        )
+    elif enable_mid_probe and pending_mid_probes:
+        best_cand, _ = evaluate_mid_probe_candidate(
+            pending_mid_probes, t, last_close, INITIAL_CAPITAL, risk_mult=risk_mult
+        )
+
+    if best_cand is None:
+        return None
+
+    return format_today_signal_record(symbol, timestamp, last_close, best_cand, probe_profile)
+
+
+def evaluate_symbol_task(task_tuple):
+    if len(task_tuple) == 3:
+        symbol, symbol_entries, sim_opts = task_tuple
+    else:
+        symbol, symbol_entries = task_tuple
+        sim_opts = {}
+
+    enable_adaptive_profiles = sim_opts.get("adaptive_profiles", True)
+    enable_conviction_sizing = sim_opts.get("conviction_sizing", True)
+    enable_mid_probe = sim_opts.get("mid_probe", True)
+    enable_open_rr_guard = sim_opts.get("open_rr_guard", False)
+
+    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries)
+    if base_df is None or len(base_df) < MIN_RECORDS or not signals_by_bar:
+        return None
+
+    closes = base_df["close"].astype(float).values
+    opens = base_df["open"].astype(float).values if "open" in base_df.columns else closes
+    highs = base_df["high"].astype(float).values if "high" in base_df.columns else closes
+    lows = base_df["low"].astype(float).values if "low" in base_df.columns else closes
+    n = len(base_df)
+
+    capital = float(INITIAL_CAPITAL)
+    peak_capital = capital
+    max_drawdown_pct = 0.0
+
+    evaluations = 0
+    skipped_low_delta = 0
+    gap_aborts = 0
+    tp_hits = 0
+    sl_hits = 0
+    timeout_exits = 0
+    winning_trades = 0
+    long_wins = 0
+    short_wins = 0
+    cont_trades = 0
+    rev_trades = 0
+    pb_fills = 0
+    mid_probe_entries = 0
+
+    gross_profit = 0.0
+    gross_loss = 0.0
+    total_fees_paid = 0.0
+    holding_bars_list = []
+    leverages_used = []
+    generator_selections = Counter()
+    filter_selections = Counter()
+
+    # Strictly causal walk-forward state (only resolved events with resolve_idx <= t are visible at bar t)
+    resolved_events = []
+    ptr_ev = 0
+    hist_evals = 0
+    hist_gp = 0.0
+    hist_gl = 0.0
+    hist_sl_total = 0
+    hist_sl_whipsaw = 0
+    hist_win_maes = []
+    stream_stats = {}
+    pending_mid_probes = []
+
+    active_until_idx = -1
+    all_signal_bars = set(signals_by_bar.keys())
+
+    t = 0
+    while t < n - 1:
+        if capital <= 0.0:
+            break
+
+        # Advance causal history strictly completed at or before bar t
+        if resolved_events:
+            resolved_events.sort(key=lambda item: item[0])
+            while ptr_ev < len(resolved_events) and resolved_events[ptr_ev][0] <= t:
+                _, ev_kind, ev_val, g_nm, f_nm, npnl = resolved_events[ptr_ev]
+                if ev_kind == "TRADE":
+                    hist_evals += 1
+                    if npnl > 0.0:
+                        hist_gp += npnl
+                    else:
+                        hist_gl += abs(npnl)
+                    st = stream_stats.setdefault((g_nm, f_nm), [0, 0.0, 0.0])
+                    st[0] += 1
+                    if npnl > 0.0:
+                        st[1] += npnl
+                    else:
+                        st[2] += abs(npnl)
+                elif ev_kind == "WIN_MAE":
+                    hist_win_maes.append(ev_val)
+                elif ev_kind == "SL":
+                    hist_sl_total += 1
+                    if ev_val > 0.5:
+                        hist_sl_whipsaw += 1
+                ptr_ev += 1
+
+        if t <= active_until_idx:
+            # If a multi-bar REVERSAL fires right as an active trade is closing (within 2 bars),
+            # record it so evaluate_mid_probe_candidate can enter if price probes pullback_limit once flat.
+            if enable_mid_probe and t in all_signal_bars and (active_until_idx - t) < REVERSAL_PULLBACK_MAX_TTL:
+                dp_busy = float(closes[t])
+                if np.isfinite(dp_busy) and dp_busy > 0.0:
+                    prof_busy = resolve_probe_profile(
+                        hist_sl_total, hist_sl_whipsaw, hist_win_maes, enable_adaptive_profiles
+                    )
+                    _, _, rev_busy = select_best_candidate_at_bar(
+                        signals_by_bar[t], dp_busy, capital, probe_profile=prof_busy, stream_stats=stream_stats
+                    )
+                    if rev_busy is not None and (t + rev_busy["pb_ttl"]) > active_until_idx:
+                        pending_mid_probes.append({
+                            **rev_busy,
+                            "sig_bar": t,
+                            "max_probe_bar": t + rev_busy["pb_ttl"],
+                            "profile": prof_busy["profile"],
+                        })
+            t += 1
+            continue
+
+        decision_price = float(closes[t])
+        if not np.isfinite(decision_price) or decision_price <= 0.0:
+            t += 1
+            continue
+
+        probe_profile = resolve_probe_profile(
+            hist_sl_total, hist_sl_whipsaw, hist_win_maes, enable_adaptive_profiles
+        )
+        risk_mult = compute_conviction_risk_multiplier(
+            hist_evals, hist_gp, hist_gl, enable_conviction_sizing
+        )
+
+        best_cand = None
+        if t in all_signal_bars:
+            best_cand, skipped_count, unentered_rev = select_best_candidate_at_bar(
+                signals_by_bar[t],
+                decision_price,
+                capital,
+                probe_profile=probe_profile,
+                stream_stats=stream_stats,
+                risk_mult=risk_mult,
+            )
+            if best_cand is None:
+                if skipped_count > 0:
+                    skipped_low_delta += 1
+                if enable_mid_probe and unentered_rev is not None:
+                    pending_mid_probes.append({
+                        **unentered_rev,
+                        "sig_bar": t,
+                        "max_probe_bar": t + unentered_rev["pb_ttl"],
+                        "profile": probe_profile["profile"],
+                    })
+        elif enable_mid_probe and pending_mid_probes:
+            best_cand, pending_mid_probes = evaluate_mid_probe_candidate(
+                pending_mid_probes, t, decision_price, capital, risk_mult=risk_mult
+            )
+
+        if best_cand is None:
+            t += 1
+            continue
+
+        entry_price = float(opens[t + 1])
+        if not np.isfinite(entry_price) or entry_price <= 0.0:
+            t += 1
+            continue
+
+        if is_split_discontinuity(decision_price, entry_price, float(highs[t + 1]), float(lows[t + 1])):
+            skipped_low_delta += 1
+            t += 1
+            continue
+
+        direction = best_cand["direction"]
+        reason = best_cand.get("reason", "CONTINUATION")
+        tp_price = best_cand["tp_price"]
+        sl_price = best_cand["sl_price"]
+        sl_raw = best_cand["sl_raw"]
+        leverage = best_cand["leverage"]
+        total_shares = best_cand["shares"]
+        w_pb_use = float(best_cand.get("w_pb", 0.0))
+
+        # Section 3 Rules 1-2: Open-Inside-Channel & Gap-Past-Stop Abort
+        # Never enter at open[t + 1] if open has already breached sl_cushioned or already crossed tp_price.
+        open_tp_dist = direction * (tp_price - entry_price)
+        open_sl_dist = direction * (entry_price - sl_price)
+        if open_sl_dist <= 0.0 or open_tp_dist <= 0.0:
+            gap_aborts += 1
+            t += 1
+            continue
+
+        # Optional strict open-gap R/R floor check
+        if enable_open_rr_guard:
+            if (open_tp_dist / open_sl_dist) < MIN_RR_RATIO or (open_tp_dist / entry_price) < MIN_OPEN_TP_PCT:
+                gap_aborts += 1
+                if enable_mid_probe and reason == "REVERSAL" and best_cand.get("pb_ttl", 0) >= 1:
+                    pending_mid_probes.append({
+                        **best_cand,
+                        "sig_bar": t,
+                        "max_probe_bar": t + int(best_cand.get("pb_ttl", 1)),
+                    })
+                t += 1
+                continue
+
+        # Section 3 Rule 4: Open-Adjusted 1% Equity Risk Cap
+        # If an overnight gap widened the distance to sl_cushioned by > 10%, trim shares so dollar risk stays bounded.
+        ref_sl_dist = abs(float(best_cand.get("eff_entry_ref", decision_price)) - sl_price)
+        if open_sl_dist > OPEN_RISK_WIDEN_TOLERANCE * max(ref_sl_dist, 1e-9):
+            risk_budget_open = capital * (RISK_PCT * risk_mult) * leverage
+            sh_open_cap = float(math.floor(min(
+                risk_budget_open / open_sl_dist,
+                (capital * MAX_POSITION_PCT * leverage) / entry_price,
+            )))
+            if sh_open_cap < 1.0:
+                gap_aborts += 1
+                t += 1
+                continue
+            total_shares = min(total_shares, sh_open_cap)
+
+        # Section 5 Stage 3 Execution: Core Market-on-Open tranche + resting Pullback Limit tranche
+        use_pb = bool(best_cand.get("use_staged_pb", False)) and w_pb_use > 0.0 and total_shares >= 2.0
+        pb_limit_price = float(best_cand.get("pb_limit_price", entry_price))
+        pb_ttl = int(best_cand.get("pb_ttl", 0))
+
+        if use_pb:
+            # If open[t+1] already opened inside (sl_cushioned, pullback_limit], fill 100% right at open[t+1]
+            if (
+                (direction == 1 and sl_price < entry_price <= pb_limit_price)
+                or (direction == -1 and pb_limit_price <= entry_price < sl_price)
+            ):
+                sh_core = total_shares
+                sh_pb = 0.0
+                use_pb = False
+            else:
+                sh_pb = float(math.floor(total_shares * w_pb_use))
+                sh_core = total_shares - sh_pb
+                if sh_pb < 1.0 or sh_core < 1.0:
+                    sh_core = total_shares
+                    sh_pb = 0.0
+                    use_pb = False
+        else:
+            sh_core = total_shares
+            sh_pb = 0.0
+
+        pb_filled = False
+        pb_fill_price = 0.0
+        pb_max_idx = t + pb_ttl
+        horizon_end_idx = t + int(best_cand["window_size"])
+
+        evaluations += 1
+        if reason == "REVERSAL":
+            rev_trades += 1
+        else:
+            cont_trades += 1
+        if best_cand.get("is_mid_probe", False):
+            mid_probe_entries += 1
+
+        leverages_used.append(leverage)
+        generator_selections[best_cand["generator"]] += 1
+        filter_selections[best_cand["filter"]] += 1
+
+        exit_price = None
+        exit_idx = None
+        exit_reason = None
+        hit_raw_sl_idx = None
+
+        for idx in range(t + 1, n):
+            b_open = float(opens[idx])
+            b_high = float(highs[idx])
+            b_low = float(lows[idx])
+            b_close = float(closes[idx])
+
+            if idx > (t + 1) and is_split_discontinuity(float(closes[idx - 1]), b_open, b_high, b_low):
+                exit_price = float(closes[idx - 1])
+                exit_idx = idx - 1
+                exit_reason = "TIMEOUT"
+                break
+
+            # Track raw barrier touches within W to update causal whipsaw_pct after window resolution
+            if hit_raw_sl_idx is None and idx <= horizon_end_idx:
+                if (direction == 1 and b_low <= sl_raw) or (direction == -1 and b_high >= sl_raw):
+                    hit_raw_sl_idx = idx
+
+            # Fill resting pullback limit tranche if price probes pb_limit_price within [t + 1, t + pb_ttl]
+            if use_pb and not pb_filled and idx <= pb_max_idx:
+                if direction == 1 and b_open > sl_price:
+                    if b_open <= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = b_open
+                    elif b_low <= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = pb_limit_price
+                elif direction == -1 and b_open < sl_price:
+                    if b_open >= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = b_open
+                    elif b_high >= pb_limit_price:
+                        pb_filled = True
+                        pb_fill_price = pb_limit_price
+
+            if direction == 1:
+                if b_open <= sl_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "SL"; break
+                if b_open >= tp_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "TP"; break
+
+                hit_sl = b_low <= sl_price
+                hit_tp = b_high >= tp_price
+                if hit_sl:
+                    exit_price = sl_price; exit_idx = idx; exit_reason = "SL"; break
+                if hit_tp:
+                    exit_price = tp_price; exit_idx = idx; exit_reason = "TP"; break
+            else:
+                if b_open >= sl_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "SL"; break
+                if b_open <= tp_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "TP"; break
+
+                hit_sl = b_high >= sl_price
+                hit_tp = b_low <= tp_price
+                if hit_sl:
+                    exit_price = sl_price; exit_idx = idx; exit_reason = "SL"; break
+                if hit_tp:
+                    exit_price = tp_price; exit_idx = idx; exit_reason = "TP"; break
+
+            if idx == n - 1:
+                exit_price = b_close; exit_idx = idx; exit_reason = "TIMEOUT"; break
+
+        if pb_filled and sh_pb > 0.0:
+            pb_fills += 1
+
+        if exit_reason == "TP":
+            tp_hits += 1
+        elif exit_reason == "SL":
+            sl_hits += 1
+        else:
+            timeout_exits += 1
+
+        core_fees = compute_alpaca_fees_and_costs(
+            shares=sh_core, entry_price=entry_price, exit_price=exit_price, direction=direction
+        )
+        total_fees = core_fees["total_cost"]
+        gross_pnl = sh_core * (exit_price - entry_price) * direction
+
+        if pb_filled and sh_pb > 0.0:
+            pb_fees = compute_alpaca_fees_and_costs(
+                shares=sh_pb, entry_price=pb_fill_price, exit_price=exit_price, direction=direction
+            )
+            total_fees += pb_fees["total_cost"]
+            gross_pnl += sh_pb * (exit_price - pb_fill_price) * direction
+
+        total_fees_paid += total_fees
+        net_pnl = gross_pnl - total_fees
+
+        capital += net_pnl
+        active_until_idx = exit_idx
+        bars_held = (exit_idx - (t + 1)) + 1
+        holding_bars_list.append(bars_held)
+
+        # Queue strictly causal diagnostic updates at their exact resolution bar!
+        if exit_reason == "TP":
+            raw_sl_dist = abs(decision_price - sl_raw)
+            if raw_sl_dist > 0.0:
+                if direction == 1:
+                    adv_exc = max(0.0, decision_price - float(np.min(lows[t + 1 : exit_idx + 1])))
+                else:
+                    adv_exc = max(0.0, float(np.max(highs[t + 1 : exit_idx + 1])) - decision_price)
+                resolved_events.append((exit_idx, "WIN_MAE", min(1.0, adv_exc / raw_sl_dist), "", "", 0.0))
+
+        if hit_raw_sl_idx is not None:
+            check_end = min(horizon_end_idx, n - 1)
+            whipsawed = 0.0
+            for k_w in range(hit_raw_sl_idx + 1, check_end + 1):
+                if (direction == 1 and highs[k_w] >= tp_price) or (direction == -1 and lows[k_w] <= tp_price):
+                    whipsawed = 1.0
+                    break
+            resolved_events.append((check_end, "SL", whipsawed, "", "", 0.0))
+
+        resolved_events.append((exit_idx, "TRADE", 0.0, best_cand["generator"], best_cand["filter"], net_pnl))
+
+        if net_pnl > 0.0:
+            winning_trades += 1
+            if direction == 1:
+                long_wins += 1
+            else:
+                short_wins += 1
+            gross_profit += net_pnl
+        else:
+            gross_loss += abs(net_pnl)
+
+        if capital > peak_capital:
+            peak_capital = capital
+        elif peak_capital > 0.0:
+            dd = ((peak_capital - capital) / peak_capital) * 100.0
+            if dd > max_drawdown_pct:
+                max_drawdown_pct = dd
+
+        t += 1
+
+    # Flush all remaining resolved events up to n - 1 for end-of-history today-signal diagnostics
+    if resolved_events:
+        resolved_events.sort(key=lambda item: item[0])
+        while ptr_ev < len(resolved_events):
+            _, ev_kind, ev_val, g_nm, f_nm, npnl = resolved_events[ptr_ev]
+            if ev_kind == "TRADE":
+                hist_evals += 1
+                if npnl > 0.0:
+                    hist_gp += npnl
+                else:
+                    hist_gl += abs(npnl)
+                st = stream_stats.setdefault((g_nm, f_nm), [0, 0.0, 0.0])
+                st[0] += 1
+                if npnl > 0.0:
+                    st[1] += npnl
+                else:
+                    st[2] += abs(npnl)
+            elif ev_kind == "WIN_MAE":
+                hist_win_maes.append(ev_val)
+            elif ev_kind == "SL":
+                hist_sl_total += 1
+                if ev_val > 0.5:
+                    hist_sl_whipsaw += 1
+            ptr_ev += 1
+
+    final_profile = resolve_probe_profile(
+        hist_sl_total, hist_sl_whipsaw, hist_win_maes, enable_adaptive_profiles
+    )
+    final_risk_mult = compute_conviction_risk_multiplier(
+        hist_evals, hist_gp, hist_gl, enable_conviction_sizing
+    )
+    today_sig = extract_today_signal_from_loaded(
+        symbol,
+        base_df,
+        signals_by_bar,
+        probe_profile=final_profile,
+        stream_stats=stream_stats,
+        risk_mult=final_risk_mult,
+        pending_mid_probes=pending_mid_probes,
+        enable_mid_probe=enable_mid_probe,
+    )
+
+    if evaluations == 0:
+        return None
+
+    win_rate = (winning_trades / evaluations) * 100.0
+    tp_rate = (tp_hits / evaluations) * 100.0
+    sl_rate = (sl_hits / evaluations) * 100.0
+    total_return_pct = ((capital - INITIAL_CAPITAL) / INITIAL_CAPITAL) * 100.0
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0.0 else np.inf
+    avg_hold_bars = float(np.mean(holding_bars_list)) if holding_bars_list else 0.0
+    avg_leverage = int(math.ceil(float(np.mean(leverages_used)))) if leverages_used else 1
+    top_gen = generator_selections.most_common(1)[0][0] if generator_selections else "N/A"
+    top_fil = filter_selections.most_common(1)[0][0] if filter_selections else "N/A"
+
+    return {
+        "Symbol": symbol,
+        "Best Generator": top_gen,
+        "Best Filter": top_fil,
+        "Evaluations": evaluations,
+        "δ < Fees": skipped_low_delta,
+        "Gap Aborts": gap_aborts,
+        "Wins": winning_trades,
+        "Long Wins": long_wins,
+        "Short Wins": short_wins,
+        "Cont Trades": cont_trades,
+        "Rev Trades": rev_trades,
+        "PB Fills": pb_fills,
+        "Mid-Probe Entries": mid_probe_entries,
+        "TP Hits": tp_hits,
+        "SL Hits": sl_hits,
+        "Timeouts": timeout_exits,
+        "Win Rate (%)": round(win_rate, 2),
+        "TP Hit Rate (%)": round(tp_rate, 2),
+        "SL Hit Rate (%)": round(sl_rate, 2),
+        "Whipsaw (%)": final_profile["whipsaw_pct"],
+        "Win MAE (%)": final_profile["win_mae_pct"],
+        "Probe Profile": final_profile["profile"],
+        "Optimal Leverage": avg_leverage,
+        "Total Fees ($)": round(total_fees_paid, 2),
+        "Profit Factor": round(profit_factor, 2),
+        "Max Drawdown (%)": round(max_drawdown_pct, 2),
+        "Return (%)": round(total_return_pct, 2),
+        "Final Capital ($)": round(capital, 2),
+        "Avg Hold Bars": round(avg_hold_bars, 2),
+        "_today_signal": today_sig,
+    }
+
+
+def extract_latest_trading_signal_task(task_tuple):
+    symbol, symbol_entries = task_tuple[:2]
+    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries)
+    return extract_today_signal_from_loaded(symbol, base_df, signals_by_bar)
+
+
+def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
+    today_str = datetime.date.today().isoformat()
+    print(f"\n{'=' * 140}")
+    print(f"  ALPACA TRADING-GUIDE OVERNIGHT ACTIVE SIGNALS MONITOR — System Date: {today_str}")
+    print(f"{'=' * 140}")
+
+    try:
+        df_report = pd.read_csv(output_file)
+    except Exception:
+        df_report = pd.DataFrame()
+
+    report_map = {}
+    if not df_report.empty and "Symbol" in df_report.columns:
+        for _, row in df_report.iterrows():
+            report_map[str(row["Symbol"])] = row
+
+    filtered_tasks = [t for t in symbol_tasks if t[0] in report_map]
+    if not filtered_tasks:
+        print(f"\n[INFO] No evaluated symbols in {output_file} to scan for signals.\n")
+        print(f"{'=' * 140}\n")
+        return
+
+    if precomputed_signals is not None:
+        raw_signals = [s for s in precomputed_signals if s is not None and s.get("Symbol") in report_map]
+    else:
+        with Pool(cpu_count()) as pool:
+            results = pool.map(extract_latest_trading_signal_task, filtered_tasks)
+        raw_signals = [r for r in results if r is not None]
+
+    if not raw_signals:
+        print(f"\n[INFO] No active signals found for today ({today_str}) across {len(filtered_tasks)} symbols.\n")
+        print(f"{'=' * 140}\n")
+        return
+
+    active_signals = []
+    for r in raw_signals:
+        sym = r["Symbol"]
+        perf = report_map.get(sym)
+        if perf is None:
+            continue
+        r["Hist Win (%)"] = pd.to_numeric(perf.get("Win Rate (%)", np.nan), errors="coerce")
+        r["Hist PF"] = pd.to_numeric(perf.get("Profit Factor", np.nan), errors="coerce")
+        r["Hist DD (%)"] = pd.to_numeric(perf.get("Max Drawdown (%)", np.nan), errors="coerce")
+        r["Hist Ret (%)"] = pd.to_numeric(perf.get("Return (%)", np.nan), errors="coerce")
+        active_signals.append(r)
+
+    if not active_signals:
+        print(f"\n[INFO] No active signals generated on {today_str}.\n")
+        print(f"{'=' * 140}\n")
+        return
+
+    df_signals = pd.DataFrame(active_signals)
+    ordered_cols = [
+        "Symbol", "Timestamp", "Generator", "Filter", "Signal", "Reason", "Profile", "Entry Plan",
+        "Close ($)", "Pullback ($)", "TP ($)", "SL ($)",
+        "R/R", "Leverage", "Tau (Bars)", "Horizon (Bars)", "Whipsaw (%)", "Win MAE (%)",
+        "Hist Win (%)", "Hist PF", "Hist DD (%)", "Hist Ret (%)",
+    ]
+    df_signals = df_signals[ordered_cols].replace([np.inf, -np.inf], np.nan).dropna()
+
+    if df_signals.empty:
+        print(f"\n[INFO] No valid non-NaN active signals generated on {today_str}.\n")
+        print(f"{'=' * 140}\n")
+        return
+
+    df_signals = df_signals.sort_values(
+        by=["Hist Ret (%)", "Hist PF", "R/R"],
+        ascending=[False, False, False],
+    ).reset_index(drop=True)
+
+    print(f"\nFound {len(df_signals)} active signal(s) on session date {today_str} for execution at next open (t + 1):\n")
+    print(df_signals.to_string(index=False))
+    print(f"\n{'=' * 140}\n")
+
+
+def process_trading_simulation(
+    input_dir,
+    output_file,
+    notify_today=False,
+    workers=None,
+    adaptive_profiles=True,
+    conviction_sizing=True,
+    mid_probe=True,
+    open_rr_guard=False,
+):
+    input_path = Path(input_dir)
+    if not input_path.is_dir():
+        raise NotADirectoryError(f"Input directory does not exist: {input_dir}")
+
+    symbol_map = discover_symbol_files(input_path)
+    if not symbol_map:
+        raise FileNotFoundError(f"No ensemble CSV files found under {input_dir}")
+
+    sim_opts = {
+        "adaptive_profiles": adaptive_profiles,
+        "conviction_sizing": conviction_sizing,
+        "mid_probe": mid_probe,
+        "open_rr_guard": open_rr_guard,
+    }
+
+    symbol_tasks = [
+        (sym, entries, sim_opts)
+        for sym, entries in sorted(symbol_map.items(), key=lambda item: item[0])
+    ]
+    n_workers = int(workers) if workers and workers > 0 else cpu_count()
+    print(
+        f"Simulating Trading-Guide Playbook across {len(symbol_tasks)} symbols "
+        f"({len(GENERATOR_NAMES)} generators x {len(FILTER_NAMES)} filters) using {n_workers} CPU cores..."
+    )
+
+    with Pool(n_workers) as pool:
+        summaries = pool.map(evaluate_symbol_task, symbol_tasks)
+
+    valid_records = []
+    today_signals = []
+    for res in summaries:
+        if res is None:
+            continue
+        today_sig = res.pop("_today_signal", None)
+        if today_sig is not None:
+            today_signals.append(today_sig)
+        valid_records.append(res)
+
+    if not valid_records:
+        print("No valid trade data processed.")
+        return
+
+    df_results = pd.DataFrame(valid_records)
+    df_results = df_results.sort_values(
+        by=["Return (%)", "Max Drawdown (%)"],
+        ascending=[False, True],
+    ).reset_index(drop=True)
+    df_results["Final Capital ($)"] = df_results["Final Capital ($)"].map(
+        lambda amount: f"${amount:,.2f}"
+    )
+
+    output_path = Path(output_file)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df_results.to_csv(output_path, index=False)
+
+    print(f"Saved {len(valid_records)} trading symbol records to {output_file}")
+    print(df_results.head(20).to_string())
+
+    if notify_today:
+        notify_active_signals(
+            symbol_tasks=symbol_tasks,
+            output_file=output_file,
+            precomputed_signals=today_signals,
+        )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Simulate Alpaca Signal Trading applying the full documents/trading-guide.md playbook: "
+            "open-channel & gap-past-stop guardrails, open-adjusted 1% risk caps, walk-forward stream "
+            "& symbol conviction sizing, adaptive ticker probe profiles (whipsaw_pct / win_mae_pct), "
+            "2-tranche REVERSAL execution, and mid-probe pullback entries."
+        )
+    )
+    parser.add_argument(
+        "input_dir",
+        metavar="input-dir",
+        help="Input directory containing <generator>/<filter>/<symbol>.csv files (usually results/ensemble).",
+    )
+    parser.add_argument(
+        "output_file",
+        metavar="output-file",
+        help="Destination path for the resulting trading summary CSV (e.g. documents/trading.csv).",
+    )
+    parser.add_argument(
+        "--notify-today",
+        "--notify-tody",
+        dest="notify_today",
+        action="store_true",
+        help="Inspect the latest session row across symbols and print active trade signals to stdout.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of parallel worker processes (default: all CPUs).",
+    )
+    parser.add_argument(
+        "--strict-open-rr",
+        action="store_true",
+        help="Also abort entries at t+1 if overnight gap compresses open R/R < 0.65 or remaining TP < 3.0%.",
+    )
+    parser.add_argument(
+        "--no-adaptive-profiles",
+        action="store_true",
+        help="Disable causal walk-forward ticker probe profile adaptation (whipsaw_pct / win_mae_pct).",
+    )
+    parser.add_argument(
+        "--no-conviction-sizing",
+        action="store_true",
+        help="Disable causal walk-forward high-conviction sizing (Profit Factor >= 1.25 / >= 1.50).",
+    )
+    parser.add_argument(
+        "--no-mid-probe",
+        action="store_true",
+        help="Disable 1-2 bar mid-probe delayed REVERSAL pullback entries.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    process_trading_simulation(
+        input_dir=args.input_dir,
+        output_file=args.output_file,
+        notify_today=args.notify_today,
+        workers=args.workers,
+        adaptive_profiles=not args.no_adaptive_profiles,
+        conviction_sizing=not args.no_conviction_sizing,
+        mid_probe=not args.no_mid_probe,
+        open_rr_guard=args.strict_open_rr,
+    )
