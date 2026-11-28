@@ -24,7 +24,7 @@ using namespace stats;
 using namespace slice;
 
 namespace filter {
-    constexpr size_t MATRIX_PRODUCT_DIM          = 12; // m x m unimodular matrices M_j in SL(12, R)
+    constexpr size_t MATRIX_PRODUCT_DIM          = 16; // m x m unimodular matrices M_j in SL(16, R), m >= 4
     constexpr int MATRIX_PRODUCT_MATRICES_COUNT  = 7;  // n columns in Matrix Product Packet
     constexpr int MATRIX_PRODUCT_UNSOLVABLE      = -1;
     constexpr int MATRIX_PRODUCT_MORE_DATA       = 0;
@@ -36,6 +36,9 @@ namespace filter {
         MATRIX_PRODUCT_SYS_ROWS * MATRIX_PRODUCT_SYS_COLUMNS + static_cast<int>(MIN_FILTER_BARS),
         MATRIX_PRODUCT_SCALE_WINDOW
     );
+    constexpr double MATRIX_PRODUCT_R2_THRESHOLD = 0.95;
+
+    static_assert(MATRIX_PRODUCT_DIM >= 4, "MATRIX_PRODUCT_DIM must be >= 4 to embed arbitrary SL(2, R) LCT matrices with exact z^T M z = z_0.");
 
     constexpr double mpt_abs(double v) noexcept {
         return v >= 0.0 ? v : -v;
@@ -64,9 +67,9 @@ namespace filter {
         return res;
     }
 
-    // Binomial vector parameters: Z = [C(m,0) a^m b^0, C(m,1) a^(m-1) b^1, ..., C(m,m) a^0 b^m], m = 12
+    // Binomial vector parameters: Z = [C(m,0) a^m b^0, C(m,1) a^(m-1) b^1, ..., C(m,m) a^0 b^m], m = 16
     constexpr double MATRIX_PRODUCT_A  = 1.0;
-    constexpr double MATRIX_PRODUCT_B  = 0.0625;
+    constexpr double MATRIX_PRODUCT_B  = 0.0625; // 1 / 16 = 2^-4
     constexpr double MATRIX_PRODUCT_Z0 = mpt_pow_uint(MATRIX_PRODUCT_A, MATRIX_PRODUCT_DIM);
 
     constexpr auto generate_matrix_product_z() noexcept {
@@ -81,17 +84,27 @@ namespace filter {
 
     inline constexpr array<double, MATRIX_PRODUCT_DIM> MATRIX_PRODUCT_Z = generate_matrix_product_z();
 
-    // Guardrail 1 (Skew-symmetric & isotropic null-cone avoidance) and Guardrail 2 (O(0.25)-O(3.0) spectral regime)
+    // Guardrail 1 (Symplectic minor, skew-symmetric & null-cone avoidance) and Guardrail 2 (Spectral & Weyl passband)
+    constexpr double MATRIX_PRODUCT_MIN_MINOR2         = 0.25;
     constexpr double MATRIX_PRODUCT_MIN_SYM_TO_SKEW_SQ = 1.50;
     constexpr double MATRIX_PRODUCT_MIN_ALIGN_COS      = 0.35;
     constexpr double MATRIX_PRODUCT_OMEGA_MIN          = 0.25;
     constexpr double MATRIX_PRODUCT_OMEGA_MAX          = 3.00;
     constexpr double MATRIX_PRODUCT_MIN_OMEGA_GAP      = 0.30;
+    constexpr double MATRIX_PRODUCT_MIN_WEYL_SHIFT     = 0.10;
 
     struct MatrixMxM {
         array<array<double, MATRIX_PRODUCT_DIM>, MATRIX_PRODUCT_DIM> m;
     };
-    using Matrix12x12 = MatrixMxM;
+    using Matrix16x16 = MatrixMxM;
+
+    /// Induced unimodular SL(2, R) canonical phase-space block \widehat{L}(M) = [alpha, beta; gamma, delta].
+    struct CanonicalSL2Block {
+        double alpha;
+        double beta;
+        double gamma;
+        double delta;
+    };
 
     constexpr MatrixMxM mpt_identity() noexcept {
         MatrixMxM I{};
@@ -153,6 +166,37 @@ namespace filter {
         return det;
     }
 
+    /// Leading 2x2 symplectic minor \Delta_2(M) = M_{00} M_{11} - M_{01} M_{10}.
+    constexpr double mpt_leading_minor2(const MatrixMxM & M) noexcept {
+        return M.m[0][0] * M.m[1][1] - M.m[0][1] * M.m[1][0];
+    }
+
+    /// Induced unimodular SL(2, R) canonical block \widehat{L}(M) = \Delta_2(M)^{-1/2} M_{[0..1, 0..1]}.
+    constexpr CanonicalSL2Block mpt_canonical_sl2(const MatrixMxM & M) noexcept {
+        const double d2 = mpt_leading_minor2(M);
+        if (d2 <= 0.0) {
+            return {0.0, 0.0, 0.0, 0.0};
+        }
+        const double inv_rt = 1.0 / ce_sqrt(d2);
+        return {
+            M.m[0][0] * inv_rt,
+            M.m[0][1] * inv_rt,
+            M.m[1][0] * inv_rt,
+            M.m[1][1] * inv_rt
+        };
+    }
+
+    /// Compute c_{\beta_M} = 1 / \sqrt{2 \pi i \beta_M} using the principal branch of the complex square root for \beta_M != 0.
+    constexpr complex<double> mpt_c_lct(double beta) noexcept {
+        if (beta == 0.0) {
+            return complex<double>(0.0, 0.0);
+        }
+        const double abs_b = mpt_abs(beta);
+        const double sgn_b = beta >= 0.0 ? 1.0 : -1.0;
+        const double denom = 2.0 * ce_sqrt(numbers::pi * abs_b);
+        return complex<double>(1.0 / denom, -sgn_b / denom);
+    }
+
     constexpr double mpt_quadratic_form(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z) noexcept {
         double total = 0.0;
         for (size_t i = 0; i < MATRIX_PRODUCT_DIM; ++i) {
@@ -165,8 +209,53 @@ namespace filter {
         return total;
     }
 
-    /// Guardrail 1: Reject skew-symmetric dominance (||S||_F^2 < 1.5 ||K_skew||_F^2) and null-cone cancellation (|cos(z, S z)| < 0.35).
+    /// Heisenberg-Weyl phase-space displacement \xi_M = (z^T M z) / z_0 - 1.
+    constexpr double mpt_weyl_shift(
+        const MatrixMxM & M,
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z,
+        double z0 = MATRIX_PRODUCT_Z0
+    ) noexcept {
+        return (mpt_quadratic_form(M, z) / z0) - 1.0;
+    }
+
+    /// Exact closed-form unimodular embedding \iota : SL(2, R) -> SL(m, R) (m >= 4) satisfying:
+    ///   1. det(\iota(L)) = a_L * d_L - b_L * c_L = 1,
+    ///   2. \widehat{L}(\iota(L)) = L, and
+    ///   3. z^T \iota(L) z = z_0  (\xi_{\iota(L)} = 0),
+    /// proving that every Linear Canonical Transform \mathcal{L}_L is an exact subclass member \mathcal{M}_{(\iota(L), z)}.
+    constexpr MatrixMxM mpt_embed_lct(
+        double a_L,
+        double b_L,
+        double c_L,
+        double d_L,
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z,
+        double z0 = MATRIX_PRODUCT_Z0
+    ) noexcept {
+        MatrixMxM M = mpt_identity();
+        M.m[0][0] = a_L;
+        M.m[0][1] = b_L;
+        M.m[1][0] = c_L;
+        M.m[1][1] = d_L;
+
+        const double q_head = a_L * z[0] * z[0] + (b_L + c_L) * z[0] * z[1] + d_L * z[1] * z[1];
+        double tail_diag_sum = 0.0;
+        for (size_t k = 2; k < MATRIX_PRODUCT_DIM; ++k) {
+            tail_diag_sum += z[k] * z[k];
+        }
+        const double denom = z[2] * z[3];
+        if (mpt_abs(denom) > 0.0) {
+            M.m[2][3] = (z0 - q_head - tail_diag_sum) / denom;
+        }
+        return M;
+    }
+
+    /// Guardrail 1: Require positive symplectic minor (\Delta_2 >= 0.25), symmetric dominance (||S||_F^2 >= 1.5 ||K_skew||_F^2),
+    /// and null-cone avoidance (|cos(z, S z)| >= 0.35).
     constexpr bool mpt_passes_skew_guardrail(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z) noexcept {
+        if (mpt_leading_minor2(M) < MATRIX_PRODUCT_MIN_MINOR2) {
+            return false;
+        }
+
         double sym_sq = 0.0;
         double skew_sq = 0.0;
         double z_norm_sq = 0.0;
@@ -197,10 +286,12 @@ namespace filter {
         return (mpt_abs(kappa) / denom) >= MATRIX_PRODUCT_MIN_ALIGN_COS;
     }
 
-    /// Guardrail 2: Keep |omega_j| = |z^T M_j z / z_0| inside [0.25, 3.0].
-    constexpr bool mpt_passes_regime_guardrail(double omega) noexcept {
-        const double abs_w = mpt_abs(omega);
-        return abs_w >= MATRIX_PRODUCT_OMEGA_MIN && abs_w <= MATRIX_PRODUCT_OMEGA_MAX;
+    /// Guardrail 2: Keep canonical frequency |\nu_j| = 1 / |\beta_{M_j}| inside [0.25, 3.0] with non-degenerate Weyl shift |\xi_{M_j}| >= 0.10.
+    constexpr bool mpt_passes_regime_guardrail(double nu, double xi) noexcept {
+        const double abs_nu = mpt_abs(nu);
+        return abs_nu >= MATRIX_PRODUCT_OMEGA_MIN
+            && abs_nu <= MATRIX_PRODUCT_OMEGA_MAX
+            && mpt_abs(xi) >= MATRIX_PRODUCT_MIN_WEYL_SHIFT;
     }
 
     constexpr bool mpt_passes_guardrails(
@@ -214,8 +305,13 @@ namespace filter {
         if (!mpt_passes_skew_guardrail(M, z)) {
             return false;
         }
-        const double omega = mpt_quadratic_form(M, z) / z0;
-        return mpt_passes_regime_guardrail(omega);
+        const CanonicalSL2Block L = mpt_canonical_sl2(M);
+        if (mpt_abs(L.beta) <= 1e-15) {
+            return false;
+        }
+        const double nu = -1.0 / L.beta;
+        const double xi = mpt_weyl_shift(M, z, z0);
+        return mpt_passes_regime_guardrail(nu, xi);
     }
 
     struct IwasawaSLMParams {
@@ -232,7 +328,6 @@ namespace filter {
         for (size_t idx = 0; idx + 1 < MATRIX_PRODUCT_DIM; ++idx) {
             double s = 0.0, c = 0.0;
             ce_sincos(p.thetas[idx], s, c);
-            // Right-multiply K by Givens rotation G_{idx, idx+1}(theta_idx): affects only columns idx and idx+1
             for (size_t r = 0; r < MATRIX_PRODUCT_DIM; ++r) {
                 const double k0 = K.m[r][idx];
                 const double k1 = K.m[r][idx + 1];
@@ -263,54 +358,54 @@ namespace filter {
     }
 
     inline constexpr array<IwasawaSLMParams, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_IWASAWA_SPECS = {{
-        // omega_0 = +0.363168
+        // j = 0: nu_0 = +0.3994, xi_0 = -1.7760
         {
-            {0.08 * numbers::pi, -0.08 * numbers::pi, 0.05 * numbers::pi,  0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi,  0.03 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi,  0.03 * numbers::pi},
-            {0.52, 0.78, 0.95, 1.00, 1.02, 1.04, 1.05, 1.06, 1.06, 1.07, 1.08},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            {-0.36 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {0.42, 3.20, 1.22, 1.08, 1.00, 0.96, 0.95, 0.95, 0.94, 0.94, 0.94, 0.94, 0.94, 0.94, 0.94},
+            {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_1 = -0.745872
+        // j = 1: nu_1 = -0.7530, xi_1 = -0.1374
         {
-            {0.94 * numbers::pi, -0.08 * numbers::pi, 0.05 * numbers::pi,  0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi,  0.03 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi,  0.03 * numbers::pi},
-            {1.15, 1.08, 1.02, 1.00, 0.99, 0.98, 0.98, 0.98, 0.97, 0.97, 0.97},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            { 0.31 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {0.58, 1.40, 0.82, 0.90, 0.98, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01},
+            { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_2 = +1.118133
+        // j = 2: nu_2 = +1.1572, xi_2 = +0.1554
         {
-            {0.00 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi, -0.03 * numbers::pi,  0.04 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi},
-            {1.72, 1.22, 1.06, 1.00, 0.96, 0.94, 0.93, 0.92, 0.92, 0.91, 0.91},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            {-0.26 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {1.56, 1.78, 1.35, 1.12, 1.00, 0.94, 0.93, 0.93, 0.93, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92},
+            {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_3 = -1.520625
+        // j = 3: nu_3 = -1.498, xi_3 = -0.19
         {
-            {0.94 * numbers::pi,  0.10 * numbers::pi,  0.07 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.03 * numbers::pi, 0.04 * numbers::pi, -0.03 * numbers::pi,  0.02 * numbers::pi},
-            {2.35, 1.35, 1.10, 1.00, 0.92, 0.90, 0.89, 0.88, 0.88, 0.87, 0.87},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            { 0.21 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {0.88, 0.68, 0.68, 0.85, 0.96, 1.02, 1.02, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03},
+            { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_4 = +1.898218
+        // j = 4: nu_4 = +1.841, xi_4 = +1.13
         {
-            {0.08 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi, -0.03 * numbers::pi,  0.04 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi},
-            {3.65, 1.60, 1.18, 1.00, 0.86, 0.84, 0.83, 0.82, 0.82, 0.81, 0.81},
-            {-0.15, 0.12, -0.10, 0.08, -0.06, 0.05, -0.04, 0.04, -0.03, 0.03, -0.02},
-            {-0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.02, -0.01, 0.01}
+            {-0.18 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {2.15, 1.04, 1.20, 1.06, 1.00, 0.94, 0.93, 0.93, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92},
+            {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_5 = -2.329864
+        // j = 5: nu_5 = -2.164, xi_5 = +0.43
         {
-            {0.94 * numbers::pi, -0.08 * numbers::pi, 0.05 * numbers::pi,  0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi,  0.03 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi,  0.03 * numbers::pi},
-            {3.65, 1.60, 1.18, 1.00, 0.86, 0.84, 0.83, 0.82, 0.82, 0.81, 0.81},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            { 0.14 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {1.58, 0.55, 0.76, 0.88, 0.96, 1.01, 1.02, 1.02, 1.02, 1.02, 1.03, 1.03, 1.03, 1.03, 1.03},
+            { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // omega_6 = +2.671686
+        // j = 6: nu_6 = +2.644, xi_6 = +1.2301
         {
-            {0.00 * numbers::pi, -0.08 * numbers::pi, 0.05 * numbers::pi,  0.06 * numbers::pi, -0.05 * numbers::pi, 0.04 * numbers::pi,  0.03 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi,  0.03 * numbers::pi},
-            {4.25, 1.72, 1.20, 1.00, 0.84, 0.82, 0.81, 0.80, 0.80, 0.79, 0.79},
-            {0.18, 0.14, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03},
-            {0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01}
+            {-0.075 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {2.10, 0.62, 1.25, 1.08, 1.00, 0.92, 0.91, 0.91, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90},
+            {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
+            {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
     }};
 
@@ -325,7 +420,15 @@ namespace filter {
     inline constexpr array<MatrixMxM, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_MATRICES =
         generate_matrix_product_dictionary();
 
-    constexpr auto generate_matrix_product_kappas() {
+    constexpr auto generate_matrix_product_canonical_blocks() noexcept {
+        array<CanonicalSL2Block, MATRIX_PRODUCT_MATRICES_COUNT> blocks{};
+        for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
+            blocks[j] = mpt_canonical_sl2(MATRIX_PRODUCT_MATRICES[j]);
+        }
+        return blocks;
+    }
+
+    constexpr auto generate_matrix_product_kappas() noexcept {
         array<double, MATRIX_PRODUCT_MATRICES_COUNT> kappas{};
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
             kappas[j] = mpt_quadratic_form(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z);
@@ -333,33 +436,54 @@ namespace filter {
         return kappas;
     }
 
-    constexpr auto generate_matrix_product_omegas() {
+    /// Canonical frequency scales \nu_j = -1 / \beta_{M_j}.
+    constexpr auto generate_matrix_product_omegas() noexcept {
         array<double, MATRIX_PRODUCT_MATRICES_COUNT> omegas{};
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
-            omegas[j] = mpt_quadratic_form(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z) / MATRIX_PRODUCT_Z0;
+            const CanonicalSL2Block L = mpt_canonical_sl2(MATRIX_PRODUCT_MATRICES[j]);
+            omegas[j] = -1.0 / L.beta;
         }
         return omegas;
     }
 
-    constexpr auto generate_matrix_product_norms() {
-        array<double, MATRIX_PRODUCT_MATRICES_COUNT> norms{};
+    constexpr auto generate_matrix_product_weyl_shifts() noexcept {
+        array<double, MATRIX_PRODUCT_MATRICES_COUNT> shifts{};
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
-            const double omega = mpt_quadratic_form(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z) / MATRIX_PRODUCT_Z0;
-            norms[j] = ce_sqrt(mpt_abs(omega) / (2.0 * numbers::pi));
+            shifts[j] = mpt_weyl_shift(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z, MATRIX_PRODUCT_Z0);
         }
-        return norms;
+        return shifts;
     }
 
-    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_KAPPAS = generate_matrix_product_kappas();
-    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_OMEGAS = generate_matrix_product_omegas();
-    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_NORMS  = generate_matrix_product_norms();
+    constexpr auto generate_matrix_product_c_prefactors() noexcept {
+        array<complex<double>, MATRIX_PRODUCT_MATRICES_COUNT> prefs{};
+        for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
+            const CanonicalSL2Block L = mpt_canonical_sl2(MATRIX_PRODUCT_MATRICES[j]);
+            prefs[j] = mpt_c_lct(L.beta);
+        }
+        return prefs;
+    }
+
+    inline constexpr array<CanonicalSL2Block, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_CANONICAL_BLOCKS =
+        generate_matrix_product_canonical_blocks();
+    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_KAPPAS =
+        generate_matrix_product_kappas();
+    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_OMEGAS =
+        generate_matrix_product_omegas();
+    inline constexpr array<double, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_WEYL_SHIFTS =
+        generate_matrix_product_weyl_shifts();
+    inline constexpr array<complex<double>, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_C_PREFACTORS =
+        generate_matrix_product_c_prefactors();
 
     constexpr bool validate_matrix_product_dictionary() noexcept {
-        if (MATRIX_PRODUCT_A == 0.0 || MATRIX_PRODUCT_Z0 == 0.0 || mpt_abs(MATRIX_PRODUCT_A) == mpt_abs(MATRIX_PRODUCT_B)) {
+        if (MATRIX_PRODUCT_A == 0.0 || MATRIX_PRODUCT_B == 0.0 || MATRIX_PRODUCT_Z0 == 0.0 || mpt_abs(MATRIX_PRODUCT_A) == mpt_abs(MATRIX_PRODUCT_B)) {
             return false;
         }
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
             if (!mpt_passes_guardrails(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z, MATRIX_PRODUCT_Z0)) {
+                return false;
+            }
+            const CanonicalSL2Block L = MATRIX_PRODUCT_CANONICAL_BLOCKS[j];
+            if (mpt_abs((L.alpha * L.delta - L.beta * L.gamma) - 1.0) > 1e-12) {
                 return false;
             }
             const double expected_sign = (j % 2 == 0) ? 1.0 : -1.0;
@@ -373,7 +497,7 @@ namespace filter {
         return true;
     }
 
-    static_assert(validate_matrix_product_dictionary(), "MATRIX_PRODUCT_MATRICES must be unimodular in SL(12, R) and satisfy both MPT guardrails.");
+    static_assert(validate_matrix_product_dictionary(), "MATRIX_PRODUCT_MATRICES must be unimodular in SL(16, R) and satisfy both generalized MPT guardrails.");
 
     class MatrixProductPacketCoeff {
         private:

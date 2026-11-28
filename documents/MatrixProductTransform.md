@@ -1,33 +1,78 @@
 # Matrix Product Transform #
 
-We develop an integral transform driven by the matrix-vector product $M z$, where $M \in ℝ^{m \times m}$ is a real-valued unimodular matrix and $z \in ℝ^m$ is a real-valued binomial vector, contracted via the scalar quadratic form $κ = z^T M z$ and coupled to the phase-space product $x t$.
+We develop a unitary integral transform driven by an $m \times m$ real unimodular matrix $M \in SL(m, ℝ)$ ($m \ge 4$) and a real binomial vector $z \in ℝ^m$ that **strictly encompasses the [Linear Canonical Transform (LCT)](LinearCanonicalTransform.md)** as an exact proper subclass ($\text{LCT} \subsetneq \text{MPT}$). Rather than using the quadratic contraction $κ = z^T M z$ as the entire bilinear kernel, $M$ induces **both**:
 
-In order to ensure that the transform is well-defined, unitary, and invertible on $L^1(ℝ) \cap L^2(ℝ)$, we require:
+1. a normalized symplectic $SL(2, ℝ)$ phase-space block $\widehat{L}(M) = \begin{pmatrix} α_M & β_M \\ γ_M & δ_M \end{pmatrix} \in SL(2, ℝ)$ governing quadratic input/output chirps and canonical scale-rotation, and
+2. a higher-dimensional Heisenberg–Weyl phase-space displacement $ξ_M = \frac{z^T M z}{z_0} - 1$ contracted from the full $m$-dimensional matrix product $M z \in ℝ^m$.
 
-1. $\det(M) = 1$ ($M \in SL(m, ℝ)$)
-2. $a \neq 0$ (so that $z_0 = a^m \neq 0$) and $|a| \neq |b|$
-3. $κ = z^T M z \neq 0$
+To ensure that the transform is well-defined, unitary, and invertible on $L^1(ℝ) \cap L^2(ℝ)$, we require:
 
-## The Transform Kernel $K_{(M, z)}(t, x)$ ##
+1. $\det(M) = 1$ ($M \in SL(m, ℝ)$, $m \ge 4$)
+2. Positive leading $2 \times 2$ symplectic minor $Δ_2(M) = M_{00} M_{11} - M_{01} M_{10} > 0$
+3. $a \neq 0$, $b \neq 0$ (so $z_0 = a^m \neq 0$ and $z_k \neq 0$ for all $k$), with $|a| \neq |b|$
+4. $κ = z^T M z \neq 0$
 
-Let $Z = [z_0, z_1, \dots, z_m] = \left[{m \choose 0} a^m b^0,\; {m \choose 1} a^{m-1} b^1,\; \dots,\; {m \choose m} a^0 b^m\right]$ with $a \neq 0$ and $|a| \neq |b|$, and let $z = [z_1, \dots, z_m]^T \in ℝ^m$. Contracting the vector $M z \in ℝ^m$ into the non-zero scalar
+---
 
-$$κ = z^T M z \in ℝ \setminus \{0\}, \qquad ω = \frac{κ}{z_0} = \frac{z^T M z}{z_0} \neq 0$$
+## The Transform Kernel $K_{(M, z)}(t, x)$ and Transform Definition ##
 
-and coupling the spatial variable $x \in ℝ$ to the transform variable $t \in ℝ$, the kernel $K_{(M, z)}(t, x)$ of the **Matrix Product Transform** is defined as:
+Let $Z = [z_0, z_1, \dots, z_m] = \left[{m \choose 0} a^m b^0,\; {m \choose 1} a^{m-1} b^1,\; \dots,\; {m \choose m} a^0 b^m\right]$ with $a \neq 0$, $b \neq 0$, $|a| \neq |b|$, and let $z = [z_1, \dots, z_m]^T \in ℝ^m$. From $M \in SL(m, ℝ)$ with $Δ_2(M) = M_{00} M_{11} - M_{01} M_{10} > 0$, define the induced unimodular $SL(2, ℝ)$ block:
 
-$$K_{(M, z)}(t, x) = \sqrt{\frac{|κ|}{2 π |z_0|}}\,\exp\!\left(\frac{i\,κ}{z_0}\, x t\right) = \sqrt{\frac{|ω|}{2 π}}\,e^{i ω x t}$$
+$$\widehat{L}(M) = \frac{1}{\sqrt{Δ_2(M)}} \begin{pmatrix} M_{00} & M_{01} \\ M_{10} & M_{11} \end{pmatrix} = \begin{pmatrix} α_M & β_M \\ γ_M & δ_M \end{pmatrix} \in SL(2, ℝ), \qquad α_M δ_M - β_M γ_M = 1$$
 
-## Finite Aggregatable Function and Transform Definition ##
+and contract the full matrix-vector product $M z \in ℝ^m$ against $z$ to form the Weyl phase-space coupling scalar:
 
-A finite aggregatable function $f : ℝ \to ℂ$ is **absolutely integrable** and has **finite energy** ($f \in L^1(ℝ) \cap L^2(ℝ)$):
+$$κ = z^T M z \in ℝ \setminus \{0\}, \qquad ξ_M = \frac{z^T M z - z_0}{z_0} = \frac{κ}{z_0} - 1 \in ℝ$$
 
-- **$L^1(ℝ)$ guarantees pointwise convergence:** Since $\left|\exp\!\left(\frac{i κ}{z_0} x t\right)\right| = 1$, the integral converges absolutely for every $t \in ℝ$, producing a continuous, bounded function vanishing at infinity ($\mathcal{M}_{(M, z)}[f] \in C_0(ℝ)$) by the Riemann–Lebesgue lemma.
-- **$L^2(ℝ)$ guarantees unitary invertibility:** By Plancherel's theorem and the Jacobian factor $\sqrt{|ω|}$, the operator extends uniquely to a **unitary isomorphism** on $L^2(ℝ)$ preserving inner products and total energy ($\|\mathcal{M}_{(M, z)}[f]\|_{L^2} = \|f\|_{L^2}$).
+For $β_M \neq 0$, the kernel $K_{(M, z)}(t, x)$ of the **Matrix Product Transform** couples the canonical quadratic chirp phase of $\widehat{L}(M)$ with the matrix-product phase factor $\exp\!\left(i\,\frac{z^T M z - z_0}{z_0}\,x\right)$:
 
-For $f \in L^1(ℝ) \cap L^2(ℝ)$ and $t \in ℝ$, the **Matrix Product Transform** $\mathcal{M}_{(M, z)}[f](t)$ is defined as:
+$$K_{(M, z)}(t, x) = \frac{1}{\sqrt{2 π i β_M}}\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i\left(\frac{z^T M z}{z_0} - 1\right) x\right)$$
 
-$$\mathcal{M}_{(M, z)}[f](t) = \int_ℝ K_{(M, z)}(t, x)\,f(x)\,dx = \sqrt{\frac{|κ|}{2 π |z_0|}} \int_ℝ \exp\!\left(\frac{i\,κ}{z_0}\, x t\right) f(x)\,dx$$
+Including the singular limit $β_M \to 0$, for any finite aggregatable function $f \in L^1(ℝ) \cap L^2(ℝ)$ and $t \in ℝ$, the **Matrix Product Transform** $\mathcal{M}_{(M, z)}[f](t)$ is defined as:
+
+$$\mathcal{M}_{(M, z)}[f](t) = \begin{cases}
+\dfrac{1}{\sqrt{2 π i β_M}} \displaystyle\int_ℝ f(x)\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i ξ_M x\right) dx & \text{if } β_M \neq 0, \\[12pt]
+\dfrac{1}{\sqrt{α_M}}\,\exp\!\left(\dfrac{i γ_M t^2}{2 α_M} + \dfrac{i ξ_M t}{α_M}\right) f\!\left(\dfrac{t}{α_M}\right) & \text{if } β_M = 0.
+\end{cases}$$
+
+Equivalently, $\mathcal{M}_{(M, z)}$ acts in the **Extended Metaplectic (Special Affine Fourier / Jacobi) representation** $SL(2, ℝ) \ltimes \mathcal{H}_1(ℝ)$ as frequency modulation by $ξ_M = \frac{z^T M z}{z_0} - 1$ followed by the Linear Canonical Transform $\mathcal{L}_{\widehat{L}(M)}$:
+
+$$\mathcal{M}_{(M, z)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i ξ_M (\cdot)} f\right](t) = \exp\!\left(i δ_M ξ_M t - \frac{i}{2} β_M δ_M ξ_M^2\right) \mathcal{L}_{\widehat{L}(M)}[f]\big(t - β_M ξ_M\big)$$
+
+---
+
+## Proof That LCT Is a Proper Subclass of MPT ($\text{LCT} \subsetneq \text{MPT}$) ##
+
+### 1. Exact Embedding $\iota : SL(2, ℝ) \hookrightarrow SL(m, ℝ)$ ($\text{LCT} \subset \text{MPT}$) ###
+
+Fix any dimension $m \ge 4$ and any admissible binomial vector $Z = [z_0, z_1, \dots, z_m]$ ($z_3 z_4 \neq 0$). Given **any** Linear Canonical Transform matrix $L = \begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix} \in SL(2, ℝ)$ ($a_L d_L - b_L c_L = 1$), define the rational shear scalar
+
+$$τ_L = \frac{z_0 - \left(a_L z_1^2 + (b_L + c_L) z_1 z_2 + d_L z_2^2\right) - \sum_{k=3}^{m} z_k^2}{z_3 z_4} \in ℝ$$
+
+and construct the block-unimodular $m \times m$ matrix
+
+$$\iota(L) = \operatorname{diag}\!\left(\begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix},\; \begin{pmatrix} 1 & τ_L \\ 0 & 1 \end{pmatrix},\; I_{m - 4}\right) \in SL(m, ℝ)$$
+
+Then:
+1. $\det(\iota(L)) = (a_L d_L - b_L c_L) \cdot (1 \cdot 1 - τ_L \cdot 0) \cdot 1 = 1$,
+2. $Δ_2(\iota(L)) = a_L d_L - b_L c_L = 1 > 0 \implies \widehat{L}(\iota(L)) = L$, and
+3. $z^T \iota(L) z = \left(a_L z_1^2 + (b_L + c_L) z_1 z_2 + d_L z_2^2\right) + \left(z_3^2 + τ_L z_3 z_4 + z_4^2\right) + \sum_{k=5}^{m} z_k^2 = z_0 \neq 0 \implies ξ_{\iota(L)} = \frac{z_0}{z_0} - 1 = 0$.
+
+Substituting $\widehat{L}(\iota(L)) = L$ and $ξ_{\iota(L)} = 0$ into $\mathcal{M}_{(\iota(L), z)}[f](t)$ yields **exact pointwise equality** on both the $b_L \neq 0$ and $b_L = 0$ branches:
+
+$$\mathcal{M}_{(\iota(L), z)}[f](t) \equiv \mathcal{L}_L[f](t) \qquad \forall\, L \in SL(2, ℝ),\; \forall\, f \in L^1(ℝ) \cap L^2(ℝ),\; \forall\, t \in ℝ$$
+
+This encompasses the Identity ($L = I_2$), the Classical Fourier Transform, the entire Fractional Fourier Transform group $SO(2)$, Fresnel diffraction, and every general $SL(2, ℝ)$ transform.
+
+### 2. Strict Proper Inclusion ($\text{LCT} \neq \text{MPT}$) ###
+
+Whenever $z^T M z \neq z_0$ ($ξ_M \neq 0$) and $β_M \neq 0$, evaluating $\mathcal{M}_{(M, z)}$ on a centered Gaussian $f(x) = \mathcal{N}(0, σ^2)(x)$ gives modulus
+
+$$\big|\mathcal{M}_{(M, z)}[\mathcal{N}(0, σ^2)](t)\big| = \frac{1}{\sqrt{2 π \sqrt{β_M^2 + α_M^2 σ^4}}}\,\exp\!\left(-\frac{σ^2 (t - β_M ξ_M)^2}{2\left(β_M^2 + α_M^2 σ^4\right)}\right)$$
+
+whose unique global maximum occurs at **$t_* = β_M ξ_M \neq 0$**. By contrast, for **every** homogeneous LCT matrix $A \in SL(2, ℝ)$ and every non-zero complex scalar $γ \in ℂ \setminus \{0\}$, $\big|γ\,\mathcal{L}_A[\mathcal{N}(0, σ^2)](t)\big|$ is strictly even in $t$ and peaks uniquely at **$t = 0$**. Hence $\mathcal{M}_{(M, z)} \notin ℂ \cdot \text{LCT}$ whenever $ξ_M \neq 0$, proving $\text{LCT} \subsetneq \text{MPT}$.
+
+---
 
 ## Operational Properties ##
 
@@ -39,63 +84,79 @@ $$\mathcal{M}_{(M, z)}[u f + v g](t) = u\,\mathcal{M}_{(M, z)}[f](t) + v\,\mathc
 
 ### Unitarity and Exact Inversion ###
 
-For any $f, g \in L^1(ℝ) \cap L^2(ℝ)$, the transform preserves the $L^2(ℝ)$ inner product (**Parseval / Plancherel identity**):
+Because multiplication by $e^{i ξ_M x}$ is unitary on $L^2(ℝ)$ and $\mathcal{L}_{\widehat{L}(M)}$ is unitary on $L^2(ℝ)$, their composition $\mathcal{M}_{(M, z)}$ extends uniquely to a **unitary operator on $L^2(ℝ)$** (**Parseval / Plancherel identity**):
 
 $$\big\langle \mathcal{M}_{(M, z)}[f],\, \mathcal{M}_{(M, z)}[g] \big\rangle_{L^2} = \langle f, g \rangle_{L^2}, \qquad \big\|\mathcal{M}_{(M, z)}[f]\big\|_{L^2} = \|f\|_{L^2}$$
 
-Consequently, the adjoint equals the inverse ($\mathcal{M}_{(M, z)}^{-1} = \mathcal{M}_{(M, z)}^*$), giving the exact closed-form reconstruction formula:
+Consequently $\mathcal{M}_{(M, z)}^{-1} = \mathcal{M}_{(M, z)}^*$, giving the exact closed-form inversion formula (for $β_M \neq 0$):
 
-$$f(x) = \mathcal{M}_{(M, z)}^{-1}\big[F\big](x) = \int_ℝ \overline{K_{(M, z)}(t, x)}\,F(t)\,dt = \sqrt{\frac{|κ|}{2 π |z_0|}} \int_ℝ \exp\!\left(-\frac{i\,κ}{z_0}\, x t\right) \mathcal{M}_{(M, z)}[f](t)\,dt$$
+$$f(x) = \mathcal{M}_{(M, z)}^{-1}[F](x) = \int_ℝ \overline{K_{(M, z)}(t, x)}\,F(t)\,dt = \frac{e^{-i ξ_M x}}{\sqrt{-2 π i β_M}} \int_ℝ F(t)\,\exp\!\left(-\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right]\right) dt$$
+
+and $f(x) = \sqrt{α_M}\,\exp\!\left(-\frac{i}{2} α_M γ_M x^2 - i ξ_M x\right) F(α_M x)$ when $β_M = 0$.
 
 ### Differentiation and Coordinate Multiplication ###
 
-Letting $ω = \frac{κ}{z_0} = \frac{z^T M z}{z_0} \neq 0$, integration by parts and differentiation under the integral sign yield:
+Integrating by parts against $K_{(M, z)}(t, x)$ and using $α_M δ_M - β_M γ_M = 1$ yields:
 
 - **Spatial Differentiation ($f'(x)$ and $f^{(n)}(x)$):**
 
-  $$\mathcal{M}_{(M, z)}\big[f'(x)\big](t) = -\frac{i\,κ\,t}{z_0}\,\mathcal{M}_{(M, z)}[f](t), \qquad \mathcal{M}_{(M, z)}\big[f^{(n)}(x)\big](t) = \left(-\frac{i\,κ\,t}{z_0}\right)^n \mathcal{M}_{(M, z)}[f](t), \quad n \in ℕ$$
+  $$\mathcal{M}_{(M, z)}\big[f'(x)\big](t) = \left(α_M \frac{∂}{∂t} - i γ_M t - i ξ_M\right) \mathcal{M}_{(M, z)}[f](t), \qquad \mathcal{M}_{(M, z)}\big[f^{(n)}(x)\big](t) = \left(α_M \frac{∂}{∂t} - i γ_M t - i ξ_M\right)^n \mathcal{M}_{(M, z)}[f](t)$$
 
 - **Coordinate Multiplication ($x f(x)$):**
 
-  $$\mathcal{M}_{(M, z)}\big[x f(x)\big](t) = -\frac{i\,z_0}{κ}\,\frac{∂}{∂t}\mathcal{M}_{(M, z)}[f](t)$$
+  $$\mathcal{M}_{(M, z)}\big[x f(x)\big](t) = \left(i β_M \frac{∂}{∂t} + δ_M t\right) \mathcal{M}_{(M, z)}[f](t)$$
+
+When $z^T M z = z_0$ ($ξ_M = 0$), both identities reduce identically to the LCT operational rules in [LinearCanonicalTransform.md](LinearCanonicalTransform.md).
 
 ### Convolution Theorem ###
 
-Because the phase $\frac{i κ}{z_0} x t$ is purely bilinear in $(x, t)$ without quadratic $x^2$ chirps, classical shift-invariant Lebesgue convolution $(f \star g)(x) = \int_ℝ f(τ)\,g(x - τ)\,dτ$ factors directly into a pointwise product in the transform domain:
+For $β_M \neq 0$, define the chirp-modulated convolution operator $*_M$:
 
-$$\mathcal{M}_{(M, z)}[f \star g](t) = \sqrt{\frac{2 π |z_0|}{|κ|}}\,\mathcal{M}_{(M, z)}[f](t)\,\mathcal{M}_{(M, z)}[g](t)$$
+$$(f *_M g)(x) = \frac{1}{\sqrt{2 π i β_M}}\,e^{-\frac{i α_M x^2}{2 β_M}} \int_ℝ f(τ)\,g(x - τ)\,e^{-\frac{i α_M}{β_M} τ (x - τ)}\,dτ$$
 
-## Closed-Form Analytical Integrals ##
+Because the Weyl factor $e^{i ξ_M x} = e^{i ξ_M τ}\,e^{i ξ_M (x - τ)}$ distributes multiplicatively across $τ$ and $x - τ$, $\mathcal{M}_{(M, z)}$ satisfies the exact **Matrix Product Convolution Theorem**:
 
-A primary computational advantage of the scalar quadratic contraction $ω = \frac{κ}{z_0} = \frac{z^T M z}{z_0}$ is that both Gaussian and Generalized Hyperbolic Normal Inverse Gaussian (NIG) probability densities evaluate in **exact $O(1)$ analytical closed form** without numerical quadrature.
+$$\mathcal{M}_{(M, z)}[f *_M g](t) = e^{-\frac{i δ_M t^2}{2 β_M}}\,\mathcal{M}_{(M, z)}[f](t)\,\mathcal{M}_{(M, z)}[g](t)$$
+
+---
+
+## Closed-Form and Fast Analytical Integrals ##
 
 ### Gaussian Density $\mathcal{N}(μ, σ^2)$ ###
 
-For $f(x) = \frac{1}{\sqrt{2 π}\,σ} \exp\!\left(-\frac{(x - μ)^2}{2 σ^2}\right)$ with $σ > 0$:
+For $f(x) = \frac{1}{\sqrt{2 π}\,σ} \exp\!\left(-\frac{(x - μ)^2}{2 σ^2}\right)$ with variance $v = σ^2 > 0$ and $β_M \neq 0$, setting $t_{\text{eff}} = t - β_M ξ_M$ and $c_{β_M} = \frac{1}{\sqrt{2 π i β_M}} = \frac{1 - i \operatorname{sgn}(β_M)}{2\sqrt{π |β_M|}}$ yields the **exact $O(1)$ cancellation-free closed form**:
 
-$$\mathcal{M}_{(M, z)}\!\left[\mathcal{N}(μ, σ^2)\right](t) = \sqrt{\frac{|κ|}{2 π |z_0|}}\,\exp\!\left(i μ \left(\frac{κ}{z_0}\right) t - \frac{1}{2} σ^2 \left(\frac{κ}{z_0}\right)^2 t^2\right)$$
+$$\mathcal{M}_{(M, z)}\!\left[\mathcal{N}(μ, σ^2)\right](t) = \frac{c_{β_M}}{\sqrt{1 - i \frac{α_M}{β_M} v}}\,\exp\!\left(-\frac{v (α_M μ - t_{\text{eff}})^2}{2\left(β_M^2 + α_M^2 v^2\right)} + i \left[\frac{α_M μ^2 - 2 μ t_{\text{eff}} + δ_M t^2}{2 β_M} - \frac{α_M v^2 (α_M μ - t_{\text{eff}})^2}{2 β_M \left(β_M^2 + α_M^2 v^2\right)}\right]\right)$$
+
+(At $β_M = 0$, $\mathcal{M}_{(M, z)}[\mathcal{N}(μ, v)](t) = \frac{1}{\sqrt{2 π α_M v}}\,\exp\!\left(-\frac{(t/α_M - μ)^2}{2 v} + i\left[\frac{γ_M t^2}{2 α_M} + \frac{ξ_M t}{α_M}\right]\right)$.)
 
 ### Normal Inverse Gaussian (NIG) Density ###
 
-For the Generalized Hyperbolic NIG density $f_h(x)$ ($λ = -\frac{1}{2}$) with location $μ \in ℝ$, scale $σ > 0$, tail heaviness $α > 0$, and skewness $β \in (-α, α)$:
+For the Generalized Hyperbolic NIG density $f_h(x)$ ($λ = -\frac{1}{2}$) with location $μ \in ℝ$, scale $σ > 0$, tail heaviness $α > 0$, skewness $β \in (-α, α)$, and $γ = \sqrt{α^2 - β^2}$:
 
-$$\mathcal{M}_{(M, z)}[f_h](t) = \sqrt{\frac{|κ|}{2 π |z_0|}}\,\exp\!\left(i μ \left(\frac{κ}{z_0}\right) t + σ \left(\sqrt{α^2 - β^2} - \sqrt{α^2 - \left(β + i \frac{κ}{z_0} t\right)^2}\right)\right)$$
+- **Chirp-Free Fast Path ($α_M = 0, β_M \neq 0$):** Evaluates in **$O(1)$ elementary closed form** at shifted frequency $u = ξ_M - \frac{t}{β_M}$:
 
-Because $\operatorname{Re}\!\left(α^2 - (β + i ω t)^2\right) = (α^2 - β^2) + ω^2 t^2 > 0$ for all $t \in ℝ$ whenever $|β| < α$, the argument of the complex square root remains strictly in the right half-plane and avoids the negative real branch cut everywhere on $ℝ$.
+  $$\mathcal{M}_{(M, z)}[f_h](t) = c_{β_M}\,\exp\!\left(\frac{i δ_M t^2}{2 β_M} + i μ u + σ \left(γ - \sqrt{γ^2 + u^2 - 2 i β u}\right)\right)$$
+
+- **General Symplectic Case ($α_M \neq 0, β_M \neq 0$):** Exploits linearity of $\mathcal{M}_{(M, z)}$ over the Inverse Gaussian subordinator $v > 0$, evaluating the conditional Gaussian closed form across 16 symmetric Gauss-Hermite node pairs $v(\pm z_q)$:
+
+  $$\mathcal{M}_{(M, z)}[f_h](t) = \int_{-\infty}^{\infty} \mathcal{M}_{(M, z)}\!\left[\mathcal{N}\!\left(μ + β v(q),\; v(q)\right)\right](t)\left(1 + \frac{q}{\sqrt{q^2 + 4 σ γ}}\right) \frac{e^{-q^2 / 2}}{\sqrt{2 π}}\,dq$$
+
+---
 
 ## Matrix Product Packet ##
 
-Consider a sequence of $n$ unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(m, ℝ)$ ($\det(M_j) = 1$, specifically $m = 12$ and $n = 7$) paired with the fixed binomial vector $z = [z_1, \ldots, z_m]^T \in ℝ^m$ ($a = 1.0, b = 0.0625 \implies z_0 = 1.0$, $z_k = \binom{12}{k} a^{12-k} b^k$ for $k = 1, \ldots, 12$), generated from an $SL(12, ℝ)$ Iwasawa $K A N$ dictionary $M_j = K_j\,A_j\,N_j$ subject to two compile-time conditioning guardrails:
+Consider a sequence of $n = 7$ unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(m, ℝ)$ ($m = 16$) paired with the degree-16 binomial vector $z = [z_1, \ldots, z_{16}]^T \in ℝ^{16}$ ($a = 1.0, b = 0.0625 = \frac{1}{16} \implies z_0 = 1.0$, $z_k = \binom{16}{k} a^{16-k} b^k$), generated from an $SL(16, ℝ)$ Iwasawa $K A N$ dictionary $M_j = K_j\,A_j\,N_j$ subject to two compile-time conditioning guardrails:
 
-1. **Skew-Symmetric and Null-Cone Non-Degeneracy Guardrail:** Decomposing $M_j = S_j + K_j^{\text{skew}}$ into its symmetric part $S_j = \frac{1}{2}(M_j + M_j^T)$ and skew-symmetric part $K_j^{\text{skew}} = \frac{1}{2}(M_j - M_j^T)$, since $z^T K_j^{\text{skew}} z \equiv 0$, each $M_j$ must satisfy both symmetric dominance and non-orthogonality to $S_j z$:
+1. **Symplectic Minor, Skew-Symmetric, and Null-Cone Non-Degeneracy Guardrail:** Each $M_j = S_j + K_j^{\text{skew}}$ must have a well-conditioned positive leading $2 \times 2$ minor $Δ_2(M_j) \ge 0.25$, symmetric dominance, and non-orthogonality to $S_j z$:
 
-   $$\|S_j\|_F^2 \ge 1.5\,\big\|K_j^{\text{skew}}\big\|_F^2, \qquad \frac{|z^T M_j z|}{\|z\|_2\,\|S_j z\|_2} \ge 0.35$$
+   $$Δ_2(M_j) \ge 0.25, \qquad \|S_j\|_F^2 \ge 1.5\,\big\|K_j^{\text{skew}}\big\|_F^2, \qquad \frac{|z^T M_j z|}{\|z\|_2\,\|S_j z\|_2} \ge 0.35$$
 
-2. **Spectral Band and Multi-Scale Separation Guardrail ($\mathcal{O}(0.25)\text{–}\mathcal{O}(3.0)$ Regime):** Each contracted frequency scale $ω_j = \frac{z^T M_j z}{z_0}$ must lie strictly inside the informative slow-scale passband with pairwise separated magnitudes and alternating chiral signs:
+2. **Multi-Scale Canonical Passband and Weyl Coupling Guardrail:** Each canonical frequency scale $ν_j = -\frac{1}{β_{M_j}}$ must lie inside the informative slow-scale passband $[0.25, 3.00]$ with pairwise separated magnitudes, alternating chiral signs, and non-zero Weyl displacement $ξ_{M_j} = \frac{z^T M_j z}{z_0} - 1$:
 
-   $$0.25 \le |ω_0| < |ω_1| < \cdots < |ω_{n-1}| \le 3.00, \qquad |ω_{j+1}| - |ω_j| \ge 0.30, \qquad \operatorname{sgn}(ω_j) = (-1)^j$$
+   $$0.25 \le |ν_0| < |ν_1| < \cdots < |ν_{n-1}| \le 3.00, \qquad |ν_{j+1}| - |ν_j| \ge 0.30, \qquad \operatorname{sgn}(ν_j) = (-1)^j, \qquad |ξ_{M_j}| \ge 0.10$$
 
-As in the [Augmented Fractional Packet](FractionalIntegralTransforms.md) and [General Fractional Packet](LinearCanonicalTransform.md), all transforms are evaluated in units of the shared slow-window standard deviation $s > 0$ ($N_s = 360$), replacing $f_k$ by $f_k^{(s)}(u) = s\,f_k(s u)$ and $x_k$ by $x_k / s$. For $m_{\text{rows}} = n + 1 = 8$ rows and $n = 7$ columns, the **Matrix Product Packet** assembles the overdetermined $m_{\text{rows}} \times n$ stride-$n$ block system in $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$:
+All transforms are evaluated in units of the shared slow-window standard deviation $s > 0$ ($N_s = 360$), replacing $f_k$ by $f_k^{(s)}(u) = s\,f_k(s u)$ and $x_k$ by $x_k / s$. For $m_{\text{rows}} = n + 1 = 8$ rows and $n = 7$ columns, the **Matrix Product Packet** assembles the overdetermined $m_{\text{rows}} \times n$ stride-$n$ block system in $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$:
 
 $$
 \begin{cases}
@@ -112,6 +173,6 @@ $$
 
 Solving $X \boldsymbol{α} \approx \mathbf{y}$ ($X_{r, j} = \mathcal{M}_{(M_j, z)}[f_{rn + j}](x_{rn + j})$, $y_r = \mathcal{F}[f_{(r+1)n - 1}](x_{(r+1)n})$) via column-pivoted Householder QR decomposition yields the coefficient of determination:
 
-$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2} > τ \qquad (τ = 0.975)$$
+$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2} > τ \qquad (τ = 0.95)$$
 
-When $R^2 > 0.975$, the trailing return distributions are validated as multi-scale phase-coherent across $\{ω_0, \ldots, ω_{n-1}\}$, and directional inference at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$). Both **Gaussian Matrix Product Packet** (`gaussian-matrix-product`) and **Hyperbolic Matrix Product Packet** (`hyperbolic-matrix-product`) evaluate every entry of $X$ and $\mathbf{y}$ in exact $O(1)$ analytical closed form.
+When $R^2 > 0.95$, the trailing return distributions are validated as phase-coherent across the joint symplectic-chirp and Weyl-shifted basis $\{M_0, \ldots, M_{n-1}\}$, and directional inference at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$).

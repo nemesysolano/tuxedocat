@@ -25,6 +25,45 @@ namespace filter {
             double c;
         };
 
+        /// 40-point symmetric Gauss-Hermite positive nodes $z_q = \sqrt{2} x_q > 0$ and standard-normal weights $w_q = W_q / \sqrt{\pi}$ (16 active pairs > 1e-17).
+        constexpr size_t NIG_GH_HALF_POINTS = 16;
+        constexpr array<double, NIG_GH_HALF_POINTS> NIG_GH_Z_POS = {
+            2.46832896022724346e-01,
+            7.40870725285930565e-01,
+            1.23603200479915842e+00,
+            1.73309059063172155e+00,
+            2.23285921863487191e+00,
+            2.73620834046543138e+00,
+            3.24408873299987066e+00,
+            3.75755977616898607e+00,
+            4.27782615636274954e+00,
+            4.80628719209387345e+00,
+            5.34460544572008711e+00,
+            5.89480567537201861e+00,
+            6.45942337758376794e+00,
+            7.04173840645382931e+00,
+            7.64616376454146174e+00,
+            8.27894062365947647e+00,
+        };
+        constexpr array<double, NIG_GH_HALF_POINTS> NIG_GH_W_POS = {
+            1.91059009661990409e-01,
+            1.49921111763570813e-01,
+            9.21765791700607934e-02,
+            4.42745552022768343e-02,
+            1.65378441425694106e-02,
+            4.77354488182336195e-03,
+            1.05587901690181287e-03,
+            1.77072928799240333e-04,
+            2.22117714324758295e-05,
+            2.04889743608146212e-06,
+            1.36034242157488005e-07,
+            6.32589718854887988e-09,
+            1.98911852602776876e-10,
+            4.03763858169521132e-12,
+            4.96808852919777053e-14,
+            3.38985344324832600e-16,
+        };
+
         /// Mean and sample standard deviation over the trailing `window` elements of `r`.
         optional<pair<double, double>> trailing_mean_and_scale(const vector<double> & r, size_t window) {
             if (window < MIN_AVERAGE_BARS || r.size() < window) {
@@ -117,19 +156,52 @@ namespace filter {
             return HyperbolicShapeParams{α, β, γ, c};
         }
 
-        /// Exact O(1) closed-form Gaussian Matrix Product Transform \mathcal{M}_{(M,z)}[\mathcal{N}(\mu, \sigma^2)](x).
-        complex<double> eval_gaussian_mpt_omega(double omega, double norm_c, double x, double μ, double σ) {
-            const double u = omega * x;
-            const double σ_u = σ * u;
-            const double re = -0.5 * (σ_u * σ_u);
-            const double im = μ * u;
-            return norm_c * exp(complex<double>(re, im));
+        /// Exact O(1) closed-form Gaussian Matrix Product Transform \mathcal{M}_{(M,z)}[\mathcal{N}(\mu, v)](x)
+        /// for induced canonical SL(2, R) block L = [a, b; c, d], Weyl shift \xi = z^T M z / z_0 - 1, and variance v = \sigma^2 > 0.
+        complex<double> eval_gaussian_mpt_variance(
+            const CanonicalSL2Block & L,
+            double xi,
+            const complex<double> & c_b,
+            double x,
+            double μ,
+            double v
+        ) {
+            const double a = L.alpha;
+            const double b = L.beta;
+            const double c = L.gamma;
+            const double d = L.delta;
+
+            if (abs(b) <= 1e-15) {
+                // Singular branch b = 0 (a * d = 1 => a != 0):
+                // \mathcal{M}_{(M,z)}[f](x) = \frac{\exp(i [c x^2 / (2a) + \xi x / a])}{\sqrt{a}} f(x / a)
+                constexpr double inv_sqrt_2pi = 1.0 / ce_sqrt(2.0 * numbers::pi);
+                const double u = x / a;
+                const double diff = u - μ;
+                const double re = -0.5 * (diff * diff) / v;
+                const double im = ((0.5 * c * x + xi) / a) * x;
+                const complex<double> sqrt_a_sigma = sqrt(complex<double>(a * v, 0.0));
+                return (inv_sqrt_2pi / sqrt_a_sigma) * exp(complex<double>(re, im));
+            }
+
+            const double t_eff = x - b * xi;
+            const double inv_b = 1.0 / b;
+            const double inv_2b = 0.5 * inv_b;
+            const double a_mu_minus_t = a * μ - t_eff;
+            const double a_mu_minus_t_sq = a_mu_minus_t * a_mu_minus_t;
+            const double b2_plus_a2_v2 = b * b + (a * v) * (a * v);
+
+            const double re = -0.5 * v * a_mu_minus_t_sq / b2_plus_a2_v2;
+            const double im = inv_2b * (a * μ * μ - 2.0 * μ * t_eff + d * x * x)
+                            - (a * v * v * a_mu_minus_t_sq) * inv_2b / b2_plus_a2_v2;
+            const complex<double> denom(1.0, -(a * inv_b) * v);
+            return (c_b / sqrt(denom)) * exp(complex<double>(re, im));
         }
 
-        /// Exact O(1) cancellation-free NIG (λ = -0.5) Matrix Product Transform \mathcal{M}_{(M,z)}[f_h](x).
-        complex<double> eval_hyperbolic_mpt_omega(
-            double omega,
-            double norm_c,
+        /// Generalized Hyperbolic NIG (\lambda = -0.5) Matrix Product Transform \mathcal{M}_{(M,z)}[f_h](x).
+        complex<double> eval_hyperbolic_mpt(
+            const CanonicalSL2Block & L,
+            double xi,
+            const complex<double> & c_b,
             double x,
             double μ,
             double σ,
@@ -138,17 +210,64 @@ namespace filter {
         ) {
             const double abs_β = abs(β);
             const double γ2 = (α - abs_β) * (α + abs_β);
-            if (!isfinite(γ2) || γ2 <= 0.0) {
+            const double γ = sqrt(γ2);
+            const double σ_γ = σ * γ;
+            if (!isfinite(γ) || γ <= 0.0 || !isfinite(σ_γ) || σ_γ <= 0.0) {
                 constexpr double nan = numeric_limits<double>::quiet_NaN();
                 return complex<double>(nan, nan);
             }
-            const double γ = sqrt(γ2);
-            const double u = omega * x;
-            // Rationalized \gamma - \sqrt{\gamma^2 + u^2 - 2 i \beta u} = \frac{-u (u - 2 i \beta)}{\gamma + \sqrt{\gamma^2 + u^2 - 2 i \beta u}}
-            const complex<double> delta(u * u, -2.0 * β * u);
-            const complex<double> rad = sqrt(complex<double>(γ2, 0.0) + delta);
-            const complex<double> exponent = complex<double>(0.0, μ * u) - σ * (delta / (γ + rad));
-            return norm_c * exp(exponent);
+
+            // Singular branch b = 0: \mathcal{M}_{(M,z)}[f_h](x) = \frac{\exp(i [c x^2 / (2a) + \xi x / a])}{\sqrt{a}} f_h(x / a)
+            if (abs(L.beta) <= 1e-15) {
+                if (abs(L.alpha) <= 1e-15) {
+                    constexpr double nan = numeric_limits<double>::quiet_NaN();
+                    return complex<double>(nan, nan);
+                }
+                constexpr double λ = -0.5;
+                constexpr double inv_sqrt_2pi = 1.0 / ce_sqrt(2.0 * numbers::pi);
+                const double bessel_val = boost::math::cyl_bessel_k(λ, σ_γ);
+                if (!isfinite(bessel_val) || bessel_val <= 0.0) {
+                    constexpr double nan = numeric_limits<double>::quiet_NaN();
+                    return complex<double>(nan, nan);
+                }
+                const double norm_c = pow(γ, λ) * inv_sqrt_2pi / (pow(α, λ - 0.5) * pow(σ, λ) * bessel_val);
+                const double pdf_val = distributions::hypebolic::pdf(x / L.alpha, σ, μ, α, β, norm_c);
+                const complex<double> phase = exp(complex<double>(0.0, ((0.5 * L.gamma * x + xi) / L.alpha) * x));
+                return (phase / sqrt(complex<double>(L.alpha, 0.0))) * pdf_val;
+            }
+
+            // Chirp-free fast path a = 0 (b != 0): exact O(1) elementary NIG evaluation at shifted frequency u = \xi - x / b
+            if (abs(L.alpha) <= 1e-15) {
+                constexpr double sqrt_2pi = ce_sqrt(2.0 * numbers::pi);
+                const double u = xi - (x / L.beta);
+                const complex<double> out_chirp = exp(complex<double>(0.0, (0.5 * L.delta / L.beta) * x * x));
+                return (c_b * sqrt_2pi) * out_chirp * hyperbolic_fourier(u, μ, σ, α, β);
+            }
+
+            // General symplectic case (a != 0, b != 0): 16-pair symmetric Gauss-Hermite subordinator quadrature
+            const double four_σ2 = 4.0 * σ * σ;
+            const double inv_four_γ2 = 0.25 / γ2;
+            const double four_σ_γ = 4.0 * σ_γ;
+
+            complex<double> accum(0.0, 0.0);
+            for (size_t q = 0; q < NIG_GH_HALF_POINTS; ++q) {
+                const double z = NIG_GH_Z_POS[q];
+                const double w = NIG_GH_W_POS[q];
+                const double rad_z = sqrt(z * z + four_σ_γ);
+                const double sum_rz = rad_z + z;
+                const double sum_rz2 = sum_rz * sum_rz;
+                const double z_over_rad = z / rad_z;
+
+                const double v_pos = four_σ2 / sum_rz2;
+                const double w_pos = w * (1.0 + z_over_rad);
+
+                const double v_neg = sum_rz2 * inv_four_γ2;
+                const double w_neg = w * (1.0 - z_over_rad);
+
+                accum += w_pos * eval_gaussian_mpt_variance(L, xi, c_b, x, μ + β * v_pos, v_pos)
+                       + w_neg * eval_gaussian_mpt_variance(L, xi, c_b, x, μ + β * v_neg, v_neg);
+            }
+            return accum;
         }
 
         /// Assemble the MPT LHS matrix X and target Fourier RHS vector y.
@@ -307,14 +426,15 @@ namespace filter {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
+        const double d2 = mpt_leading_minor2(M);
         const double kappa = mpt_quadratic_form(M, z);
-        if (!isfinite(kappa) || abs(kappa) <= 1e-15) {
+        if (!isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
-        const double omega = kappa / z0;
-        const double norm_c = sqrt(abs(omega) / (2.0 * numbers::pi));
-        return eval_gaussian_mpt_omega(omega, norm_c, x, μ, σ);
+        const CanonicalSL2Block L = mpt_canonical_sl2(M);
+        const double xi = (kappa / z0) - 1.0;
+        return eval_gaussian_mpt_variance(L, xi, mpt_c_lct(L.beta), x, μ, σ * σ);
     }
 
     complex<double> gaussian_mpt(size_t matrix_index, double x, double μ, double σ) {
@@ -323,12 +443,13 @@ namespace filter {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
-        return eval_gaussian_mpt_omega(
-            MATRIX_PRODUCT_OMEGAS[matrix_index],
-            MATRIX_PRODUCT_NORMS[matrix_index],
+        return eval_gaussian_mpt_variance(
+            MATRIX_PRODUCT_CANONICAL_BLOCKS[matrix_index],
+            MATRIX_PRODUCT_WEYL_SHIFTS[matrix_index],
+            MATRIX_PRODUCT_C_PREFACTORS[matrix_index],
             x,
             μ,
-            σ
+            σ * σ
         );
     }
 
@@ -349,14 +470,15 @@ namespace filter {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
+        const double d2 = mpt_leading_minor2(M);
         const double kappa = mpt_quadratic_form(M, z);
-        if (!isfinite(kappa) || abs(kappa) <= 1e-15) {
+        if (!isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
-        const double omega = kappa / z0;
-        const double norm_c = sqrt(abs(omega) / (2.0 * numbers::pi));
-        return eval_hyperbolic_mpt_omega(omega, norm_c, x, μ, σ, α, β);
+        const CanonicalSL2Block L = mpt_canonical_sl2(M);
+        const double xi = (kappa / z0) - 1.0;
+        return eval_hyperbolic_mpt(L, xi, mpt_c_lct(L.beta), x, μ, σ, α, β);
     }
 
     complex<double> hyperbolic_mpt(size_t matrix_index, double x, double μ, double σ, double α, double β) {
@@ -366,9 +488,10 @@ namespace filter {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
-        return eval_hyperbolic_mpt_omega(
-            MATRIX_PRODUCT_OMEGAS[matrix_index],
-            MATRIX_PRODUCT_NORMS[matrix_index],
+        return eval_hyperbolic_mpt(
+            MATRIX_PRODUCT_CANONICAL_BLOCKS[matrix_index],
+            MATRIX_PRODUCT_WEYL_SHIFTS[matrix_index],
+            MATRIX_PRODUCT_C_PREFACTORS[matrix_index],
             x,
             μ,
             σ,
@@ -450,7 +573,7 @@ namespace filter {
             vector<double> & σ = σ_.at(symbol);
 
             optional<MatrixProductPacketArgs> args_result = make_args(signal, r, μ, σ);
-            if (args_result.has_value() && solve_system(args_result.value()) == MATRIX_PRODUCT_SOLVED && coeff_.valid() && coeff_.r_squared() > 0.975) {
+            if (args_result.has_value() && solve_system(args_result.value()) == MATRIX_PRODUCT_SOLVED && coeff_.valid() && coeff_.r_squared() > MATRIX_PRODUCT_R2_THRESHOLD) {
                 const optional<double> p = eval_cdf(signal, r, μ, σ);
                 if (p.has_value() && isfinite(*p)) {
                     processed_signals.emplace_back(mask_signal_by_cdf(signal, *p));
