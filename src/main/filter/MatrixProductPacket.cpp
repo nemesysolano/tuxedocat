@@ -157,7 +157,7 @@ namespace filter {
         }
 
         /// Exact O(1) closed-form Gaussian Matrix Product Transform \mathcal{M}_{(M,z)}[\mathcal{N}(\mu, v)](x)
-        /// for induced canonical SL(2, R) block L = [a, b; c, d], Weyl shift \xi = z^T M z / z_0 - 1, and variance v = \sigma^2 > 0.
+        /// for induced canonical SL(2, R) block L = [a, b; c, d], Weyl shift \xi = (z^T M z) / (z^T z) - 1, and variance v = \sigma^2 > 0.
         complex<double> eval_gaussian_mpt_variance(
             const CanonicalSL2Block & L,
             double xi,
@@ -415,25 +415,25 @@ namespace filter {
     complex<double> gaussian_mpt(
         const MatrixMxM & M,
         const array<double, MATRIX_PRODUCT_DIM> & z,
-        double z0,
         double x,
         double μ,
         double σ
     ) {
         if (!isfinite(x) || !isfinite(μ) || !isfinite(σ) || σ <= 0.0 ||
-            !isfinite(z0) || z0 == 0.0 || !matrix_all_finite(M) ||
+            !matrix_all_finite(M) ||
             !ranges::all_of(z, [](double v) { return isfinite(v); })) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
+        const double z_norm_sq = mpt_norm_sq(z);
         const double d2 = mpt_leading_minor2(M);
         const double kappa = mpt_quadratic_form(M, z);
-        if (!isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
+        if (!isfinite(z_norm_sq) || z_norm_sq <= 1e-30 || !isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
         const CanonicalSL2Block L = mpt_canonical_sl2(M);
-        const double xi = (kappa / z0) - 1.0;
+        const double xi = (kappa / z_norm_sq) - 1.0;
         return eval_gaussian_mpt_variance(L, xi, mpt_c_lct(L.beta), x, μ, σ * σ);
     }
 
@@ -456,7 +456,6 @@ namespace filter {
     complex<double> hyperbolic_mpt(
         const MatrixMxM & M,
         const array<double, MATRIX_PRODUCT_DIM> & z,
-        double z0,
         double x,
         double μ,
         double σ,
@@ -465,19 +464,20 @@ namespace filter {
     ) {
         if (!isfinite(x) || !isfinite(μ) || !isfinite(σ) || σ <= 0.0 ||
             !isfinite(α) || !isfinite(β) || α <= abs(β) ||
-            !isfinite(z0) || z0 == 0.0 || !matrix_all_finite(M) ||
+            !matrix_all_finite(M) ||
             !ranges::all_of(z, [](double v) { return isfinite(v); })) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
+        const double z_norm_sq = mpt_norm_sq(z);
         const double d2 = mpt_leading_minor2(M);
         const double kappa = mpt_quadratic_form(M, z);
-        if (!isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
+        if (!isfinite(z_norm_sq) || z_norm_sq <= 1e-30 || !isfinite(d2) || d2 <= 1e-15 || !isfinite(kappa) || abs(kappa) <= 1e-15) {
             constexpr double nan = numeric_limits<double>::quiet_NaN();
             return complex<double>(nan, nan);
         }
         const CanonicalSL2Block L = mpt_canonical_sl2(M);
-        const double xi = (kappa / z0) - 1.0;
+        const double xi = (kappa / z_norm_sq) - 1.0;
         return eval_hyperbolic_mpt(L, xi, mpt_c_lct(L.beta), x, μ, σ, α, β);
     }
 

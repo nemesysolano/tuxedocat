@@ -3,30 +3,34 @@
 We develop a unitary integral transform driven by an $m \times m$ real unimodular matrix $M \in SL(m, ℝ)$ ($m \ge 4$) and a real binomial vector $z \in ℝ^m$ that **strictly encompasses the [Linear Canonical Transform (LCT)](LinearCanonicalTransform.md)** as an exact proper subclass ($\text{LCT} \subsetneq \text{MPT}$). Rather than using the quadratic contraction $κ = z^T M z$ as the entire bilinear kernel, $M$ induces **both**:
 
 1. a normalized symplectic $SL(2, ℝ)$ phase-space block $\widehat{L}(M) = \begin{pmatrix} α_M & β_M \\ γ_M & δ_M \end{pmatrix} \in SL(2, ℝ)$ governing quadratic input/output chirps and canonical scale-rotation, and
-2. a higher-dimensional Heisenberg–Weyl phase-space displacement $ξ_M = \frac{z^T M z}{z_0} - 1$ contracted from the full $m$-dimensional matrix product $M z \in ℝ^m$.
+2. a degree-$0$ Rayleigh-normalized Heisenberg–Weyl phase-space displacement $ξ_M = \frac{z^T M z}{z^T z} - 1 = \frac{z^T (M - I_m) z}{\|z\|_2^2}$ contracted from the full $m$-dimensional matrix product $M z \in ℝ^m$.
 
 To ensure that the transform is well-defined, unitary, and invertible on $L^1(ℝ) \cap L^2(ℝ)$, we require:
 
 1. $\det(M) = 1$ ($M \in SL(m, ℝ)$, $m \ge 4$)
 2. Positive leading $2 \times 2$ symplectic minor $Δ_2(M) = M_{00} M_{11} - M_{01} M_{10} > 0$
-3. $a \neq 0$, $b \neq 0$ (so $z_0 = a^m \neq 0$ and $z_k \neq 0$ for all $k$), with $|a| \neq |b|$
-4. $κ = z^T M z \neq 0$
+3. $a \neq 0$, $b \neq 0$ (so $z_k \neq 0$ for all $k$ and $z^T z = \|z\|_2^2 > 0$), with $|a| \neq |b|$
+4. $κ = z^T M z \neq 0$ (equivalently, non-zero Rayleigh quotient $ρ_M = \frac{z^T M z}{z^T z} \neq 0$)
 
 ---
 
 ## The Transform Kernel $K_{(M, z)}(t, x)$ and Transform Definition ##
 
-Let $Z = [z_0, z_1, \dots, z_m] = \left[{m \choose 0} a^m b^0,\; {m \choose 1} a^{m-1} b^1,\; \dots,\; {m \choose m} a^0 b^m\right]$ with $a \neq 0$, $b \neq 0$, $|a| \neq |b|$, and let $z = [z_1, \dots, z_m]^T \in ℝ^m$. From $M \in SL(m, ℝ)$ with $Δ_2(M) = M_{00} M_{11} - M_{01} M_{10} > 0$, define the induced unimodular $SL(2, ℝ)$ block:
+Let $Z = [z_0, z_1, \dots, z_m] = \left[{m \choose 0} a^m b^0,\; {m \choose 1} a^{m-1} b^1,\; \dots,\; {m \choose m} a^0 b^m\right]$ with $a \neq 0$, $b \neq 0$, $|a| \neq |b|$, and let $z = [z_1, \dots, z_m]^T \in ℝ^m$ with squared Euclidean norm $\|z\|_2^2 = z^T z = \sum_{k=1}^{m} z_k^2 > 0$. From $M \in SL(m, ℝ)$ with $Δ_2(M) = M_{00} M_{11} - M_{01} M_{10} > 0$, define the induced unimodular $SL(2, ℝ)$ block:
 
 $$\widehat{L}(M) = \frac{1}{\sqrt{Δ_2(M)}} \begin{pmatrix} M_{00} & M_{01} \\ M_{10} & M_{11} \end{pmatrix} = \begin{pmatrix} α_M & β_M \\ γ_M & δ_M \end{pmatrix} \in SL(2, ℝ), \qquad α_M δ_M - β_M γ_M = 1$$
 
-and contract the full matrix-vector product $M z \in ℝ^m$ against $z$ to form the Weyl phase-space coupling scalar:
+and contract the full matrix-vector product $M z \in ℝ^m$ via the **Rayleigh quotient** $ρ_M$ to form the Weyl phase-space coupling scalar $ξ_M$:
 
-$$κ = z^T M z \in ℝ \setminus \{0\}, \qquad ξ_M = \frac{z^T M z - z_0}{z_0} = \frac{κ}{z_0} - 1 \in ℝ$$
+$$ρ_M = \frac{z^T M z}{z^T z} \in ℝ \setminus \{0\}, \qquad ξ_M = ρ_M - 1 = \frac{z^T M z}{z^T z} - 1 = \frac{z^T (M - I_m) z}{\|z\|_2^2} \in ℝ$$
 
-For $β_M \neq 0$, the kernel $K_{(M, z)}(t, x)$ of the **Matrix Product Transform** couples the canonical quadratic chirp phase of $\widehat{L}(M)$ with the matrix-product phase factor $\exp\!\left(i\,\frac{z^T M z - z_0}{z_0}\,x\right)$:
+Decomposing $M = S_M + K_M^{\text{skew}}$ with $S_M = \frac{1}{2}(M + M^T)$, Rayleigh normalization guarantees **scale invariance** under $z \mapsto λ z$ ($λ \neq 0$), **exact identity basepoint** ($M = I_m \implies ρ_{I_m} = 1, ξ_{I_m} = 0$), and the **Courant–Fischer spectral bound**:
 
-$$K_{(M, z)}(t, x) = \frac{1}{\sqrt{2 π i β_M}}\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i\left(\frac{z^T M z}{z_0} - 1\right) x\right)$$
+$$λ_{\min}(S_M) - 1 \le ξ_M \le λ_{\max}(S_M) - 1, \qquad |ξ_M| \le \|S_M - I_m\|_2$$
+
+For $β_M \neq 0$, the kernel $K_{(M, z)}(t, x)$ of the **Matrix Product Transform** couples the canonical quadratic chirp phase of $\widehat{L}(M)$ with the Rayleigh-normalized Weyl phase factor $\exp(i ξ_M x)$:
+
+$$K_{(M, z)}(t, x) = \frac{1}{\sqrt{2 π i β_M}}\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i\left(\frac{z^T M z}{z^T z} - 1\right) x\right)$$
 
 Including the singular limit $β_M \to 0$, for any finite aggregatable function $f \in L^1(ℝ) \cap L^2(ℝ)$ and $t \in ℝ$, the **Matrix Product Transform** $\mathcal{M}_{(M, z)}[f](t)$ is defined as:
 
@@ -35,7 +39,7 @@ $$\mathcal{M}_{(M, z)}[f](t) = \begin{cases}
 \dfrac{1}{\sqrt{α_M}}\,\exp\!\left(\dfrac{i γ_M t^2}{2 α_M} + \dfrac{i ξ_M t}{α_M}\right) f\!\left(\dfrac{t}{α_M}\right) & \text{if } β_M = 0.
 \end{cases}$$
 
-Equivalently, $\mathcal{M}_{(M, z)}$ acts in the **Extended Metaplectic (Special Affine Fourier / Jacobi) representation** $SL(2, ℝ) \ltimes \mathcal{H}_1(ℝ)$ as frequency modulation by $ξ_M = \frac{z^T M z}{z_0} - 1$ followed by the Linear Canonical Transform $\mathcal{L}_{\widehat{L}(M)}$:
+Equivalently, $\mathcal{M}_{(M, z)}$ acts in the **Extended Metaplectic (Special Affine Fourier / Jacobi) representation** $SL(2, ℝ) \ltimes \mathcal{H}_1(ℝ)$ as frequency modulation by $ξ_M = \frac{z^T M z}{z^T z} - 1$ followed by the Linear Canonical Transform $\mathcal{L}_{\widehat{L}(M)}$:
 
 $$\mathcal{M}_{(M, z)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i ξ_M (\cdot)} f\right](t) = \exp\!\left(i δ_M ξ_M t - \frac{i}{2} β_M δ_M ξ_M^2\right) \mathcal{L}_{\widehat{L}(M)}[f]\big(t - β_M ξ_M\big)$$
 
@@ -43,34 +47,32 @@ $$\mathcal{M}_{(M, z)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i ξ_M (\c
 
 ## Proof That LCT Is a Proper Subclass of MPT ($\text{LCT} \subsetneq \text{MPT}$) ##
 
-### 1. Exact Embedding $\iota : SL(2, ℝ) \hookrightarrow SL(m, ℝ)$ ($\text{LCT} \subset \text{MPT}$) ###
+### 1. Basepoint-Preserving Embedding $\iota : SL(2, ℝ) \hookrightarrow SL(m, ℝ)$ ($\text{LCT} \subset \text{MPT}$) ###
 
-Fix any dimension $m \ge 4$ and any admissible binomial vector $Z = [z_0, z_1, \dots, z_m]$ ($z_3 z_4 \neq 0$). Given **any** Linear Canonical Transform matrix $L = \begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix} \in SL(2, ℝ)$ ($a_L d_L - b_L c_L = 1$), define the rational shear scalar
+Fix any dimension $m \ge 4$ and any admissible vector $z = [z_1, \dots, z_m]^T \in ℝ^m$ ($z_3 z_4 \neq 0$). Given **any** Linear Canonical Transform matrix $L = \begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix} \in SL(2, ℝ)$ ($a_L d_L - b_L c_L = 1$), all tail squares $\sum_{k=3}^{m} z_k^2$ cancel analytically between $z^T \iota(L) z$ and $z^T z$, yielding the cancellation-free shear scalar
 
-$$τ_L = \frac{z_0 - \left(a_L z_1^2 + (b_L + c_L) z_1 z_2 + d_L z_2^2\right) - \sum_{k=3}^{m} z_k^2}{z_3 z_4} \in ℝ$$
+$$τ_L = -\frac{(a_L - 1) z_1^2 + (b_L + c_L) z_1 z_2 + (d_L - 1) z_2^2}{z_3 z_4} \in ℝ$$
 
-and construct the block-unimodular $m \times m$ matrix
+and the block-unimodular $m \times m$ embedding
 
 $$\iota(L) = \operatorname{diag}\!\left(\begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix},\; \begin{pmatrix} 1 & τ_L \\ 0 & 1 \end{pmatrix},\; I_{m - 4}\right) \in SL(m, ℝ)$$
 
-Then:
+Note that at $L = I_2$, $τ_{I_2} = 0$ and $\iota(I_2) = I_m$. For every $L \in SL(2, ℝ)$:
 1. $\det(\iota(L)) = (a_L d_L - b_L c_L) \cdot (1 \cdot 1 - τ_L \cdot 0) \cdot 1 = 1$,
 2. $Δ_2(\iota(L)) = a_L d_L - b_L c_L = 1 > 0 \implies \widehat{L}(\iota(L)) = L$, and
-3. $z^T \iota(L) z = \left(a_L z_1^2 + (b_L + c_L) z_1 z_2 + d_L z_2^2\right) + \left(z_3^2 + τ_L z_3 z_4 + z_4^2\right) + \sum_{k=5}^{m} z_k^2 = z_0 \neq 0 \implies ξ_{\iota(L)} = \frac{z_0}{z_0} - 1 = 0$.
+3. $z^T \iota(L) z - z^T z = \left[(a_L - 1) z_1^2 + (b_L + c_L) z_1 z_2 + (d_L - 1) z_2^2\right] + τ_L z_3 z_4 = 0 \implies ρ_{\iota(L)} = 1,\; ξ_{\iota(L)} = 0$.
 
-Substituting $\widehat{L}(\iota(L)) = L$ and $ξ_{\iota(L)} = 0$ into $\mathcal{M}_{(\iota(L), z)}[f](t)$ yields **exact pointwise equality** on both the $b_L \neq 0$ and $b_L = 0$ branches:
+Substituting $\widehat{L}(\iota(L)) = L$ and $ξ_{\iota(L)} = 0$ into $\mathcal{M}_{(\iota(L), z)}[f](t)$ gives **exact pointwise equality** across both the $b_L \neq 0$ and $b_L = 0$ branches:
 
 $$\mathcal{M}_{(\iota(L), z)}[f](t) \equiv \mathcal{L}_L[f](t) \qquad \forall\, L \in SL(2, ℝ),\; \forall\, f \in L^1(ℝ) \cap L^2(ℝ),\; \forall\, t \in ℝ$$
 
-This encompasses the Identity ($L = I_2$), the Classical Fourier Transform, the entire Fractional Fourier Transform group $SO(2)$, Fresnel diffraction, and every general $SL(2, ℝ)$ transform.
-
 ### 2. Strict Proper Inclusion ($\text{LCT} \neq \text{MPT}$) ###
 
-Whenever $z^T M z \neq z_0$ ($ξ_M \neq 0$) and $β_M \neq 0$, evaluating $\mathcal{M}_{(M, z)}$ on a centered Gaussian $f(x) = \mathcal{N}(0, σ^2)(x)$ gives modulus
+Whenever $z^T M z \neq z^T z$ ($ξ_M \neq 0$) and $β_M \neq 0$, evaluating $\mathcal{M}_{(M, z)}$ on a centered Gaussian $f(x) = \mathcal{N}(0, σ^2)(x)$ gives modulus
 
 $$\big|\mathcal{M}_{(M, z)}[\mathcal{N}(0, σ^2)](t)\big| = \frac{1}{\sqrt{2 π \sqrt{β_M^2 + α_M^2 σ^4}}}\,\exp\!\left(-\frac{σ^2 (t - β_M ξ_M)^2}{2\left(β_M^2 + α_M^2 σ^4\right)}\right)$$
 
-whose unique global maximum occurs at **$t_* = β_M ξ_M \neq 0$**. By contrast, for **every** homogeneous LCT matrix $A \in SL(2, ℝ)$ and every non-zero complex scalar $γ \in ℂ \setminus \{0\}$, $\big|γ\,\mathcal{L}_A[\mathcal{N}(0, σ^2)](t)\big|$ is strictly even in $t$ and peaks uniquely at **$t = 0$**. Hence $\mathcal{M}_{(M, z)} \notin ℂ \cdot \text{LCT}$ whenever $ξ_M \neq 0$, proving $\text{LCT} \subsetneq \text{MPT}$.
+whose unique global maximum occurs at **$t_* = β_M ξ_M \neq 0$**, whereas $\big|γ\,\mathcal{L}_A[\mathcal{N}(0, σ^2)](t)\big|$ is strictly even in $t$ and peaks uniquely at **$t = 0$** for every $A \in SL(2, ℝ)$ and $γ \in ℂ \setminus \{0\}$. Hence $\text{LCT} \subsetneq \text{MPT}$.
 
 ---
 
@@ -106,7 +108,7 @@ Integrating by parts against $K_{(M, z)}(t, x)$ and using $α_M δ_M - β_M γ_M
 
   $$\mathcal{M}_{(M, z)}\big[x f(x)\big](t) = \left(i β_M \frac{∂}{∂t} + δ_M t\right) \mathcal{M}_{(M, z)}[f](t)$$
 
-When $z^T M z = z_0$ ($ξ_M = 0$), both identities reduce identically to the LCT operational rules in [LinearCanonicalTransform.md](LinearCanonicalTransform.md).
+When $z^T M z = z^T z$ ($ξ_M = 0$), both identities reduce identically to the LCT operational rules in [LinearCanonicalTransform.md](LinearCanonicalTransform.md).
 
 ### Convolution Theorem ###
 
@@ -146,13 +148,13 @@ For the Generalized Hyperbolic NIG density $f_h(x)$ ($λ = -\frac{1}{2}$) with l
 
 ## Matrix Product Packet ##
 
-Consider a sequence of $n = 7$ unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(m, ℝ)$ ($m = 16$) paired with the degree-16 binomial vector $z = [z_1, \ldots, z_{16}]^T \in ℝ^{16}$ ($a = 1.0, b = 0.0625 = \frac{1}{16} \implies z_0 = 1.0$, $z_k = \binom{16}{k} a^{16-k} b^k$), generated from an $SL(16, ℝ)$ Iwasawa $K A N$ dictionary $M_j = K_j\,A_j\,N_j$ subject to two compile-time conditioning guardrails:
+Consider a sequence of $n = 7$ unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(m, ℝ)$ ($m = 16$) paired with the degree-16 binomial vector $z = [z_1, \ldots, z_{16}]^T \in ℝ^{16}$ ($a = 1.0, b = 0.0625 = \frac{1}{16}$, $z_k = \binom{16}{k} a^{16-k} b^k$, $\|z\|_2^2 \approx 1.2392$), generated from an $SL(16, ℝ)$ Iwasawa $K A N$ dictionary $M_j = K_j\,A_j\,N_j$ subject to two compile-time conditioning guardrails:
 
 1. **Symplectic Minor, Skew-Symmetric, and Null-Cone Non-Degeneracy Guardrail:** Each $M_j = S_j + K_j^{\text{skew}}$ must have a well-conditioned positive leading $2 \times 2$ minor $Δ_2(M_j) \ge 0.25$, symmetric dominance, and non-orthogonality to $S_j z$:
 
    $$Δ_2(M_j) \ge 0.25, \qquad \|S_j\|_F^2 \ge 1.5\,\big\|K_j^{\text{skew}}\big\|_F^2, \qquad \frac{|z^T M_j z|}{\|z\|_2\,\|S_j z\|_2} \ge 0.35$$
 
-2. **Multi-Scale Canonical Passband and Weyl Coupling Guardrail:** Each canonical frequency scale $ν_j = -\frac{1}{β_{M_j}}$ must lie inside the informative slow-scale passband $[0.25, 3.00]$ with pairwise separated magnitudes, alternating chiral signs, and non-zero Weyl displacement $ξ_{M_j} = \frac{z^T M_j z}{z_0} - 1$:
+2. **Multi-Scale Canonical Passband and Rayleigh-Normalized Weyl Guardrail:** Each canonical frequency scale $ν_j = -\frac{1}{β_{M_j}}$ must lie inside the informative slow-scale passband $[0.25, 3.00]$ with pairwise separated magnitudes, alternating chiral signs, and non-zero Rayleigh-normalized Weyl displacement $ξ_{M_j} = \frac{z^T M_j z}{z^T z} - 1$:
 
    $$0.25 \le |ν_0| < |ν_1| < \cdots < |ν_{n-1}| \le 3.00, \qquad |ν_{j+1}| - |ν_j| \ge 0.30, \qquad \operatorname{sgn}(ν_j) = (-1)^j, \qquad |ξ_{M_j}| \ge 0.10$$
 
@@ -175,4 +177,4 @@ Solving $X \boldsymbol{α} \approx \mathbf{y}$ ($X_{r, j} = \mathcal{M}_{(M_j, z
 
 $$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2} > τ \qquad (τ = 0.95)$$
 
-When $R^2 > 0.95$, the trailing return distributions are validated as phase-coherent across the joint symplectic-chirp and Weyl-shifted basis $\{M_0, \ldots, M_{n-1}\}$, and directional inference at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$).
+When $R^2 > 0.95$, the trailing return distributions are validated as phase-coherent across the joint symplectic-chirp and Rayleigh-normalized Weyl-shifted basis $\{M_0, \ldots, M_{n-1}\}$, and directional inference at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$).

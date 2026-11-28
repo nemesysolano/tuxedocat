@@ -38,7 +38,7 @@ namespace filter {
     );
     constexpr double MATRIX_PRODUCT_R2_THRESHOLD = 0.95;
 
-    static_assert(MATRIX_PRODUCT_DIM >= 4, "MATRIX_PRODUCT_DIM must be >= 4 to embed arbitrary SL(2, R) LCT matrices with exact z^T M z = z_0.");
+    static_assert(MATRIX_PRODUCT_DIM >= 4, "MATRIX_PRODUCT_DIM must be >= 4 to embed arbitrary SL(2, R) LCT matrices with exact Rayleigh quotient 1.");
 
     constexpr double mpt_abs(double v) noexcept {
         return v >= 0.0 ? v : -v;
@@ -82,9 +82,18 @@ namespace filter {
         return z;
     }
 
-    inline constexpr array<double, MATRIX_PRODUCT_DIM> MATRIX_PRODUCT_Z = generate_matrix_product_z();
+    constexpr double mpt_norm_sq(const array<double, MATRIX_PRODUCT_DIM> & z) noexcept {
+        double sum = 0.0;
+        for (size_t i = 0; i < MATRIX_PRODUCT_DIM; ++i) {
+            sum += z[i] * z[i];
+        }
+        return sum;
+    }
 
-    // Guardrail 1 (Symplectic minor, skew-symmetric & null-cone avoidance) and Guardrail 2 (Spectral & Weyl passband)
+    inline constexpr array<double, MATRIX_PRODUCT_DIM> MATRIX_PRODUCT_Z = generate_matrix_product_z();
+    inline constexpr double MATRIX_PRODUCT_Z_NORM_SQ = mpt_norm_sq(MATRIX_PRODUCT_Z);
+
+    // Guardrail 1 (Symplectic minor, skew-symmetric & null-cone avoidance) and Guardrail 2 (Spectral & Rayleigh-Weyl passband)
     constexpr double MATRIX_PRODUCT_MIN_MINOR2         = 0.25;
     constexpr double MATRIX_PRODUCT_MIN_SYM_TO_SKEW_SQ = 1.50;
     constexpr double MATRIX_PRODUCT_MIN_ALIGN_COS      = 0.35;
@@ -209,27 +218,34 @@ namespace filter {
         return total;
     }
 
-    /// Heisenberg-Weyl phase-space displacement \xi_M = (z^T M z) / z_0 - 1.
-    constexpr double mpt_weyl_shift(
+    /// Degree-0 scale-invariant Rayleigh quotient \rho_M = (z^T M z) / (z^T z).
+    constexpr double mpt_rayleigh_quotient(
         const MatrixMxM & M,
-        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z,
-        double z0 = MATRIX_PRODUCT_Z0
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z
     ) noexcept {
-        return (mpt_quadratic_form(M, z) / z0) - 1.0;
+        const double norm_sq = mpt_norm_sq(z);
+        return norm_sq > 0.0 ? (mpt_quadratic_form(M, z) / norm_sq) : 0.0;
     }
 
-    /// Exact closed-form unimodular embedding \iota : SL(2, R) -> SL(m, R) (m >= 4) satisfying:
-    ///   1. det(\iota(L)) = a_L * d_L - b_L * c_L = 1,
+    /// Rayleigh-normalized Heisenberg-Weyl phase-space displacement \xi_M = (z^T M z) / (z^T z) - 1.
+    constexpr double mpt_weyl_shift(
+        const MatrixMxM & M,
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z
+    ) noexcept {
+        return mpt_rayleigh_quotient(M, z) - 1.0;
+    }
+
+    /// Basepoint-preserving closed-form unimodular embedding \iota : SL(2, R) -> SL(m, R) (m >= 4) satisfying:
+    ///   1. det(\iota(L)) = a_L * d_L - b_L * c_L = 1  and  \iota(I_2) = I_m,
     ///   2. \widehat{L}(\iota(L)) = L, and
-    ///   3. z^T \iota(L) z = z_0  (\xi_{\iota(L)} = 0),
+    ///   3. (z^T \iota(L) z) / (z^T z) = 1  (\xi_{\iota(L)} = 0) with exact tail-square cancellation,
     /// proving that every Linear Canonical Transform \mathcal{L}_L is an exact subclass member \mathcal{M}_{(\iota(L), z)}.
     constexpr MatrixMxM mpt_embed_lct(
         double a_L,
         double b_L,
         double c_L,
         double d_L,
-        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z,
-        double z0 = MATRIX_PRODUCT_Z0
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z
     ) noexcept {
         MatrixMxM M = mpt_identity();
         M.m[0][0] = a_L;
@@ -237,14 +253,12 @@ namespace filter {
         M.m[1][0] = c_L;
         M.m[1][1] = d_L;
 
-        const double q_head = a_L * z[0] * z[0] + (b_L + c_L) * z[0] * z[1] + d_L * z[1] * z[1];
-        double tail_diag_sum = 0.0;
-        for (size_t k = 2; k < MATRIX_PRODUCT_DIM; ++k) {
-            tail_diag_sum += z[k] * z[k];
-        }
+        const double delta_head = (a_L - 1.0) * z[0] * z[0]
+                                + (b_L + c_L) * z[0] * z[1]
+                                + (d_L - 1.0) * z[1] * z[1];
         const double denom = z[2] * z[3];
         if (mpt_abs(denom) > 0.0) {
-            M.m[2][3] = (z0 - q_head - tail_diag_sum) / denom;
+            M.m[2][3] = -delta_head / denom;
         }
         return M;
     }
@@ -286,7 +300,7 @@ namespace filter {
         return (mpt_abs(kappa) / denom) >= MATRIX_PRODUCT_MIN_ALIGN_COS;
     }
 
-    /// Guardrail 2: Keep canonical frequency |\nu_j| = 1 / |\beta_{M_j}| inside [0.25, 3.0] with non-degenerate Weyl shift |\xi_{M_j}| >= 0.10.
+    /// Guardrail 2: Keep canonical frequency |\nu_j| = 1 / |\beta_{M_j}| inside [0.25, 3.0] with non-degenerate Rayleigh-Weyl shift |\xi_{M_j}| >= 0.10.
     constexpr bool mpt_passes_regime_guardrail(double nu, double xi) noexcept {
         const double abs_nu = mpt_abs(nu);
         return abs_nu >= MATRIX_PRODUCT_OMEGA_MIN
@@ -296,10 +310,10 @@ namespace filter {
 
     constexpr bool mpt_passes_guardrails(
         const MatrixMxM & M,
-        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z,
-        double z0 = MATRIX_PRODUCT_Z0
+        const array<double, MATRIX_PRODUCT_DIM> & z = MATRIX_PRODUCT_Z
     ) noexcept {
-        if (z0 == 0.0 || mpt_abs(mpt_det(M) - 1.0) > 1e-10) {
+        const double z_nsq = mpt_norm_sq(z);
+        if (z_nsq <= 0.0 || mpt_abs(mpt_det(M) - 1.0) > 1e-10) {
             return false;
         }
         if (!mpt_passes_skew_guardrail(M, z)) {
@@ -310,7 +324,7 @@ namespace filter {
             return false;
         }
         const double nu = -1.0 / L.beta;
-        const double xi = mpt_weyl_shift(M, z, z0);
+        const double xi = mpt_weyl_shift(M, z);
         return mpt_passes_regime_guardrail(nu, xi);
     }
 
@@ -358,52 +372,52 @@ namespace filter {
     }
 
     inline constexpr array<IwasawaSLMParams, MATRIX_PRODUCT_MATRICES_COUNT> MATRIX_PRODUCT_IWASAWA_SPECS = {{
-        // j = 0: nu_0 = +0.3994, xi_0 = -1.7760
+        // j = 0: nu_0 = +0.3982, xi_0 = -1.7221
         {
             {-0.36 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {0.42, 3.20, 1.22, 1.08, 1.00, 0.96, 0.95, 0.95, 0.94, 0.94, 0.94, 0.94, 0.94, 0.94, 0.94},
+            {0.48, 3.68, 1.40, 1.24, 1.00, 0.91, 0.90, 0.90, 0.89, 0.89, 0.89, 0.89, 0.89, 0.89, 0.89},
             {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 1: nu_1 = -0.7530, xi_1 = -0.1374
+        // j = 1: nu_1 = -0.7546, xi_1 = -0.1992
         {
             { 0.31 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {0.58, 1.40, 0.82, 0.90, 0.98, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01, 1.01},
+            {0.67, 1.61, 0.94, 1.04, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99},
             { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 2: nu_2 = +1.1572, xi_2 = +0.1554
+        // j = 2: nu_2 = +1.1573, xi_2 = +0.3111
         {
             {-0.26 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {1.56, 1.78, 1.35, 1.12, 1.00, 0.94, 0.93, 0.93, 0.93, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92},
+            {2.20, 2.51, 1.44, 1.18, 0.98, 0.86, 0.85, 0.85, 0.84, 0.84, 0.84, 0.84, 0.84, 0.84, 0.84},
             {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 3: nu_3 = -1.498, xi_3 = -0.19
+        // j = 3: nu_3 = -1.5107, xi_3 = -0.2437
         {
             { 0.21 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {0.88, 0.68, 0.68, 0.85, 0.96, 1.02, 1.02, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03, 1.03},
+            {1.01, 0.78, 0.78, 0.98, 1.00, 1.05, 1.05, 1.05, 1.05, 1.05, 1.05, 1.05, 1.05, 1.05, 1.05},
             { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 4: nu_4 = +1.841, xi_4 = +1.13
+        // j = 4: nu_4 = +1.8456, xi_4 = +1.0006
         {
             {-0.18 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {2.15, 1.04, 1.20, 1.06, 1.00, 0.94, 0.93, 0.93, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92},
+            {2.47, 1.20, 1.38, 1.22, 0.98, 0.88, 0.87, 0.87, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86},
             {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 5: nu_5 = -2.164, xi_5 = +0.43
+        // j = 5: nu_5 = -2.1790, xi_5 = +0.4775
         {
-            { 0.14 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {1.58, 0.55, 0.76, 0.88, 0.96, 1.01, 1.02, 1.02, 1.02, 1.02, 1.03, 1.03, 1.03, 1.03, 1.03},
+            { 0.135 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
+            {1.98, 0.69, 0.87, 1.01, 0.98, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99},
             { 0.14, 0.12,  0.10, 0.09,  0.08, 0.07,  0.06, 0.05,  0.04, 0.03,  0.03, 0.02,  0.02, 0.01,  0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
-        // j = 6: nu_6 = +2.644, xi_6 = +1.2301
+        // j = 6: nu_6 = +2.6416, xi_6 = +1.0735
         {
             {-0.075 * numbers::pi,  0.05 * numbers::pi, -0.04 * numbers::pi, 0.05 * numbers::pi, -0.04 * numbers::pi, 0.03 * numbers::pi, -0.03 * numbers::pi, 0.03 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.02 * numbers::pi, 0.02 * numbers::pi, -0.015 * numbers::pi, 0.015 * numbers::pi, -0.01 * numbers::pi},
-            {2.10, 0.62, 1.25, 1.08, 1.00, 0.92, 0.91, 0.91, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90},
+            {2.42, 0.71, 1.44, 1.24, 0.99, 0.91, 0.90, 0.90, 0.89, 0.89, 0.89, 0.89, 0.89, 0.89, 0.89},
             {-0.14, 0.12, -0.10, 0.09, -0.08, 0.07, -0.06, 0.05, -0.04, 0.03, -0.03, 0.02, -0.02, 0.01, -0.01},
             {0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005}
         },
@@ -449,7 +463,7 @@ namespace filter {
     constexpr auto generate_matrix_product_weyl_shifts() noexcept {
         array<double, MATRIX_PRODUCT_MATRICES_COUNT> shifts{};
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
-            shifts[j] = mpt_weyl_shift(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z, MATRIX_PRODUCT_Z0);
+            shifts[j] = mpt_weyl_shift(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z);
         }
         return shifts;
     }
@@ -475,11 +489,11 @@ namespace filter {
         generate_matrix_product_c_prefactors();
 
     constexpr bool validate_matrix_product_dictionary() noexcept {
-        if (MATRIX_PRODUCT_A == 0.0 || MATRIX_PRODUCT_B == 0.0 || MATRIX_PRODUCT_Z0 == 0.0 || mpt_abs(MATRIX_PRODUCT_A) == mpt_abs(MATRIX_PRODUCT_B)) {
+        if (MATRIX_PRODUCT_A == 0.0 || MATRIX_PRODUCT_B == 0.0 || MATRIX_PRODUCT_Z_NORM_SQ <= 0.0 || mpt_abs(MATRIX_PRODUCT_A) == mpt_abs(MATRIX_PRODUCT_B)) {
             return false;
         }
         for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_MATRICES_COUNT); ++j) {
-            if (!mpt_passes_guardrails(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z, MATRIX_PRODUCT_Z0)) {
+            if (!mpt_passes_guardrails(MATRIX_PRODUCT_MATRICES[j], MATRIX_PRODUCT_Z)) {
                 return false;
             }
             const CanonicalSL2Block L = MATRIX_PRODUCT_CANONICAL_BLOCKS[j];
@@ -497,7 +511,7 @@ namespace filter {
         return true;
     }
 
-    static_assert(validate_matrix_product_dictionary(), "MATRIX_PRODUCT_MATRICES must be unimodular in SL(16, R) and satisfy both generalized MPT guardrails.");
+    static_assert(validate_matrix_product_dictionary(), "MATRIX_PRODUCT_MATRICES must be unimodular in SL(16, R) and satisfy both Rayleigh-normalized MPT guardrails.");
 
     class MatrixProductPacketCoeff {
         private:
@@ -581,7 +595,7 @@ namespace filter {
     };
     using GuassianMatrixProductPacket = GaussianMatrixProductPacket;
 
-    complex<double> gaussian_mpt(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z, double z0, double x, double μ, double σ);
+    complex<double> gaussian_mpt(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z, double x, double μ, double σ);
     complex<double> gaussian_mpt(size_t matrix_index, double x, double μ, double σ);
     optional<MatrixProductPacketArgs> gaussian_matrix_product_args(const Signal & signal, const vector<double> & r_, const vector<double> & μ_, const vector<double> & σ_);
 
@@ -591,7 +605,7 @@ namespace filter {
             vector<events::Signal> process_signals(const vector<events::Signal> & signals) override;
     };
 
-    complex<double> hyperbolic_mpt(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z, double z0, double x, double μ, double σ, double α, double β);
+    complex<double> hyperbolic_mpt(const MatrixMxM & M, const array<double, MATRIX_PRODUCT_DIM> & z, double x, double μ, double σ, double α, double β);
     complex<double> hyperbolic_mpt(size_t matrix_index, double x, double μ, double σ, double α, double β);
     optional<MatrixProductPacketArgs> hyperbolic_matrix_product_args(const Signal & signal, const vector<double> & r_, const vector<double> & μ_, const vector<double> & σ_);
 }
