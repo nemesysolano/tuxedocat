@@ -1813,28 +1813,35 @@ def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
         perf = report_map.get(sym)
         if perf is None:
             continue
+        hist_ret = pd.to_numeric(perf.get("Return (%)", np.nan), errors="coerce")
+        if pd.isna(hist_ret) or not np.isfinite(hist_ret) or float(hist_ret) <= 0.0:
+            continue
+        r = dict(r)
         r["Hist Win (%)"] = pd.to_numeric(perf.get("Win Rate (%)", np.nan), errors="coerce")
         r["Hist PF"] = pd.to_numeric(perf.get("Profit Factor", np.nan), errors="coerce")
         r["Hist DD (%)"] = pd.to_numeric(perf.get("Max Drawdown (%)", np.nan), errors="coerce")
-        r["Hist Ret (%)"] = pd.to_numeric(perf.get("Return (%)", np.nan), errors="coerce")
+        r["Hist Ret (%)"] = float(hist_ret)
         active_signals.append(r)
 
     if not active_signals:
-        print(f"\n[INFO] No active signals generated on {today_str}.\n")
+        print(f"\n[INFO] No active signals with positive Hist Ret (%) generated on {today_str}.\n")
         print(f"{'=' * 140}\n")
         return
 
     df_signals = pd.DataFrame(active_signals)
-    ordered_cols = [
+    base_cols = [
         "Symbol", "Timestamp", "Generator", "Filter", "Signal", "Reason", "Profile", "Entry Plan",
         "Close ($)", "Pullback ($)", "TP ($)", "SL ($)",
         "R/R", "Leverage", "Tau (Bars)", "Horizon (Bars)", "Whipsaw (%)", "Win MAE (%)",
-        "Hist Win (%)", "Hist PF", "Hist DD (%)", "Hist Ret (%)",
     ]
+    tstate_cols = [c for c in ("R^2", "PredRet (%)", "Weyl", "Nu", "Drift") if c in df_signals.columns]
+    hist_cols = ["Hist Win (%)", "Hist PF", "Hist DD (%)", "Hist Ret (%)"]
+    ordered_cols = base_cols + tstate_cols + hist_cols
     df_signals = df_signals[ordered_cols].replace([np.inf, -np.inf], np.nan).dropna()
+    df_signals = df_signals[df_signals["Hist Ret (%)"] > 0.0]
 
     if df_signals.empty:
-        print(f"\n[INFO] No valid non-NaN active signals generated on {today_str}.\n")
+        print(f"\n[INFO] No valid active signals with positive Hist Ret (%) generated on {today_str}.\n")
         print(f"{'=' * 140}\n")
         return
 
@@ -1843,7 +1850,10 @@ def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
         ascending=[False, False, False],
     ).reset_index(drop=True)
 
-    print(f"\nFound {len(df_signals)} active signal(s) on session date {today_str} for execution at next open (t + 1):\n")
+    print(
+        f"\nFound {len(df_signals)} active signal(s) with positive Hist Ret (%) on session date "
+        f"{today_str} for execution at next open (t + 1):\n"
+    )
     print(df_signals.to_string(index=False))
     print(f"\n{'=' * 140}\n")
 
@@ -1950,7 +1960,7 @@ def parse_args():
         "--notify-tody",
         dest="notify_today",
         action="store_true",
-        help="Inspect the latest session row across symbols and print active trade signals to stdout.",
+        help="Inspect the latest session row across symbols and print active trade signals for tickers with positive Hist Ret (%) to stdout.",
     )
     parser.add_argument(
         "--workers",

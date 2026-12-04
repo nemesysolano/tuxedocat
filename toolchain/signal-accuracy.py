@@ -21,11 +21,16 @@ PLAY_BASELINE_FILTER = "baseline"
 
 INITIAL_CAPITAL = 10000.0
 
-# Kinematic & 3-Stage REVERSAL Probe Constants (aligned with toolchain/ensemble.py)
+# Kinematic & 3-Stage REVERSAL Probe Constants (aligned with toolchain/trading.py)
 KINEMATIC_FILTER_BARS = 60
 REVERSAL_MAX_OVERSHOOT_SL_RATIO = 0.50
 REVERSAL_SL_CUSHION_FRAC = 0.50
 REVERSAL_PULLBACK_LIMIT_FRAC = 0.35
+
+# Continuous Integral-Transform Gate Constants (aligned with toolchain/trading.py)
+CONTINUOUS_STRICT_R2 = 0.95
+CONTINUOUS_MAX_COEFF_DRIFT = 6.0
+CONTINUOUS_MIN_PRED_Z = -0.50
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -221,28 +226,30 @@ def evaluate_symbol_task(task_args):
 
     df = df.sort_values('timestamp').reset_index(drop=True)
 
-    # If the selected filter CSV has continuous transform columns but binary-masked signals,
-    # enrich from the matching generator's baseline CSV for continuous-state evaluation.
+    # Align transform-filtered signals with trading.py's exact continuous-state gates:
+    #   1. Strict coherence + directional tail confirmation (already enforced in C++ signal != 0: R^2 > 0.95 & tail p)
+    #   2. Structural-break guardrail (coeff_drift <= 6.0)
+    #   3. Forward Fourier counter-move veto ((direction * predicted_return) / sigma >= -0.50)
     if best_fil != PLAY_BASELINE_FILTER and 'r_squared' in df.columns:
-        base_csv_path = csv_path.parent.parent / PLAY_BASELINE_FILTER / csv_path.name
-        if base_csv_path.is_file():
-            try:
-                df_base = pd.read_csv(base_csv_path)
-                df_base.columns = [str(c).strip().lower() for c in df_base.columns]
-                if not df_base.empty and required_cols.issubset(df_base.columns):
-                    df_base = df_base.sort_values('timestamp').reset_index(drop=True)
-                    tstate_cols = [c for c in ('p', 'r_squared', 'predicted_return', 'weyl_bias', 'spectral_centroid', 'coeff_drift') if c in df.columns]
-                    df = df_base.drop(columns=[c for c in tstate_cols if c in df_base.columns]).merge(
-                        df[['timestamp'] + tstate_cols], on='timestamp', how='left'
-                    )
-                    # Restrict to solved transform bars meeting coherence gate (R^2 >= 0.50, coeff_drift <= 6.0)
-                    r2_s = pd.to_numeric(df['r_squared'], errors='coerce').fillna(0.0)
-                    spec_s = pd.to_numeric(df.get('spectral_centroid', 0.0), errors='coerce').fillna(0.0)
-                    drift_s = pd.to_numeric(df.get('coeff_drift', 0.0), errors='coerce').fillna(0.0)
-                    keep_mask = (spec_s > 0.0) & (r2_s >= 0.50) & (drift_s <= 6.0)
-                    df.loc[~keep_mask, 'signal'] = 0
-            except Exception:
-                pass
+        sig_s = pd.to_numeric(df['signal'], errors='coerce').fillna(0.0)
+        p_s = pd.to_numeric(df.get('p', 0.5), errors='coerce').fillna(0.5)
+        r2_s = pd.to_numeric(df['r_squared'], errors='coerce').fillna(0.0)
+        pred_s = pd.to_numeric(df.get('predicted_return', 0.0), errors='coerce').fillna(0.0)
+        spec_s = pd.to_numeric(df.get('spectral_centroid', 0.0), errors='coerce').fillna(0.0)
+        drift_s = pd.to_numeric(df.get('coeff_drift', 0.0), errors='coerce').fillna(0.0)
+        sigma_s = pd.to_numeric(df.get('σ', 0.01), errors='coerce').fillna(0.01).clip(lower=1e-4)
+
+        tail_ok = ((sig_s > 0) & (p_s > 0.95)) | ((sig_s < 0) & (p_s < 0.05))
+        z_pred_s = (sig_s * pred_s) / sigma_s
+        keep_mask = (
+            (sig_s != 0)
+            & (spec_s > 0.0)
+            & (r2_s > CONTINUOUS_STRICT_R2)
+            & tail_ok
+            & (drift_s <= CONTINUOUS_MAX_COEFF_DRIFT)
+            & (z_pred_s >= CONTINUOUS_MIN_PRED_Z)
+        )
+        df.loc[~keep_mask, 'signal'] = 0
 
     n_bars = len(df)
 
