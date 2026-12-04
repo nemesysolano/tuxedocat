@@ -16,12 +16,12 @@ PLAY_ESTIMATED_STDEV_STRATEGY = "estimated-stdev"
 PLAY_LOG_VARIANCE_STRATEGY = "log-variance"
 
 PLAY_BASELINE_FILTER = "baseline"
-PLAY_GAUSSIAN_FRACTIONAL_FILTER = "gaussian-fractional"
-PLAY_HYPERBOLIC_FRACTIONAL_FILTER = "hyperbolic-fractional"
 PLAY_GAUSSIAN_GENERAL_FILTER = "gaussian-general"
 PLAY_HYPERBOLIC_GENERAL_FILTER = "hyperbolic-general"
 PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER = "gaussian-matrix-product"
 PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER = "hyperbolic-matrix-product"
+PLAY_GAUSSIAN_PRIME_RATIO_FILTER = "gaussian-prime-ratio"
+PLAY_HYPERBOLIC_PRIME_RATIO_FILTER = "hyperbolic-prime-ratio"
 
 GENERATOR_NAMES = (
     PLAY_SMALL_CAPS_STRATEGY,
@@ -31,12 +31,12 @@ GENERATOR_NAMES = (
 
 FILTER_NAMES = (
     PLAY_BASELINE_FILTER,
-    PLAY_GAUSSIAN_FRACTIONAL_FILTER,
-    PLAY_HYPERBOLIC_FRACTIONAL_FILTER,
     PLAY_GAUSSIAN_GENERAL_FILTER,
     PLAY_HYPERBOLIC_GENERAL_FILTER,
     PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
     PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
 )
 
 # ==============================================================================
@@ -385,6 +385,7 @@ def load_symbol_ensemble_data(symbol_entries):
         mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
         sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
         rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
+        r2_col = active_rows["r_squared"].astype(float).values if "r_squared" in active_rows.columns else None
         accs = active_rows["acceleration"].astype(float).values if "acceleration" in active_rows.columns else np.zeros(len(active_rows))
         has_reason_col = "reason" in active_rows.columns
         reasons = active_rows["reason"].astype(str).values if has_reason_col else None
@@ -408,6 +409,10 @@ def load_symbol_ensemble_data(symbol_entries):
                 reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
 
             r_val = float(rs[i]) if pd.notna(rs[i]) else 0.0
+            if r2_col is not None and pd.notna(r2_col[i]) and np.isfinite(r2_col[i]) and r2_col[i] > 0.0:
+                r_sq_val = float(np.clip(r2_col[i], 0.0, 1.0))
+            else:
+                r_sq_val = r_val * r_val
             cand = {
                 "generator": gen_name,
                 "filter": fil_name,
@@ -421,7 +426,7 @@ def load_symbol_ensemble_data(symbol_entries):
                 "delta": float(deltas[i]) if pd.notna(deltas[i]) else 0.0,
                 "mu": float(mus[i]) if pd.notna(mus[i]) else 0.0,
                 "sigma": float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01,
-                "r_sq": r_val * r_val,
+                "r_sq": r_sq_val,
                 "selectivity": selectivity,
             }
             signals_by_bar.setdefault(t_idx, []).append(cand)

@@ -109,13 +109,18 @@ $$
 
 When this system admits a least-squares solution achieving $R^2 > τ$ (with $τ = 0.95$), we define the **general fractional packet** as the tuple $\{f, M_0, \ldots, M_{n-1}, α_0, \ldots, α_{n-1}\}$.
 
-#### Inference at $mn + 1$ ####
+#### Inference and Continuous Transform State at $mn + 1$ ####
 
 Let $X \in ℂ^{m \times n}$ denote the system matrix with entries $X_{r, j} = ℒ_{M_j}[f_{rn + j}](x_{rn + j})$ and $\mathbf{y} \in ℂ^m$ denote the right-hand side vector with entries $y_r = \mathcal{F}[f_{(r+1)n - 1}](x_{(r+1)n})$ for $r \in \{0, \ldots, m - 1\}$. Solving $X \boldsymbol{α} \approx \mathbf{y}$ via column-pivoted Householder QR decomposition yields $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$ and the coefficient of determination:
 
-$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2} > τ$$
+$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2}$$
 
-When $R^2 > 0.95$, the sequence of densities up to $f_{mn - 1}$ is validated as phase-coherent across the $SL(2, ℝ)$ rotation, dilation, and chirp-shear operators $\{M_0, \ldots, M_{n-1}\}$, and inference on the next return $x_{mn + 1}$ is governed by the tail probability $p = \int_{-\infty}^{x_{mn}} f_{mn - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$).
+- **Strict Binary Coherence Mask:** When $R^2 > 0.95$, the sequence of densities up to $f_{mn - 1}$ is validated as phase-coherent across the $SL(2, ℝ)$ rotation, dilation, and chirp-shear operators $\{M_0, \ldots, M_{n-1}\}$, and binary directional output is gated by the tail probability $p = \int_{-\infty}^{x_{mn}} f_{mn - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$). Bars in warmup or with $R^2 \le 0.95$ are strictly masked to `IDLE` (never passed through unfiltered).
+- **Continuous Transform State (Emitted on Every Solved Bar):** Regardless of whether the binary mask passes, every solved bar emits the full continuous diagnostic tuple $(p,\; R^2,\; \hat{r}_{t+1},\; \bar{\xi},\; \bar{\nu},\; d_{\boldsymbol{\alpha}})$ for downstream regime adaptation and ranking:
+  - **Forward Fourier Return Synthesis ($\hat{r}_{t+1}$, `predicted_return`):** Evaluates the one-step-ahead linear combination $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j ℒ_{M_j}[f_{mn - n + 1 + j}](x_{mn - n + 1 + j})$ and analytically inverts $\mathcal{F}[f_{mn}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$ back to a raw log-return forecast (rescaled by $s$, decaying smoothly to $0$ when the synthesized phase/modulus is incoherent).
+  - **Weyl Phase-Space Bias ($\bar{\xi}$, `weyl_bias`):** Identically $0$ for the homogeneous LCT (non-zero in [MatrixProductTransform.md](MatrixProductTransform.md) and [PrimeRatioTransform.md](PrimeRatioTransform.md)).
+  - **Canonical Spectral Centroid ($\bar{\nu}$, `spectral_centroid`):** Energy-weighted mean canonical frequency $\bar{\nu} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 |\omega_j|}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ distinguishing smooth macro regimes from choppy high-frequency microstructure.
+  - **Structural-Break Coefficient Drift ($d_{\boldsymbol{\alpha}}$, `coeff_drift`):** Per-symbol relative norm change $\frac{\|\boldsymbol{\alpha}_t - \boldsymbol{\alpha}_{t-1}\|_2}{\|\boldsymbol{\alpha}_{t-1}\|_2}$ detecting sudden basis instability.
 
 ### Gaussian General Fractional Packet ###
 
@@ -134,6 +139,8 @@ $$ℒ_{M_j}[f_{h,k}](x_k) = \int_{-\infty}^{\infty} ℒ_{M_j}\!\left[\mathcal{N}
 evaluated via 16 symmetric Gauss-Hermite node pairs $v(\pm z)$, while each RHS entry $y_r = \mathcal{F}[f_{h, (r+1)n - 1}](x_{(r+1)n})$ uses the exact closed-form NIG Fourier transform:
 
 $$\mathcal{F}[f_{h,t-1}](x_t) = \frac{1}{\sqrt{2π}} \exp\!\left( i μ_{t-1} x_t + σ_{t-1} \left( \sqrt{α_{t-1}^2 - β_{t-1}^2} - \sqrt{α_{t-1}^2 - (β_{t-1} + i x_t)^2} \right) \right)$$
+
+Similarly, the tail probability $p = \int_{-\infty}^{x_{mn}} f_{h, mn - 1}(\xi)\,d\xi$ is computed via the same **Bessel-free 16-pair Gauss-Hermite subordinator quadrature** over conditional Gaussian CDFs $\Phi\!\left(\frac{x_{mn} - (\mu + \beta v(z))}{\sqrt{v(z)}}\right)$, integrating the full $(-\infty, x_{mn}]$ support without Bessel evaluations or finite lower-bound truncation error.
 
 ### Estimation Regimes ###
 

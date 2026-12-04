@@ -341,34 +341,6 @@ namespace filter {
             return MatrixProductPacketArgs(signal.symbol(), X, y, s);
         }
 
-        Signal mask_signal_by_cdf(const Signal & signal, double p) {
-            SignalDirection direction = signal.direction();
-            if (!isfinite(p) || !((p > 0.95 && direction == SignalDirection::LONG) || (p < 0.05 && direction == SignalDirection::SHORT))) {
-                direction = SignalDirection::IDLE;
-                p = 0.0;
-            }
-
-            return Signal(
-                signal.timestamp(),
-                signal.symbol(),
-                direction,
-                direction == SignalDirection::IDLE ? SignalReason::NONE : signal.reason(),
-                direction == SignalDirection::IDLE ? 0 : signal.μ(),
-                direction == SignalDirection::IDLE ? 0 : signal.σ(),
-                direction == SignalDirection::IDLE ? 0 : signal.r(),
-                direction == SignalDirection::IDLE ? 0 : signal.window_size(),
-                p,
-                direction == SignalDirection::IDLE ? 0 : signal.x_min(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_max(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_log_min(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_log_max(),
-                signal.ν(),
-                signal.M(),
-                signal.δ(),
-                signal.a()
-            );
-        }
-
         optional<MatrixProductPacketArgs> build_hyperbolic_matrix_product_args(
             const Signal & signal,
             const vector<double> & r_,
@@ -549,11 +521,12 @@ namespace filter {
         return MATRIX_PRODUCT_SOLVED;
     }
 
-    template <typename ArgsFn, typename CdfFn>
+    template <typename ArgsFn, typename CdfFn, typename PredFn>
     vector<events::Signal> MatrixProductPacket::run_process_signals(
         const vector<events::Signal> & signals,
         ArgsFn && make_args,
-        CdfFn && eval_cdf
+        CdfFn && eval_cdf,
+        PredFn && eval_pred_return
     ) {
         vector<Signal> processed_signals;
         processed_signals.reserve(signals.size());
@@ -573,15 +546,54 @@ namespace filter {
             vector<double> & σ = σ_.at(symbol);
 
             optional<MatrixProductPacketArgs> args_result = make_args(signal, r, μ, σ);
-            if (args_result.has_value() && solve_system(args_result.value()) == MATRIX_PRODUCT_SOLVED && coeff_.valid() && coeff_.r_squared() > MATRIX_PRODUCT_R2_THRESHOLD) {
-                const optional<double> p = eval_cdf(signal, r, μ, σ);
-                if (p.has_value() && isfinite(*p)) {
-                    processed_signals.emplace_back(mask_signal_by_cdf(signal, *p));
-                } else {
-                    processed_signals.emplace_back(signal);
+            if (args_result.has_value() && solve_system(args_result.value()) == MATRIX_PRODUCT_SOLVED && coeff_.valid()) {
+                TransformDiagnostics diag;
+                diag.r_squared = coeff_.r_squared();
+
+                // Spectral centroid & Rayleigh-normalized Weyl bias across SL(16, R) atoms
+                double energy_sum = 0.0;
+                double weighted_nu = 0.0;
+                double weighted_xi = 0.0;
+                for (size_t j = 0; j < static_cast<size_t>(MATRIX_PRODUCT_SYS_COLUMNS); ++j) {
+                    const double ej = norm(this->eigen_coefficients_(static_cast<Eigen::Index>(j)));
+                    energy_sum += ej;
+                    weighted_nu += ej * abs(MATRIX_PRODUCT_OMEGAS[j]);
+                    weighted_xi += ej * MATRIX_PRODUCT_WEYL_SHIFTS[j];
                 }
+                diag.spectral_centroid = (energy_sum > 1e-30 && isfinite(weighted_nu)) ? (weighted_nu / energy_sum) : 0.0;
+                diag.weyl_bias = (energy_sum > 1e-30 && isfinite(weighted_xi)) ? (weighted_xi / energy_sum) : 0.0;
+
+                // Per-symbol temporal coefficient drift ||alpha_t - alpha_{t-1}||_2 / ||alpha_{t-1}||_2
+                auto prev_it = prev_coefficients_.find(symbol);
+                if (prev_it != prev_coefficients_.end()) {
+                    const double prev_norm = prev_it->second.norm();
+                    const double diff_norm = (this->eigen_coefficients_ - prev_it->second).norm();
+                    diag.coeff_drift = (prev_norm > 1e-12 && isfinite(diff_norm)) ? (diff_norm / prev_norm) : 0.0;
+                    prev_it->second = this->eigen_coefficients_;
+                } else {
+                    diag.coeff_drift = 0.0;
+                    prev_coefficients_.emplace(symbol, this->eigen_coefficients_);
+                }
+
+                // Forward one-step return synthesis using fitted operator alpha
+                const double pred_r = eval_pred_return(signal, r, μ, σ, args_result->scale(), this->eigen_coefficients_);
+                diag.predicted_return = isfinite(pred_r) ? pred_r : 0.0;
+
+                // Evaluate CDF continuously on every solved bar
+                const optional<double> p = eval_cdf(signal, r, μ, σ);
+                const bool has_valid_p = p.has_value() && isfinite(*p);
+                diag.p = has_valid_p ? *p : 0.0;
+
+                // Strictly enforce R^2 > 0.95 AND tail probability gate (fixes R^2 <= 0.95 pass-through!)
+                const bool passes_gate =
+                    (diag.r_squared > MATRIX_PRODUCT_R2_THRESHOLD)
+                    && has_valid_p
+                    && ((diag.p > 0.95 && signal.direction() == SignalDirection::LONG)
+                        || (diag.p < 0.05 && signal.direction() == SignalDirection::SHORT));
+
+                processed_signals.emplace_back(emit_filtered_signal(signal, passes_gate, diag));
             } else {
-                processed_signals.emplace_back(signal);
+                processed_signals.emplace_back(emit_filtered_signal(signal, false, TransformDiagnostics{}));
             }
 
             if (isfinite(signal.r()) && isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) {
@@ -605,6 +617,36 @@ namespace filter {
             },
             [](const Signal & signal, const vector<double> &, const vector<double> & μ, const vector<double> & σ) -> optional<double> {
                 return distributions::normal::cdf(signal.r(), μ.back(), σ.back());
+            },
+            [](
+                const Signal & signal,
+                const vector<double> & r,
+                const vector<double> & μ,
+                const vector<double> & σ,
+                double scale,
+                const Eigen::Matrix<complex<double>, MATRIX_PRODUCT_SYS_COLUMNS, 1> & coeffs
+            ) -> double {
+                constexpr size_t n = static_cast<size_t>(MATRIX_PRODUCT_SYS_COLUMNS);
+                if (r.size() < n - 1 || μ.size() < n - 1 || σ.size() < n - 1 || !isfinite(scale) || scale <= 0.0) {
+                    return 0.0;
+                }
+                const double inv_s = 1.0 / scale;
+                const double curr_r = signal.r();
+                const double curr_μ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.μ() : μ.back();
+                const double curr_σ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.σ() : σ.back();
+                if (!isfinite(curr_r) || !isfinite(curr_μ) || !isfinite(curr_σ) || curr_σ <= 0.0) {
+                    return 0.0;
+                }
+
+                complex<double> hat_y(0.0, 0.0);
+                const size_t base = r.size() - (n - 1);
+                for (size_t j = 0; j < n; ++j) {
+                    const double x_j = (j + 1 < n) ? r[base + j] : curr_r;
+                    const double μ_j = (j + 1 < n) ? μ[base + j] : curr_μ;
+                    const double σ_j = (j + 1 < n) ? σ[base + j] : curr_σ;
+                    hat_y += coeffs(static_cast<Eigen::Index>(j)) * gaussian_mpt(j, x_j * inv_s, μ_j * inv_s, σ_j * inv_s);
+                }
+                return invert_gaussian_fourier_return(hat_y, curr_μ * inv_s, curr_σ * inv_s, scale);
             }
         );
     }
@@ -621,14 +663,50 @@ namespace filter {
                     return nullopt;
                 }
                 const auto shape = nig_shape_parameters(
-                    σ.back(), slow_cache->skewness, slow_cache->excess_kurtosis, true
+                    σ.back(), slow_cache->skewness, slow_cache->excess_kurtosis, false
                 );
                 if (!shape.has_value()) {
                     return nullopt;
                 }
-                return distributions::hypebolic::cdf(
-                    signal.r(), σ.back(), μ.back(), shape->α, shape->β, shape->c
-                );
+                return nig_cdf_gh(signal.r(), μ.back(), σ.back(), shape->α, shape->β);
+            },
+            [&slow_cache](
+                const Signal & signal,
+                const vector<double> & r,
+                const vector<double> & μ,
+                const vector<double> & σ,
+                double scale,
+                const Eigen::Matrix<complex<double>, MATRIX_PRODUCT_SYS_COLUMNS, 1> & coeffs
+            ) -> double {
+                constexpr size_t n = static_cast<size_t>(MATRIX_PRODUCT_SYS_COLUMNS);
+                if (!slow_cache.has_value() || r.size() < n - 1 || μ.size() < n - 1 || σ.size() < n - 1 || !isfinite(scale) || scale <= 0.0) {
+                    return 0.0;
+                }
+                const double inv_s = 1.0 / scale;
+                const double curr_r = signal.r();
+                const double curr_μ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.μ() : μ.back();
+                const double curr_σ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.σ() : σ.back();
+                if (!isfinite(curr_r) || !isfinite(curr_μ) || !isfinite(curr_σ) || curr_σ <= 0.0) {
+                    return 0.0;
+                }
+
+                complex<double> hat_y(0.0, 0.0);
+                const size_t base = r.size() - (n - 1);
+                for (size_t j = 0; j < n; ++j) {
+                    const double x_j = (j + 1 < n) ? r[base + j] : curr_r;
+                    const double μ_j = (j + 1 < n) ? μ[base + j] : curr_μ;
+                    const double σ_j = (j + 1 < n) ? σ[base + j] : curr_σ;
+                    const auto shape_j = nig_shape_parameters(σ_j * inv_s, slow_cache->skewness, slow_cache->excess_kurtosis, false);
+                    if (!shape_j.has_value()) {
+                        return 0.0;
+                    }
+                    hat_y += coeffs(static_cast<Eigen::Index>(j)) * hyperbolic_mpt(j, x_j * inv_s, μ_j * inv_s, σ_j * inv_s, shape_j->α, shape_j->β);
+                }
+                const auto shape_t = nig_shape_parameters(curr_σ * inv_s, slow_cache->skewness, slow_cache->excess_kurtosis, false);
+                if (!shape_t.has_value()) {
+                    return 0.0;
+                }
+                return invert_hyperbolic_fourier_return(hat_y, curr_μ * inv_s, curr_σ * inv_s, shape_t->α, shape_t->β, scale);
             }
         );
     }

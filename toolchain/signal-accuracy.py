@@ -11,12 +11,12 @@ PLAY_NORMALIZED_Z_GENERATOR = "normalized-z"
 PLAY_ESTIMATED_STDEV_GENERATOR = "estimated-stdev"
 PLAY_LOG_VARIANCE_GENERATOR = "log-variance"
 
-PLAY_GAUSSIAN_FRACTIONAL_FILTER = "gaussian-fractional"
-PLAY_HYPERBOLIC_FRACTIONAL_FILTER = "hyperbolic-fractional"
 PLAY_GAUSSIAN_GENERAL_FILTER = "gaussian-general"
 PLAY_HYPERBOLIC_GENERAL_FILTER = "hyperbolic-general"
 PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER = "gaussian-matrix-product"
 PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER = "hyperbolic-matrix-product"
+PLAY_GAUSSIAN_PRIME_RATIO_FILTER = "gaussian-prime-ratio"
+PLAY_HYPERBOLIC_PRIME_RATIO_FILTER = "hyperbolic-prime-ratio"
 PLAY_BASELINE_FILTER = "baseline"
 
 INITIAL_CAPITAL = 10000.0
@@ -53,12 +53,12 @@ GENERATOR_NAMES = (
 
 FILTER_NAMES = (
     PLAY_BASELINE_FILTER,
-    PLAY_GAUSSIAN_FRACTIONAL_FILTER,
-    PLAY_HYPERBOLIC_FRACTIONAL_FILTER,
     PLAY_GAUSSIAN_GENERAL_FILTER,
     PLAY_HYPERBOLIC_GENERAL_FILTER,
     PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
     PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
 )
 
 
@@ -220,6 +220,30 @@ def evaluate_symbol_task(task_args):
             return {"error": f"Failed to write selected signal CSV for {symbol} to {dest_csv_path}: {str(e)}"}
 
     df = df.sort_values('timestamp').reset_index(drop=True)
+
+    # If the selected filter CSV has continuous transform columns but binary-masked signals,
+    # enrich from the matching generator's baseline CSV for continuous-state evaluation.
+    if best_fil != PLAY_BASELINE_FILTER and 'r_squared' in df.columns:
+        base_csv_path = csv_path.parent.parent / PLAY_BASELINE_FILTER / csv_path.name
+        if base_csv_path.is_file():
+            try:
+                df_base = pd.read_csv(base_csv_path)
+                df_base.columns = [str(c).strip().lower() for c in df_base.columns]
+                if not df_base.empty and required_cols.issubset(df_base.columns):
+                    df_base = df_base.sort_values('timestamp').reset_index(drop=True)
+                    tstate_cols = [c for c in ('p', 'r_squared', 'predicted_return', 'weyl_bias', 'spectral_centroid', 'coeff_drift') if c in df.columns]
+                    df = df_base.drop(columns=[c for c in tstate_cols if c in df_base.columns]).merge(
+                        df[['timestamp'] + tstate_cols], on='timestamp', how='left'
+                    )
+                    # Restrict to solved transform bars meeting coherence gate (R^2 >= 0.50, coeff_drift <= 6.0)
+                    r2_s = pd.to_numeric(df['r_squared'], errors='coerce').fillna(0.0)
+                    spec_s = pd.to_numeric(df.get('spectral_centroid', 0.0), errors='coerce').fillna(0.0)
+                    drift_s = pd.to_numeric(df.get('coeff_drift', 0.0), errors='coerce').fillna(0.0)
+                    keep_mask = (spec_s > 0.0) & (r2_s >= 0.50) & (drift_s <= 6.0)
+                    df.loc[~keep_mask, 'signal'] = 0
+            except Exception:
+                pass
+
     n_bars = len(df)
 
     open_arr = df['open'].values if 'open' in df.columns else df['close'].values
@@ -249,6 +273,19 @@ def evaluate_symbol_task(task_args):
     latest_tau_bars = 0.0
     latest_pullback_limit = np.nan
     latest_sl_cushioned = np.nan
+    latest_p = np.nan
+    latest_r_squared = np.nan
+    latest_pred_return = np.nan
+    latest_weyl_bias = np.nan
+    latest_spec_centroid = np.nan
+    latest_coeff_drift = np.nan
+
+    p_arr = pd.to_numeric(df['p'], errors='coerce').values if 'p' in df.columns else None
+    r2_arr = pd.to_numeric(df['r_squared'], errors='coerce').values if 'r_squared' in df.columns else None
+    pred_arr = pd.to_numeric(df['predicted_return'], errors='coerce').values if 'predicted_return' in df.columns else None
+    weyl_arr = pd.to_numeric(df['weyl_bias'], errors='coerce').values if 'weyl_bias' in df.columns else None
+    spec_arr = pd.to_numeric(df['spectral_centroid'], errors='coerce').values if 'spectral_centroid' in df.columns else None
+    drift_arr = pd.to_numeric(df['coeff_drift'], errors='coerce').values if 'coeff_drift' in df.columns else None
 
     for t in range(n_bars):
         sig = signals[t]
@@ -275,6 +312,12 @@ def evaluate_symbol_task(task_args):
         raw_xmax_t = float(x_maxs[t]) if pd.notna(x_maxs[t]) else np.nan
         latest_x_min = round(raw_xmin_t, 4) if np.isfinite(raw_xmin_t) else np.nan
         latest_x_max = round(raw_xmax_t, 4) if np.isfinite(raw_xmax_t) else np.nan
+        latest_p = round(float(p_arr[t]), 4) if (p_arr is not None and np.isfinite(p_arr[t])) else np.nan
+        latest_r_squared = round(float(r2_arr[t]), 4) if (r2_arr is not None and np.isfinite(r2_arr[t])) else np.nan
+        latest_pred_return = round(float(pred_arr[t]) * 100.0, 3) if (pred_arr is not None and np.isfinite(pred_arr[t])) else np.nan
+        latest_weyl_bias = round(float(weyl_arr[t]), 4) if (weyl_arr is not None and np.isfinite(weyl_arr[t])) else np.nan
+        latest_spec_centroid = round(float(spec_arr[t]), 4) if (spec_arr is not None and np.isfinite(spec_arr[t])) else np.nan
+        latest_coeff_drift = round(float(drift_arr[t]), 4) if (drift_arr is not None and np.isfinite(drift_arr[t])) else np.nan
 
         sig_close = float(close_arr[t]) if np.isfinite(close_arr[t]) else np.nan
         raw_sl_t = raw_xmin_t if sig_dir == 1 else raw_xmax_t
@@ -392,6 +435,12 @@ def evaluate_symbol_task(task_args):
         'sl_cushioned': latest_sl_cushioned,
         'x_min': latest_x_min,
         'x_max': latest_x_max,
+        'p': latest_p,
+        'r_squared': latest_r_squared,
+        'pred_ret_pct': latest_pred_return,
+        'weyl_bias': latest_weyl_bias,
+        'spectral_centroid': latest_spec_centroid,
+        'coeff_drift': latest_coeff_drift,
         'whipsaw_pct': whipsaw_pct,
         'win_mae_pct': win_mae_pct,
     }

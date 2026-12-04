@@ -13,7 +13,7 @@ function prepare_folder {
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]:-$0}"; )" &> /dev/null && pwd 2> /dev/null; )"
 PROJECT_ROOT=$(realpath "${SCRIPT_DIR}/..")
 GENERATORS=("normalized-z" "estimated-stdev" "log-variance")
-FILTERS=("baseline" "gaussian-fractional" "gaussian-general" "gaussian-matrix-product" "hyperbolic-fractional" "hyperbolic-general" "hyperbolic-matrix-product")
+FILTERS=("baseline" "gaussian-general" "gaussian-matrix-product" "gaussian-prime-ratio" "hyperbolic-general" "hyperbolic-matrix-product" "hyperbolic-prime-ratio")
 ENSEMBLE_FOLDER="${PROJECT_ROOT}/results/ensemble"
 TOOLCHAIN_FOLDER="${PROJECT_ROOT}/toolchain"
 BIN_FOLDER="${PROJECT_ROOT}/bin"

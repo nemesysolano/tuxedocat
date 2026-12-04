@@ -22,13 +22,13 @@ namespace cli {
     extern const string PLAY_LOG_VARIANCE_STRATEGY;
 
     extern const string PLAY_BASELINE_FILTER;
-    extern const string PLAY_GAUSSIAN_FRACTIONAL_FILTER; //
     extern const string PLAY_HYPERBOLIC_FILTER; // 
-    extern const string PLAY_HYPERBOLIC_FRACTIONAL_FILTER; // 
     extern const string PLAY_GAUSSIAN_GENERAL_FILTER;
     extern const string PLAY_HYPERBOLIC_GENERAL_FILTER;
     extern const string PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER;
     extern const string PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER;
+    extern const string PLAY_GAUSSIAN_PRIME_RATIO_FILTER;
+    extern const string PLAY_HYPERBOLIC_PRIME_RATIO_FILTER;
     extern const string PLAY_MERTON_JUMP; 
     extern const string PLAY_EXTREME_VALUE;
     extern const string PLAY_STUDENT_T;

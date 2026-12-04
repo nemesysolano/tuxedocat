@@ -20,17 +20,17 @@ $$y = [y_1, \dots, y_m]^T \in ℝ_{>0}^m, \qquad y_i = {m \choose i} \left(\frac
 
    $$\frac{2}{3} \le \frac{p_k}{p_{k+1}} < 1 \qquad \forall\, k \ge 0$$
 
-   Every entry $y_i$ is therefore strictly positive, finite, and bounded away from both underflow and IEEE-754 overflow across practical dimensions (e.g., for $m = 16$ using $ℙ_{19} = \{2, 3, \dots, 71\}$, $y_i \in [0.0109,\; 3059.69]$ and $\|y\|_2 \approx 3853.86$).
+   Every entry $y_i$ is therefore strictly positive, finite, and bounded away from both underflow and IEEE-754 overflow across practical dimensions (e.g., for $m = 20$ using $ℙ_{23} = \{2, 3, \dots, 89\}$, $y_i \in [0.002237,\; 29794.02]$ and $\|y\|_2 \approx 53486.27$).
 
 2. **Veronese Symmetry Breaking via Unique Prime Factorization:** In the classical binomial vector $z_i = \binom{m}{i} a^{m-i} b^i$, unbinomialized entries follow a constant geometric ratio $\frac{z_i / \binom{m}{i}}{z_{i-1} / \binom{m}{i-1}} = \frac{b}{a}$ along a 1D Veronese curve. In $y$, each entry $y_i$ carries a unique prime support $\{p_i, p_{i+1}, p_{i+2}, p_{i+3}\}$ by the Fundamental Theorem of Arithmetic, eliminating algebraic power dependencies across coordinates.
 
-3. **Twin-Prime Interior Mode Localization & Subspace Decoupling ($m = 16$):** By the Prime Number Theorem, $\frac{p_i}{p_{i+1}} = 1 - \frac{p_{i+1} - p_i}{p_{i+1}} \to 1$, while $\binom{m}{i}$ peaks near $i \approx m/2$ and prime gaps $g_k = p_{k+1} - p_k$ modulate individual modes (twin-prime pairs $(29, 31)$ and $(41, 43)$ amplify $y_7 = 1647.91$ and $y_9 = 3059.69$, whereas gap-$6$ pairs $(23, 29)$ and $(31, 37)$ dip $y_8 = 489.21$). At $m = 16$, **$98.3\%$ of $\|y\|_2^2$ resides in interior modes $y_4, \dots, y_{12}$**, while $(y_1, y_2) = (0.0109, 5.9049)$ carry $0.00023\%$ of $\|y\|_2^2$ (still $14$ orders of magnitude above machine epsilon). Consequently, the leading $2 \times 2$ canonical block $\widehat{L}(M)$ and the interior quadratic form $y^T M y$ act on **nearly orthogonal subspaces** of $SL(m, ℝ)$.
+3. **Twin-Prime Interior Mode Localization & Subspace Decoupling ($m = 20$):** By the Prime Number Theorem, $\frac{p_i}{p_{i+1}} = 1 - \frac{p_{i+1} - p_i}{p_{i+1}} \to 1$, while $\binom{m}{i}$ peaks near $i \approx m/2$ and prime gaps $g_k = p_{k+1} - p_k$ modulate individual modes: twin-prime pairs $(29, 31)$, $(41, 43)$, and $(59, 61)$ create a **4-mode interior plateau** across $y_9 = 29794.02$ ($31.0\%$), $y_{10} = 19559.25$ ($13.4\%$), $y_{11} = 24385.84$ ($20.8\%$), and $y_{12} = 27203.69$ ($25.9\%$) with effective participation ratio $N_{\text{eff}} \approx 4.40$. At $m = 20$, **$91.1\%$ of $\|y\|_2^2$ resides in $y_9, \dots, y_{12}$ and $99.81\%$ resides in interior modes $y_6, \dots, y_{15}$**, while $(y_1, y_2) = (0.002237, 4.7928)$ carry $8.03 \times 10^{-7}\%$ of $\|y\|_2^2$ (still $13$ orders of magnitude above machine epsilon). Consequently, the leading $2 \times 2$ canonical block $\widehat{L}(M)$ and the interior quadratic form $y^T M y$ act on **nearly orthogonal subspaces** of $SL(m, ℝ)$.
 
 ---
 
 ## Why Rayleigh Normalization Is Essential for $Y$ ##
 
-Because $\binom{m}{m/2} \sim \frac{2^m}{\sqrt{π m / 2}}$ grows exponentially while $y_0 = \left(\frac{p_2}{p_3}\right)^m = \left(\frac{5}{7}\right)^m$ decays exponentially, the unnormalized ratio $\frac{\|y\|_2^2}{y_0}$ reaches $3.23 \times 10^9$ at $m = 16$ — which would drive Gaussian envelopes $\exp(-\frac{1}{2} β_M^2 ξ^2)$ to floating-point zero if $y_0$ were used in the denominator.
+Because $\binom{m}{m/2} \sim \frac{2^m}{\sqrt{π m / 2}}$ grows exponentially while $y_0 = \left(\frac{p_2}{p_3}\right)^m = \left(\frac{5}{7}\right)^m$ decays exponentially, the unnormalized ratio $\frac{\|y\|_2^2}{y_0}$ reaches $2.39 \times 10^{12}$ at $m = 20$ — which would drive Gaussian envelopes $\exp(-\frac{1}{2} β_M^2 ξ^2)$ to floating-point zero if $y_0$ were used in the denominator.
 
 Normalizing instead by the **Rayleigh quotient** $ρ_{(M, y)} = \frac{y^T M y}{y^T y}$ defines the scale-invariant Heisenberg–Weyl phase-space displacement:
 
@@ -70,7 +70,7 @@ $$\mathcal{P}_{(M, y)}[f](t) = \begin{cases}
 
 ## Proof That LCT Is a Proper Subclass of PRT ($\text{LCT} \subsetneq \text{PRT}$) ##
 
-Given **any** $L = \begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix} \in SL(2, ℝ)$ ($a_L d_L - b_L c_L = 1$), because $y_3 y_4 > 0$ (specifically $y_3 y_4 \approx 1083.79$ at $m = 16$, whereas $y_1^2 + y_2^2 \approx 34.87$), all large interior prime-ratio squares $\sum_{k=3}^{m} y_k^2$ cancel identically in $y^T \iota_y(L) y - y^T y$, giving the tiny, well-conditioned shear parameter:
+Given **any** $L = \begin{pmatrix} a_L & b_L \\ c_L & d_L \end{pmatrix} \in SL(2, ℝ)$ ($a_L d_L - b_L c_L = 1$), because $y_3 y_4 > 0$ (specifically $y_3 y_4 \approx 1287.19$ at $m = 20$, whereas $y_1^2 + y_2^2 \approx 22.97$), all large interior prime-ratio squares $\sum_{k=3}^{m} y_k^2$ cancel identically in $y^T \iota_y(L) y - y^T y$, giving the tiny, well-conditioned shear parameter:
 
 $$τ_L = -\frac{(a_L - 1) y_1^2 + (b_L + c_L) y_1 y_2 + (d_L - 1) y_2^2}{y_3 y_4} = \mathcal{O}(10^{-2})$$
 
@@ -97,3 +97,39 @@ Because $\mathcal{P}_{(M, y)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i �
 
 - **Convolution Theorem:** $\mathcal{P}_{(M, y)}[f *_M g](t) = e^{-\frac{i δ_M t^2}{2 β_M}}\,\mathcal{P}_{(M, y)}[f](t)\,\mathcal{P}_{(M, y)}[g](t)$.
 - **Gaussian & Hyperbolic NIG Densities:** Evaluates $\mathcal{N}(μ, σ^2)$ in exact $O(1)$ closed form at $t_{\text{eff}} = t - β_M ξ_{(M, y)}$, and evaluates NIG ($λ = -\frac{1}{2}$) via the $O(1)$ closed form when $α_M = 0$ or 16-pair symmetric Gauss-Hermite subordinator quadrature when $α_M \neq 0$.
+
+---
+
+## Prime Ratio Packet ##
+
+Consider a sequence of $n = 9$ unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(m, ℝ)$ ($m = 20$) paired with the prime-ratio vector $y = [y_1, \ldots, y_{20}]^T \in ℝ_{>0}^{20}$ generated from $ℙ_{23} = \{2, 3, \ldots, 89\}$ ($\|y\|_2 \approx 53486.27$). Exploiting subspace decoupling between the leading $2 \times 2$ coordinates $(y_1, y_2)$ and the 4-mode interior twin-prime plateau $(y_9, y_{10}, y_{11}, y_{12})$, each $M_j = K_j\,A_j\,N_j$ is constructed from an interior-coupled $SL(20, ℝ)$ Iwasawa $K A N$ dictionary subject to two compile-time guardrails:
+
+1. **Symplectic Minor, Skew-Symmetric, and Null-Cone Non-Degeneracy Guardrail:** Each $M_j = S_j + K_j^{\text{skew}}$ must have a well-conditioned positive leading $2 \times 2$ minor $Δ_2(M_j) \ge 0.25$, symmetric dominance, and non-orthogonality to $S_j \hat{y}$ ($\hat{y} = y / \|y\|_2$):
+
+   $$Δ_2(M_j) \ge 0.25, \qquad \|S_j\|_F^2 \ge 1.5\,\big\|K_j^{\text{skew}}\big\|_F^2, \qquad \frac{|y^T M_j y|}{\|y\|_2\,\|S_j y\|_2} \ge 0.35$$
+
+2. **Multi-Scale Canonical Passband and Twin-Prime Weyl Guardrail:** Leading coordinates $(0, 1)$ place canonical frequencies $ν_j = -\frac{1}{β_{M_j}}$ inside $[0.25, 3.00]$ with alternating chiral signs and pairwise gaps $\ge 0.30$, while interior coordinates $(8, \ldots, 11)$ couple to the 4-mode twin-prime plateau $(y_9, \ldots, y_{12})$ across all four $(\pm ν_j, \pm ξ_j)$ phase-space quadrants to produce non-degenerate Rayleigh-normalized Weyl shifts $ξ_{(M_j, y)} = \frac{y^T M_j y}{y^T y} - 1$:
+
+   $$0.25 \le |ν_0| < |ν_1| < \cdots < |ν_{n-1}| \le 3.00, \qquad |ν_{j+1}| - |ν_j| \ge 0.30, \qquad \operatorname{sgn}(ν_j) = (-1)^j, \qquad \big|ξ_{(M_j, y)}\big| \ge 0.10$$
+
+All transforms are evaluated in units of the shared slow-window standard deviation $s > 0$ ($N_s = 360$), replacing $f_k$ by $f_k^{(s)}(u) = s\,f_k(s u)$ and $x_k$ by $x_k / s$. For $m_{\text{rows}} = n + 2 = 11$ rows and $n = 9$ columns ($\text{df}_{\text{res}} = m_{\text{rows}} - n = 2$, $99$-bar window), the **Prime Ratio Packet** (`gaussian-prime-ratio` and `hyperbolic-prime-ratio`) solves the overdetermined $m_{\text{rows}} \times n$ stride-$n$ block system in $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$:
+
+$$
+\begin{cases}
+\begin{aligned}
+    α_0 \mathcal{P}_{(M_0, y)}[f_0](x_0) + α_1 \mathcal{P}_{(M_1, y)}[f_1](x_1) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{n-1}](x_{n-1}) &= \mathcal{F}[f_{n-1}](x_n) \\
+    α_0 \mathcal{P}_{(M_0, y)}[f_n](x_n) + α_1 \mathcal{P}_{(M_1, y)}[f_{n + 1}](x_{n + 1}) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{2n - 1}](x_{2n - 1}) &= \mathcal{F}[f_{2n - 1}](x_{2n}) \\
+    \cdots \\
+    α_0 \mathcal{P}_{(M_0, y)}[f_{(m_{\text{rows}}-1)n}](x_{(m_{\text{rows}}-1)n}) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n - 1}) &= \mathcal{F}[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n}) \\
+\end{aligned}
+\end{cases}
+$$
+
+Solving $X \boldsymbol{α} \approx \mathbf{y}$ via column-pivoted Householder QR decomposition yields $R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2}$.
+
+- **Strict Binary Coherence Mask:** When $R^2 > 0.95$, directional output at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$; evaluated via closed-form $\Phi$ for Gaussian and Bessel-free 16-pair Gauss-Hermite subordinator quadrature for NIG). Bars in warmup or with $R^2 \le 0.95$ are strictly masked to `IDLE`.
+- **Continuous Transform State (Emitted on Every Solved Bar):** Every solved bar also exports $(p,\; R^2,\; \hat{r}_{t+1},\; \bar{\xi},\; \bar{\nu},\; d_{\boldsymbol{\alpha}})$:
+  1. **Forward Fourier Return Forecast ($\hat{r}_{t+1}$, `predicted_return`):** Synthesizes $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j \mathcal{P}_{(M_j, y)}[f_{m_{\text{rows}}n - n + 1 + j}](x_{m_{\text{rows}}n - n + 1 + j})$ and analytically inverts $\mathcal{F}[f_{m_{\text{rows}}n}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$.
+  2. **Energy-Weighted Twin-Prime Weyl Bias ($\bar{\xi}$, `weyl_bias`):** $\bar{\xi} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 \xi_{(M_j, y)}}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ (causally centered per symbol in downstream trading engines to remove the dictionary's static baseline offset).
+  3. **Canonical Spectral Centroid ($\bar{\nu}$, `spectral_centroid`):** $\bar{\nu} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 |\nu_j|}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ measuring active passband frequency scale.
+  4. **Structural-Break Drift ($d_{\boldsymbol{\alpha}}$, `coeff_drift`):** Per-symbol relative norm change $\frac{\|\boldsymbol{\alpha}_t - \boldsymbol{\alpha}_{t-1}\|_2}{\|\boldsymbol{\alpha}_{t-1}\|_2}$.

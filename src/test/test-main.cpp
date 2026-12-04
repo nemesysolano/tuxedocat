@@ -2,8 +2,12 @@
 #include "cli/CLI_FUNCTION.h"
 #include "filter/GeneralFractionalPacket.h"
 #include "filter/MatrixProductPacket.h"
+#include "filter/PrimeRatioTransform.h"
+#include "stats/distributions.h"
+#include <boost/math/special_functions/bessel.hpp>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <iostream>
@@ -95,13 +99,13 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. Verify LCT \subset MPT across Fractional Fourier SO(2), Classical Fourier (a = d = 0), Singular Branch (b = 0),
-    //    AND Prime-Ratio Vector y (PrimeRatioTransform.md) under Rayleigh normalization!
-    constexpr std::array<double, 20> primes20 = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71};
-    std::array<double, MATRIX_PRODUCT_DIM> prime_ratio_y{};
-    for (size_t i = 1; i <= MATRIX_PRODUCT_DIM; ++i) {
-        prime_ratio_y[i - 1] = static_cast<double>(mpt_binom(MATRIX_PRODUCT_DIM, i))
-                             * std::pow(primes20[i] / primes20[i + 1], static_cast<int>(i))
-                             * std::pow(primes20[i + 2] / primes20[i + 3], static_cast<int>(MATRIX_PRODUCT_DIM - i));
+    //    AND 20D Prime-Ratio Vector y (PrimeRatioTransform.md) under Rayleigh normalization!
+    constexpr std::array<double, 24> primes24 = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89};
+    std::array<double, PRIME_RATIO_DIM> prime_ratio_y{};
+    for (size_t i = 1; i <= PRIME_RATIO_DIM; ++i) {
+        prime_ratio_y[i - 1] = static_cast<double>(mpt_binom(PRIME_RATIO_DIM, i))
+                             * std::pow(primes24[i] / primes24[i + 1], static_cast<int>(i))
+                             * std::pow(primes24[i + 2] / primes24[i + 3], static_cast<int>(PRIME_RATIO_DIM - i));
     }
 
     const double theta = 0.37 * std::numbers::pi;
@@ -116,11 +120,11 @@ int main(int argc, char* argv[]) {
         assert(std::abs(gaussian_mpt(M_sp, MATRIX_PRODUCT_Z, test_x, test_mu, test_sigma) - gaussian_lct(special_L, test_x, test_mu, test_sigma)) < 1e-14);
         assert(std::abs(hyperbolic_mpt(M_sp, MATRIX_PRODUCT_Z, test_x, test_mu, test_sigma, test_alpha, test_beta) - hyperbolic_lct(special_L, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-14);
 
-        const Matrix16x16 M_prime = mpt_embed_lct(special_L.a, special_L.b, special_L.c, special_L.d, prime_ratio_y);
-        assert(std::abs(mpt_det(M_prime) - 1.0) < 1e-12);
-        assert(std::abs(mpt_weyl_shift(M_prime, prime_ratio_y)) < 1e-14);
-        assert(std::abs(gaussian_mpt(M_prime, prime_ratio_y, test_x, test_mu, test_sigma) - gaussian_lct(special_L, test_x, test_mu, test_sigma)) < 1e-14);
-        assert(std::abs(hyperbolic_mpt(M_prime, prime_ratio_y, test_x, test_mu, test_sigma, test_alpha, test_beta) - hyperbolic_lct(special_L, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-14);
+        const Matrix20x20 M_prime = prt_embed_lct(special_L.a, special_L.b, special_L.c, special_L.d);
+        assert(std::abs(prt_det(M_prime) - 1.0) < 1e-12);
+        assert(std::abs(prt_weyl_shift(M_prime)) < 1e-14);
+        assert(std::abs(gaussian_prt(M_prime, PRIME_RATIO_Y, test_x, test_mu, test_sigma) - gaussian_lct(special_L, test_x, test_mu, test_sigma)) < 1e-14);
+        assert(std::abs(hyperbolic_prt(M_prime, PRIME_RATIO_Y, test_x, test_mu, test_sigma, test_alpha, test_beta) - hyperbolic_lct(special_L, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-14);
     }
 
     // 5. Prove strict proper inclusion (LCT \subsetneq MPT): when \xi_M != 0, |\mathcal{M}[N(0, \sigma^2)](t)| peaks at t_* = \beta_M \xi_M != 0
@@ -132,11 +136,194 @@ int main(int argc, char* argv[]) {
     const double mag_at_zero = std::abs(gaussian_mpt(0, 0.0, 0.0, test_sigma));
     assert(mag_at_peak > mag_at_zero + 1e-3);
 
-    // 6. Verify CLI factory wiring
+    // 6. Verify 20x20 PrimeRatioTransform (11x9 system) compile-time primes, twin-prime vector y, SL(20, R) guardrails, and LCT \subsetneq PRT
+    static_assert(PRIME_RATIO_DIM == 20);
+    static_assert(PRIME_RATIO_SEQUENCE_LEN == 24);
+    static_assert(PRIME_RATIO_MATRICES_COUNT == 9);
+    static_assert(PRIME_RATIO_SYS_COLUMNS == 9);
+    static_assert(PRIME_RATIO_SYS_ROWS == 11);
+    for (size_t k = 0; k < 24; ++k) {
+        assert(static_cast<double>(PRIME_RATIO_PRIMES[k]) == primes24[k]);
+    }
+    assert(std::abs(PRIME_RATIO_Y0 - std::pow(5.0 / 7.0, 20)) < 1e-15);
+    for (size_t i = 0; i < PRIME_RATIO_DIM; ++i) {
+        assert(std::abs(PRIME_RATIO_Y[i] - prime_ratio_y[i]) <= 1e-12 * prime_ratio_y[i]);
+    }
+    assert(PRIME_RATIO_Y[8] > 29794.0 && PRIME_RATIO_Y[8] < 29794.1);
+    assert(PRIME_RATIO_Y[11] > 27203.6 && PRIME_RATIO_Y[11] < 27203.7);
+    assert(PRIME_RATIO_Y_NORM > 53486.2 && PRIME_RATIO_Y_NORM < 53486.3);
+
+    const Matrix20x20 I20 = prt_identity();
+    assert(std::abs(prt_rayleigh_quotient(I20) - 1.0) < 1e-15);
+    assert(std::abs(prt_weyl_shift(I20)) < 1e-15);
+
+    Matrix20x20 skew_rot20{};
+    for (size_t b = 0; b < PRIME_RATIO_DIM; b += 2) {
+        skew_rot20.m[b][b + 1] =  1.0;
+        skew_rot20.m[b + 1][b] = -1.0;
+    }
+    assert(std::abs(prt_det(skew_rot20) - 1.0) < 1e-15);
+    assert(!prt_passes_skew_guardrail(skew_rot20, PRIME_RATIO_Y));
+    assert(!prt_passes_guardrails(skew_rot20));
+
+    const Matrix20x20 prt_emb_id = prt_embed_lct(1.0, 0.0, 0.0, 1.0);
+    for (size_t r = 0; r < PRIME_RATIO_DIM; ++r) {
+        for (size_t c = 0; c < PRIME_RATIO_DIM; ++c) {
+            assert(std::abs(prt_emb_id.m[r][c] - I20.m[r][c]) < 1e-15);
+        }
+    }
+
+    std::array<double, PRIME_RATIO_DIM> scaled_y{};
+    for (size_t i = 0; i < PRIME_RATIO_DIM; ++i) {
+        scaled_y[i] = 23.5 * PRIME_RATIO_Y[i];
+    }
+    for (size_t j = 0; j < static_cast<size_t>(PRIME_RATIO_MATRICES_COUNT); ++j) {
+        assert(std::abs(prt_det(PRIME_RATIO_MATRICES[j]) - 1.0) < 1e-12);
+        assert(prt_leading_minor2(PRIME_RATIO_MATRICES[j]) >= PRIME_RATIO_MIN_MINOR2);
+        assert(prt_passes_guardrails(PRIME_RATIO_MATRICES[j]));
+        assert(std::abs(prt_weyl_shift(PRIME_RATIO_MATRICES[j], scaled_y) - PRIME_RATIO_WEYL_SHIFTS[j]) < 1e-14);
+
+        const CanonicalSL2Block L = PRIME_RATIO_CANONICAL_BLOCKS[j];
+        assert(std::abs((L.alpha * L.delta - L.beta * L.gamma) - 1.0) < 1e-13);
+        assert(std::abs(PRIME_RATIO_OMEGAS[j]) >= PRIME_RATIO_OMEGA_MIN);
+        assert(std::abs(PRIME_RATIO_OMEGAS[j]) <= PRIME_RATIO_OMEGA_MAX);
+        assert(std::abs(PRIME_RATIO_WEYL_SHIFTS[j]) >= PRIME_RATIO_MIN_WEYL_SHIFT);
+        const double expected_sign = (j % 2 == 0) ? 1.0 : -1.0;
+        assert(PRIME_RATIO_OMEGAS[j] * expected_sign > 0.0);
+        if (j > 0) {
+            assert((std::abs(PRIME_RATIO_OMEGAS[j]) - std::abs(PRIME_RATIO_OMEGAS[j - 1])) >= PRIME_RATIO_MIN_OMEGA_GAP);
+        }
+    }
+
+    for (size_t j = 0; j < static_cast<size_t>(GENERAL_MATRICES_COUNT); ++j) {
+        const auto & L2 = GENERAL_LST_MATRICES[j];
+        const Matrix20x20 M_prt = prt_embed_lct(L2.a, L2.b, L2.c, L2.d);
+        assert(std::abs(prt_det(M_prt) - 1.0) < 1e-12);
+        assert(std::abs(prt_weyl_shift(M_prt)) < 1e-14);
+        assert(std::abs(gaussian_prt(M_prt, PRIME_RATIO_Y, test_x, test_mu, test_sigma) - gaussian_lct(L2, test_x, test_mu, test_sigma)) < 1e-14);
+        assert(std::abs(hyperbolic_prt(M_prt, PRIME_RATIO_Y, test_x, test_mu, test_sigma, test_alpha, test_beta) - hyperbolic_lct(L2, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-14);
+    }
+
+    const CanonicalSL2Block L0_prt = PRIME_RATIO_CANONICAL_BLOCKS[0];
+    const double xi0_prt = PRIME_RATIO_WEYL_SHIFTS[0];
+    const double t_peak_prt = L0_prt.beta * xi0_prt;
+    assert(std::abs(t_peak_prt) > 0.1);
+    assert(std::abs(gaussian_prt(0, t_peak_prt, 0.0, test_sigma)) > std::abs(gaussian_prt(0, 0.0, 0.0, test_sigma)) + 1e-3);
+
+    // 7. Verify Bessel-free Gauss-Hermite NIG CDF & Fourier return inversion accuracy
+    {
+        const double nig_mu = 0.002;
+        const double nig_sig = 0.025;
+        const double nig_alpha = 65.0;
+        const double nig_beta = -12.0;
+        const double nig_gamma = std::sqrt(nig_alpha * nig_alpha - nig_beta * nig_beta);
+        const double inv_sqrt_2pi = 1.0 / std::sqrt(2.0 * std::numbers::pi);
+        const double bessel_val = boost::math::cyl_bessel_k(-0.5, nig_sig * nig_gamma);
+        const double norm_c = std::pow(nig_gamma, -0.5) * inv_sqrt_2pi / (std::pow(nig_alpha, -1.0) * std::pow(nig_sig, -0.5) * bessel_val);
+        const double cdf_gh_lower = nig_cdf_gh(nig_mu - 6.0 * nig_sig, nig_mu, nig_sig, nig_alpha, nig_beta);
+        assert(std::abs(nig_cdf_gh(0.002, nig_mu, nig_sig, nig_alpha, nig_beta) - 0.5879197298) < 1e-8);
+        for (double x_eval : {-0.05, -0.01, 0.002, 0.02, 0.06}) {
+            const double cdf_gh = nig_cdf_gh(x_eval, nig_mu, nig_sig, nig_alpha, nig_beta);
+            const double cdf_ref = distributions::hypebolic::cdf(x_eval, nig_sig, nig_mu, nig_alpha, nig_beta, norm_c);
+            assert(std::isfinite(cdf_gh) && std::isfinite(cdf_ref));
+            assert(std::abs((cdf_gh - cdf_gh_lower) - cdf_ref) < 1e-8);
+        }
+
+        // Exact Fourier inversion recovery for Gaussian and Hyperbolic targets
+        const double s_test = 0.02;
+        const double u_true = 1.15;
+        const auto target_g = gaussian_fourier(u_true, 0.25, 0.85);
+        const double rec_g = invert_gaussian_fourier_return(target_g, 0.25, 0.85, s_test);
+        assert(std::abs(rec_g - s_test * u_true) < 1e-3 * s_test);
+
+        const auto target_h = hyperbolic_fourier(u_true, 0.25, 0.85, 2.30, -0.45);
+        const double rec_h = invert_hyperbolic_fourier_return(target_h, 0.25, 0.85, 2.30, -0.45, s_test);
+        assert(std::abs(rec_h - s_test * u_true) < 1e-3 * s_test);
+
+        // Out-of-phase target (Re(y) <= 0) must decay cleanly to 0.0
+        assert(invert_gaussian_fourier_return(std::complex<double>(-0.25, 0.05), 0.25, 0.85, s_test) == 0.0);
+    }
+
+    // 8. End-to-end synthetic stream check across all 6 transform filters:
+    //    verify strict warmup/R^2<=0.95 masking to IDLE AND continuous diagnostics emission
+    std::vector<events::Signal> synth_signals;
+    synth_signals.reserve(400);
+    for (int k = 0; k < 400; ++k) {
+        const double base_r = 0.01 * std::sin(0.17 * k) + ((k % 19 == 0) ? 0.065 : ((k % 23 == 0) ? -0.060 : 0.0));
+        const double mu_k = 0.001 * std::cos(0.05 * k);
+        const double sig_k = 0.018 + 0.003 * std::abs(std::sin(0.09 * k));
+        const auto ts = std::chrono::sys_seconds{std::chrono::seconds{1700000000LL + 86400LL * k}};
+        synth_signals.emplace_back(
+            ts, "TEST", data::SignalDirection::LONG, data::SignalReason::CONTINUATION,
+            mu_k, sig_k, base_r, 20, 0.99, 95.0, 110.0, -0.05, 0.10, 5, 100.0, 5.0, 0.001
+        );
+    }
+
+    auto verify_filter_stream = [&](Filter & flt, bool expect_nonzero_weyl) {
+        const auto out = flt.process_signals(synth_signals);
+        assert(out.size() == synth_signals.size());
+        // Warmup bars (< 360) must be strictly masked to IDLE
+        for (size_t k = 0; k < 360; ++k) {
+            assert(out[k].direction() == data::SignalDirection::IDLE);
+        }
+        size_t solved_count = 0;
+        bool saw_nonzero_weyl = false;
+        bool saw_nonzero_drift = false;
+        for (size_t k = 360; k < out.size(); ++k) {
+            const auto & s = out[k];
+            assert(std::isfinite(s.p()) && std::isfinite(s.r_squared()) && std::isfinite(s.predicted_return()));
+            assert(std::isfinite(s.weyl_bias()) && std::isfinite(s.spectral_centroid()) && std::isfinite(s.coeff_drift()));
+            if (s.spectral_centroid() > 0.0) {
+                ++solved_count;
+            }
+            if (std::abs(s.weyl_bias()) > 1e-9) {
+                saw_nonzero_weyl = true;
+            }
+            if (s.coeff_drift() > 1e-9) {
+                saw_nonzero_drift = true;
+            }
+            // Any bar with R^2 <= 0.95 or p <= 0.95 (for LONG) must be strictly IDLE
+            if (s.r_squared() <= 0.95 || s.p() <= 0.95) {
+                assert(s.direction() == data::SignalDirection::IDLE);
+            }
+        }
+        assert(solved_count > 20);
+        assert(saw_nonzero_drift);
+        if (expect_nonzero_weyl) {
+            assert(saw_nonzero_weyl);
+        } else {
+            assert(!saw_nonzero_weyl);
+        }
+    };
+
+    GaussianGeneralFractionalPacket g_gen_filter;
+    HyperbolicGeneralFractionalPacket h_gen_filter;
+    GaussianMatrixProductPacket g_mpt_filter;
+    HyperbolicMatrixProductPacket h_mpt_filter;
+    GaussianPrimeRatioTransform g_prt_filter;
+    HyperbolicPrimeRatioTransform h_prt_filter;
+    verify_filter_stream(g_gen_filter, false);
+    verify_filter_stream(h_gen_filter, false);
+    verify_filter_stream(g_mpt_filter, true);
+    verify_filter_stream(h_mpt_filter, true);
+    verify_filter_stream(g_prt_filter, true);
+    verify_filter_stream(h_prt_filter, true);
+
+    // 9. Verify CLI factory wiring (7 active filters; *-fractional removed)
+    assert(cli::filter_names.size() == 7);
+    assert(!cli::filter_names.contains("gaussian-fractional"));
+    assert(!cli::filter_names.contains("hyperbolic-fractional"));
+    assert(cli::filter_factory("gaussian-fractional") == nullptr);
+    assert(cli::filter_factory("hyperbolic-fractional") == nullptr);
+    assert(cli::filter_factory("baseline") != nullptr);
+    assert(cli::filter_factory("gaussian-general") != nullptr);
+    assert(cli::filter_factory("hyperbolic-general") != nullptr);
     assert(cli::filter_factory("gaussian-matrix-product") != nullptr);
     assert(cli::filter_factory("hyperbolic-matrix-product") != nullptr);
+    assert(cli::filter_factory("gaussian-prime-ratio") != nullptr);
+    assert(cli::filter_factory("hyperbolic-prime-ratio") != nullptr);
 
-    std::cout << "All Rayleigh-normalized 16x16 MatrixProductPacket & PrimeRatio unit tests passed.\n";
+    std::cout << "All Rayleigh-normalized 16x16 MatrixProductPacket (8x7) & 20x20 PrimeRatioTransform (11x9) unit tests passed.\n";
     return 0;
 }
 #endif

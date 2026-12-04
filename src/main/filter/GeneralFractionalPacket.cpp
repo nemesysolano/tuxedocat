@@ -264,32 +264,93 @@ namespace filter {
             return GeneralFractionalPacketArgs(signal.symbol(), X, y, s);
         }
 
-        Signal mask_signal_by_cdf(const Signal & signal, double p) {
-            SignalDirection direction = signal.direction();
-            if (!isfinite(p) || !((p > 0.95 && direction == SignalDirection::LONG) || (p < 0.05 && direction == SignalDirection::SHORT))) {
-                direction = SignalDirection::IDLE;
-                p = 0.0;
+        template <typename EvalFourierFn>
+        double invert_fourier_target(
+            const complex<double> & target_y,
+            EvalFourierFn && eval_f,
+            double scale
+        ) {
+            if (!isfinite(target_y.real()) || !isfinite(target_y.imag()) || !isfinite(scale) || scale <= 0.0) {
+                return 0.0;
+            }
+            if (target_y.real() <= 0.0) {
+                return 0.0;
             }
 
-            return Signal(
-                signal.timestamp(),
-                signal.symbol(),
-                direction,
-                direction == SignalDirection::IDLE ? SignalReason::NONE : signal.reason(),
-                direction == SignalDirection::IDLE ? 0 : signal.μ(),
-                direction == SignalDirection::IDLE ? 0 : signal.σ(),
-                direction == SignalDirection::IDLE ? 0 : signal.r(),
-                direction == SignalDirection::IDLE ? 0 : signal.window_size(),
-                p,
-                direction == SignalDirection::IDLE ? 0 : signal.x_min(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_max(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_log_min(),
-                direction == SignalDirection::IDLE ? 0 : signal.x_log_max(),
-                signal.ν(),
-                signal.M(),
-                signal.δ(),
-                signal.a()
-            );
+            const double y_norm2 = norm(target_y);
+            if (!isfinite(y_norm2) || y_norm2 <= 1e-12) {
+                return 0.0;
+            }
+
+            constexpr double U_MAX = 4.0;
+            constexpr int GRID_STEPS = 32;
+            constexpr double GRID_DU = (2.0 * U_MAX) / static_cast<double>(GRID_STEPS);
+
+            auto objective = [&](double u) -> double {
+                const complex<double> val = eval_f(u);
+                if (!isfinite(val.real()) || !isfinite(val.imag())) {
+                    return numeric_limits<double>::infinity();
+                }
+                return norm(val - target_y);
+            };
+
+            double best_u = 0.0;
+            double best_err = numeric_limits<double>::infinity();
+            for (int i = 0; i <= GRID_STEPS; ++i) {
+                const double u = -U_MAX + static_cast<double>(i) * GRID_DU;
+                const double err = objective(u);
+                if (err < best_err) {
+                    best_err = err;
+                    best_u = u;
+                }
+            }
+            if (!isfinite(best_err)) {
+                return 0.0;
+            }
+
+            // Golden-section refinement on [lo, hi]
+            constexpr double INV_PHI = 0.6180339887498948482;
+            double lo = max(-U_MAX, best_u - GRID_DU);
+            double hi = min(U_MAX, best_u + GRID_DU);
+            double x1 = hi - INV_PHI * (hi - lo);
+            double x2 = lo + INV_PHI * (hi - lo);
+            double f1 = objective(x1);
+            double f2 = objective(x2);
+
+            for (int iter = 0; iter < 12; ++iter) {
+                if (f1 < f2) {
+                    hi = x2;
+                    x2 = x1;
+                    f2 = f1;
+                    x1 = hi - INV_PHI * (hi - lo);
+                    f1 = objective(x1);
+                } else {
+                    lo = x1;
+                    x1 = x2;
+                    f1 = f2;
+                    x2 = lo + INV_PHI * (hi - lo);
+                    f2 = objective(x2);
+                }
+            }
+
+            double u_hat = (f1 < f2) ? x1 : x2;
+            double min_err = min(f1, f2);
+            if (best_err < min_err) {
+                u_hat = best_u;
+                min_err = best_err;
+            }
+
+            // Symmetric tie-break when density is strictly even (e.g. mu == 0, beta == 0)
+            if (abs(u_hat) > 1e-6) {
+                const double sym_err = objective(-u_hat);
+                if (abs(sym_err - min_err) <= 1e-14 * max(1.0, min_err)) {
+                    u_hat = 0.0;
+                }
+            }
+
+            const double fidelity = clamp(1.0 - min_err / y_norm2, 0.0, 1.0);
+            const double pred = scale * fidelity * u_hat;
+            return isfinite(pred) ? pred : 0.0;
         }
 
         optional<GeneralFractionalPacketArgs> build_hyperbolic_general_args(
@@ -322,6 +383,134 @@ namespace filter {
                 }
             );
         }
+    }
+
+    double nig_cdf_gh(double x, double μ, double σ, double α, double β) {
+        if (!isfinite(x) || !isfinite(μ) || !isfinite(σ) || σ <= 0.0 ||
+            !isfinite(α) || !isfinite(β) || α <= abs(β)) {
+            return numeric_limits<double>::quiet_NaN();
+        }
+        const double abs_β = abs(β);
+        const double γ2 = (α - abs_β) * (α + abs_β);
+        const double γ = sqrt(γ2);
+        const double σ_γ = σ * γ;
+        if (!isfinite(γ) || γ <= 0.0 || !isfinite(σ_γ) || σ_γ <= 0.0) {
+            return numeric_limits<double>::quiet_NaN();
+        }
+
+        constexpr double inv_sqrt2 = 1.0 / numbers::sqrt2;
+        const double four_σ2 = 4.0 * σ * σ;
+        const double inv_four_γ2 = 0.25 / γ2;
+        const double four_σ_γ = 4.0 * σ_γ;
+
+        double prob = 0.0;
+        for (size_t q = 0; q < NIG_GH_HALF_POINTS; ++q) {
+            const double z = NIG_GH_Z_POS[q];
+            const double w = NIG_GH_W_POS[q];
+            const double rad_z = sqrt(z * z + four_σ_γ);
+            const double sum_rz = rad_z + z;
+            const double sum_rz2 = sum_rz * sum_rz;
+            const double z_over_rad = z / rad_z;
+
+            const double v_pos = four_σ2 / sum_rz2;
+            const double w_pos = w * (1.0 + z_over_rad);
+            const double cdf_pos = 0.5 * erfc(-(x - (μ + β * v_pos)) * inv_sqrt2 / sqrt(v_pos));
+
+            const double v_neg = sum_rz2 * inv_four_γ2;
+            const double w_neg = w * (1.0 - z_over_rad);
+            const double cdf_neg = 0.5 * erfc(-(x - (μ + β * v_neg)) * inv_sqrt2 / sqrt(v_neg));
+
+            prob += w_pos * cdf_pos + w_neg * cdf_neg;
+        }
+        return isfinite(prob) ? clamp(prob, 0.0, 1.0) : numeric_limits<double>::quiet_NaN();
+    }
+
+    double invert_gaussian_fourier_return(
+        const complex<double> & target_y,
+        double μ_scaled,
+        double σ_scaled,
+        double scale
+    ) {
+        if (!isfinite(μ_scaled) || !isfinite(σ_scaled) || σ_scaled <= 0.0) {
+            return 0.0;
+        }
+        return invert_fourier_target(
+            target_y,
+            [μ_scaled, σ_scaled](double u) { return gaussian_fourier(u, μ_scaled, σ_scaled); },
+            scale
+        );
+    }
+
+    double invert_hyperbolic_fourier_return(
+        const complex<double> & target_y,
+        double μ_scaled,
+        double σ_scaled,
+        double α_scaled,
+        double β_scaled,
+        double scale
+    ) {
+        if (!isfinite(μ_scaled) || !isfinite(σ_scaled) || σ_scaled <= 0.0 ||
+            !isfinite(α_scaled) || !isfinite(β_scaled) || α_scaled <= abs(β_scaled)) {
+            return 0.0;
+        }
+        return invert_fourier_target(
+            target_y,
+            [μ_scaled, σ_scaled, α_scaled, β_scaled](double u) {
+                return hyperbolic_fourier(u, μ_scaled, σ_scaled, α_scaled, β_scaled);
+            },
+            scale
+        );
+    }
+
+    Signal emit_filtered_signal(const Signal & signal, bool passes_binary_gate, const TransformDiagnostics & diag) {
+        const SignalDirection direction = passes_binary_gate ? signal.direction() : SignalDirection::IDLE;
+        const bool is_idle = (direction == SignalDirection::IDLE);
+        return Signal(
+            signal.timestamp(),
+            signal.symbol(),
+            direction,
+            is_idle ? SignalReason::NONE : signal.reason(),
+            is_idle ? 0.0 : signal.μ(),
+            is_idle ? 0.0 : signal.σ(),
+            is_idle ? 0.0 : signal.r(),
+            is_idle ? 0 : signal.window_size(),
+            isfinite(diag.p) ? diag.p : 0.0,
+            is_idle ? 0.0 : signal.x_min(),
+            is_idle ? 0.0 : signal.x_max(),
+            is_idle ? 0.0 : signal.x_log_min(),
+            is_idle ? 0.0 : signal.x_log_max(),
+            signal.ν(),
+            signal.M(),
+            signal.δ(),
+            signal.a(),
+            isfinite(diag.r_squared) ? diag.r_squared : 0.0,
+            isfinite(diag.predicted_return) ? diag.predicted_return : 0.0,
+            isfinite(diag.weyl_bias) ? diag.weyl_bias : 0.0,
+            isfinite(diag.spectral_centroid) ? diag.spectral_centroid : 0.0,
+            isfinite(diag.coeff_drift) ? diag.coeff_drift : 0.0
+        );
+    }
+
+    complex<double> gaussian_fourier(double x, double μ, double σ) {
+        constexpr double inv_sqrt_2pi = 1.0 / ce_sqrt(2.0 * numbers::pi);
+        return inv_sqrt_2pi * exp(complex<double>(-0.5 * σ * σ * x * x, μ * x));
+    }
+
+    complex<double> hyperbolic_fourier(double x, double μ, double σ, double α, double β) {
+        if (!isfinite(x) || !isfinite(μ) || !isfinite(σ) || σ <= 0.0 ||
+            !isfinite(α) || !isfinite(β) || α <= abs(β)) {
+            constexpr double nan = numeric_limits<double>::quiet_NaN();
+            return complex<double>(nan, nan);
+        }
+
+        constexpr double inv_sqrt_2pi = 1.0 / ce_sqrt(2.0 * numbers::pi);
+        const double abs_β = abs(β);
+        const double γ2 = (α - abs_β) * (α + abs_β);
+        const double γ = sqrt(γ2);
+        const complex<double> w = sqrt(complex<double>(γ2 + x * x, -2.0 * β * x));
+        const double real_part = min(0.0, σ * (γ - w.real()));
+        const double imag_part = μ * x - σ * w.imag();
+        return inv_sqrt_2pi * exp(complex<double>(real_part, imag_part));
     }
 
     complex<double> gaussian_lct(const data::LSTSpaceTuple & M, double x, double μ, double σ) {
@@ -478,11 +667,12 @@ namespace filter {
         return GENERAL_PACKET_SOLVED;
     }
 
-    template <typename ArgsFn, typename CdfFn>
+    template <typename ArgsFn, typename CdfFn, typename PredFn>
     vector<events::Signal> GeneralFractionalPacket::run_process_signals(
         const vector<events::Signal> & signals,
         ArgsFn && make_args,
-        CdfFn && eval_cdf
+        CdfFn && eval_cdf,
+        PredFn && eval_pred_return
     ) {
         vector<Signal> processed_signals;
         processed_signals.reserve(signals.size());
@@ -502,15 +692,53 @@ namespace filter {
             vector<double> & σ = σ_.at(symbol);
 
             optional<GeneralFractionalPacketArgs> args_result = make_args(signal, r, μ, σ);
-            if (args_result.has_value() && solve_system(args_result.value()) == GENERAL_PACKET_SOLVED && coeff_.valid() && coeff_.r_squared() > 0.95) {
-                const optional<double> p = eval_cdf(signal, r, μ, σ);
-                if (p.has_value() && isfinite(*p)) {
-                    processed_signals.emplace_back(mask_signal_by_cdf(signal, *p));
-                } else {
-                    processed_signals.emplace_back(signal);
+            if (args_result.has_value() && solve_system(args_result.value()) == GENERAL_PACKET_SOLVED && coeff_.valid()) {
+                TransformDiagnostics diag;
+                diag.r_squared = coeff_.r_squared();
+
+                // Spectral centroid across SL(2, R) LCT atoms; Weyl shift is identically 0 for homogeneous LCT.
+                double energy_sum = 0.0;
+                double weighted_nu = 0.0;
+                for (size_t j = 0; j < static_cast<size_t>(GENERAL_PACKET_SYS_COLUMNS); ++j) {
+                    const double ej = norm(this->eigen_coefficients_(static_cast<Eigen::Index>(j)));
+                    energy_sum += ej;
+                    weighted_nu += ej * abs(GENERAL_LST_OMEGAS[j]);
                 }
+                diag.spectral_centroid = (energy_sum > 1e-30 && isfinite(weighted_nu)) ? (weighted_nu / energy_sum) : 0.0;
+                diag.weyl_bias = 0.0;
+
+                // Per-symbol temporal coefficient drift ||alpha_t - alpha_{t-1}||_2 / ||alpha_{t-1}||_2
+                auto prev_it = prev_coefficients_.find(symbol);
+                if (prev_it != prev_coefficients_.end()) {
+                    const double prev_norm = prev_it->second.norm();
+                    const double diff_norm = (this->eigen_coefficients_ - prev_it->second).norm();
+                    diag.coeff_drift = (prev_norm > 1e-12 && isfinite(diff_norm)) ? (diff_norm / prev_norm) : 0.0;
+                    prev_it->second = this->eigen_coefficients_;
+                } else {
+                    diag.coeff_drift = 0.0;
+                    prev_coefficients_.emplace(symbol, this->eigen_coefficients_);
+                }
+
+                // Forward one-step return synthesis using fitted operator alpha
+                const double pred_r = eval_pred_return(signal, r, μ, σ, args_result->scale(), this->eigen_coefficients_);
+                diag.predicted_return = isfinite(pred_r) ? pred_r : 0.0;
+
+                // Evaluate CDF continuously on every solved bar
+                const optional<double> p = eval_cdf(signal, r, μ, σ);
+                const bool has_valid_p = p.has_value() && isfinite(*p);
+                diag.p = has_valid_p ? *p : 0.0;
+
+                // Strictly enforce R^2 > 0.95 AND tail probability gate (fixes R^2 <= 0.95 pass-through!)
+                const bool passes_gate =
+                    (diag.r_squared > GENERAL_R2_THRESHOLD)
+                    && has_valid_p
+                    && ((diag.p > 0.95 && signal.direction() == SignalDirection::LONG)
+                        || (diag.p < 0.05 && signal.direction() == SignalDirection::SHORT));
+
+                processed_signals.emplace_back(emit_filtered_signal(signal, passes_gate, diag));
             } else {
-                processed_signals.emplace_back(signal);
+                // Warmup or unsolvable system: mask directional signal to IDLE
+                processed_signals.emplace_back(emit_filtered_signal(signal, false, TransformDiagnostics{}));
             }
 
             if (isfinite(signal.r()) && isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) {
@@ -534,6 +762,36 @@ namespace filter {
             },
             [](const Signal & signal, const vector<double> &, const vector<double> & μ, const vector<double> & σ) -> optional<double> {
                 return distributions::normal::cdf(signal.r(), μ.back(), σ.back());
+            },
+            [](
+                const Signal & signal,
+                const vector<double> & r,
+                const vector<double> & μ,
+                const vector<double> & σ,
+                double scale,
+                const Eigen::Matrix<complex<double>, GENERAL_PACKET_SYS_COLUMNS, 1> & coeffs
+            ) -> double {
+                constexpr size_t n = static_cast<size_t>(GENERAL_PACKET_SYS_COLUMNS);
+                if (r.size() < n - 1 || μ.size() < n - 1 || σ.size() < n - 1 || !isfinite(scale) || scale <= 0.0) {
+                    return 0.0;
+                }
+                const double inv_s = 1.0 / scale;
+                const double curr_r = signal.r();
+                const double curr_μ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.μ() : μ.back();
+                const double curr_σ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.σ() : σ.back();
+                if (!isfinite(curr_r) || !isfinite(curr_μ) || !isfinite(curr_σ) || curr_σ <= 0.0) {
+                    return 0.0;
+                }
+
+                complex<double> hat_y(0.0, 0.0);
+                const size_t base = r.size() - (n - 1);
+                for (size_t j = 0; j < n; ++j) {
+                    const double x_j = (j + 1 < n) ? r[base + j] : curr_r;
+                    const double μ_j = (j + 1 < n) ? μ[base + j] : curr_μ;
+                    const double σ_j = (j + 1 < n) ? σ[base + j] : curr_σ;
+                    hat_y += coeffs(static_cast<Eigen::Index>(j)) * gaussian_lct(j, x_j * inv_s, μ_j * inv_s, σ_j * inv_s);
+                }
+                return invert_gaussian_fourier_return(hat_y, curr_μ * inv_s, curr_σ * inv_s, scale);
             }
         );
     }
@@ -550,14 +808,50 @@ namespace filter {
                     return nullopt;
                 }
                 const auto shape = nig_shape_parameters(
-                    σ.back(), slow_cache->skewness, slow_cache->excess_kurtosis, true
+                    σ.back(), slow_cache->skewness, slow_cache->excess_kurtosis, false
                 );
                 if (!shape.has_value()) {
                     return nullopt;
                 }
-                return distributions::hypebolic::cdf(
-                    signal.r(), σ.back(), μ.back(), shape->α, shape->β, shape->c
-                );
+                return nig_cdf_gh(signal.r(), μ.back(), σ.back(), shape->α, shape->β);
+            },
+            [&slow_cache](
+                const Signal & signal,
+                const vector<double> & r,
+                const vector<double> & μ,
+                const vector<double> & σ,
+                double scale,
+                const Eigen::Matrix<complex<double>, GENERAL_PACKET_SYS_COLUMNS, 1> & coeffs
+            ) -> double {
+                constexpr size_t n = static_cast<size_t>(GENERAL_PACKET_SYS_COLUMNS);
+                if (!slow_cache.has_value() || r.size() < n - 1 || μ.size() < n - 1 || σ.size() < n - 1 || !isfinite(scale) || scale <= 0.0) {
+                    return 0.0;
+                }
+                const double inv_s = 1.0 / scale;
+                const double curr_r = signal.r();
+                const double curr_μ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.μ() : μ.back();
+                const double curr_σ = (isfinite(signal.μ()) && isfinite(signal.σ()) && signal.σ() > 0.0) ? signal.σ() : σ.back();
+                if (!isfinite(curr_r) || !isfinite(curr_μ) || !isfinite(curr_σ) || curr_σ <= 0.0) {
+                    return 0.0;
+                }
+
+                complex<double> hat_y(0.0, 0.0);
+                const size_t base = r.size() - (n - 1);
+                for (size_t j = 0; j < n; ++j) {
+                    const double x_j = (j + 1 < n) ? r[base + j] : curr_r;
+                    const double μ_j = (j + 1 < n) ? μ[base + j] : curr_μ;
+                    const double σ_j = (j + 1 < n) ? σ[base + j] : curr_σ;
+                    const auto shape_j = nig_shape_parameters(σ_j * inv_s, slow_cache->skewness, slow_cache->excess_kurtosis, false);
+                    if (!shape_j.has_value()) {
+                        return 0.0;
+                    }
+                    hat_y += coeffs(static_cast<Eigen::Index>(j)) * hyperbolic_lct(j, x_j * inv_s, μ_j * inv_s, σ_j * inv_s, shape_j->α, shape_j->β);
+                }
+                const auto shape_t = nig_shape_parameters(curr_σ * inv_s, slow_cache->skewness, slow_cache->excess_kurtosis, false);
+                if (!shape_t.has_value()) {
+                    return 0.0;
+                }
+                return invert_hyperbolic_fourier_return(hat_y, curr_μ * inv_s, curr_σ * inv_s, shape_t->α, shape_t->β, scale);
             }
         );
     }

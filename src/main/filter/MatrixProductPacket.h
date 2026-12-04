@@ -1,7 +1,7 @@
 #ifndef __MATRIX_PRODUCT_PACKET_H__
 #define __MATRIX_PRODUCT_PACKET_H__
 #include "Filter.h"
-#include "AugmentedFractionalPacket.h"
+#include "GeneralFractionalPacket.h"
 #include "stats/averages.h"
 #include "stats/probability.h"
 #include "data/slice.h"
@@ -576,13 +576,15 @@ namespace filter {
             unordered_map<string, vector<double>> r_;
             unordered_map<string, vector<double>> μ_;
             unordered_map<string, vector<double>> σ_;
+            unordered_map<string, Eigen::Matrix<complex<double>, MATRIX_PRODUCT_SYS_COLUMNS, 1>> prev_coefficients_;
 
             virtual int solve_system(const MatrixProductPacketArgs & args);
-            template <typename ArgsFn, typename CdfFn>
+            template <typename ArgsFn, typename CdfFn, typename PredFn>
             vector<events::Signal> run_process_signals(
                 const vector<events::Signal> & signals,
                 ArgsFn && make_args,
-                CdfFn && eval_cdf
+                CdfFn && eval_cdf,
+                PredFn && eval_pred_return
             );
         public:
             MatrixProductPacket();

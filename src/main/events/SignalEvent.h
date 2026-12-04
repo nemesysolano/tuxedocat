@@ -35,10 +35,31 @@ namespace events {
             double M_;
             double δ_;
             double a_;
+            double r_squared_;
+            double predicted_return_;
+            double weyl_bias_;
+            double spectral_centroid_;
+            double coeff_drift_;
         public:
             Signal(
-                sys_seconds timestamp, const string & symbol, SignalDirection direction, SignalReason reason, double μ, double σ, double r, size_t window_size, double p, double x_min, double x_max, double x_log_min, double x_log_max, int ν, double M, double δ, double a
-            ): timestamp_(timestamp), symbol_(symbol), direction_(direction), reason_(reason), μ_(μ), σ_(σ), r_(r), window_size_(window_size), p_(p), x_min_(x_min), x_max_(x_max), x_log_min_(x_log_min), x_log_max_(x_log_max), ν_(ν), M_(M), δ_(δ), a_(a) {}
+                sys_seconds timestamp, const string & symbol, SignalDirection direction, SignalReason reason,
+                double μ, double σ, double r, size_t window_size, double p,
+                double x_min, double x_max, double x_log_min, double x_log_max,
+                int ν, double M, double δ, double a,
+                double r_squared = 0.0,
+                double predicted_return = 0.0,
+                double weyl_bias = 0.0,
+                double spectral_centroid = 0.0,
+                double coeff_drift = 0.0
+            ): timestamp_(timestamp), symbol_(symbol), direction_(direction), reason_(reason),
+               μ_(μ), σ_(σ), r_(r), window_size_(window_size), p_(p),
+               x_min_(x_min), x_max_(x_max), x_log_min_(x_log_min), x_log_max_(x_log_max),
+               ν_(ν), M_(M), δ_(δ), a_(a),
+               r_squared_(r_squared),
+               predicted_return_(predicted_return),
+               weyl_bias_(weyl_bias),
+               spectral_centroid_(spectral_centroid),
+               coeff_drift_(coeff_drift) {}
 
 
             sys_seconds timestamp() const { return timestamp_; }
@@ -58,6 +79,11 @@ namespace events {
             double M() const { return M_;}
             double δ() const { return δ_; }
             double a() const { return a_; }
+            double r_squared() const { return r_squared_; }
+            double predicted_return() const { return predicted_return_; }
+            double weyl_bias() const { return weyl_bias_; }
+            double spectral_centroid() const { return spectral_centroid_; }
+            double coeff_drift() const { return coeff_drift_; }
     };
 
     class SignalEvent: public Event {    

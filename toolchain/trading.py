@@ -14,12 +14,12 @@ PLAY_ESTIMATED_STDEV_STRATEGY = "estimated-stdev"
 PLAY_LOG_VARIANCE_STRATEGY = "log-variance"
 
 PLAY_BASELINE_FILTER = "baseline"
-PLAY_GAUSSIAN_FRACTIONAL_FILTER = "gaussian-fractional"
-PLAY_HYPERBOLIC_FRACTIONAL_FILTER = "hyperbolic-fractional"
 PLAY_GAUSSIAN_GENERAL_FILTER = "gaussian-general"
 PLAY_HYPERBOLIC_GENERAL_FILTER = "hyperbolic-general"
 PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER = "gaussian-matrix-product"
 PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER = "hyperbolic-matrix-product"
+PLAY_GAUSSIAN_PRIME_RATIO_FILTER = "gaussian-prime-ratio"
+PLAY_HYPERBOLIC_PRIME_RATIO_FILTER = "hyperbolic-prime-ratio"
 
 GENERATOR_NAMES = (
     PLAY_SMALL_CAPS_STRATEGY,
@@ -29,12 +29,27 @@ GENERATOR_NAMES = (
 
 FILTER_NAMES = (
     PLAY_BASELINE_FILTER,
-    PLAY_GAUSSIAN_FRACTIONAL_FILTER,
-    PLAY_HYPERBOLIC_FRACTIONAL_FILTER,
     PLAY_GAUSSIAN_GENERAL_FILTER,
     PLAY_HYPERBOLIC_GENERAL_FILTER,
     PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
     PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+)
+
+TRANSFORM_FILTER_NAMES = (
+    PLAY_GAUSSIAN_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_GENERAL_FILTER,
+    PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+)
+
+TRANSFORM_FAMILY_PAIRS = (
+    (PLAY_GAUSSIAN_GENERAL_FILTER, PLAY_HYPERBOLIC_GENERAL_FILTER),
+    (PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER, PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER),
+    (PLAY_GAUSSIAN_PRIME_RATIO_FILTER, PLAY_HYPERBOLIC_PRIME_RATIO_FILTER),
 )
 
 # ==============================================================================
@@ -89,6 +104,14 @@ HIGH_CONVICTION_PF = 1.50                   # Sec 2: Profit Factor >= 1.50 high-
 PROVEN_CONVICTION_PF = 1.25                 # Sec 2: Profit Factor >= 1.25 proven-edge threshold
 HIGH_CONVICTION_RISK_MULT = 1.20            # Risk multiplier on high-conviction symbols (PF >= 1.50, N >= 12)
 PROVEN_CONVICTION_RISK_MULT = 1.10          # Risk multiplier on proven-edge symbols (PF >= 1.25, N >= 8)
+
+# Continuous Integral-Transform State Constants
+CONTINUOUS_MIN_R2 = 0.50                    # Minimum QR coherence R^2 to accept a continuous transform candidate
+CONTINUOUS_MAX_COEFF_DRIFT = 6.0            # Abort candidate during extreme structural break (||d_alpha|| / ||alpha||)
+CONTINUOUS_MIN_PRED_Z = -0.50               # Veto trade when forward Fourier synthesis strongly opposes direction (< -0.5 sigma)
+CONTINUOUS_TAIL_RISK_SL_SCALE = 0.25        # Extra SL cushion fraction scaled by Gaussian-vs-Hyperbolic tail contrast
+CONTINUOUS_HIGH_FREQ_NU = 1.60              # Spectral centroid threshold for high-frequency choppy microstructure
+CONTINUOUS_LOW_FREQ_NU = 1.00               # Spectral centroid threshold for smooth macro trend regime
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -285,10 +308,11 @@ def score_signal_candidate(
     filter_agreement_ratio: float,
     selectivity: float = 0.0,
     stream_conviction_mult: float = 1.0,
+    transform_state_mult: float = 1.0,
 ) -> float:
     """
     Score a candidate signal at time t across all (generator, filter) models, incorporating
-    walk-forward (generator, filter) Profit Factor conviction from trading-guide.md Section 2.
+    walk-forward (generator, filter) Profit Factor conviction and continuous transform state.
     """
     tp_dist = abs(tp_price - entry_price)
     sl_dist = abs(entry_price - sl_price)
@@ -309,7 +333,9 @@ def score_signal_candidate(
     drift_term = 1.0 + 0.5 * math.tanh(z_drift)
 
     r_sq_clean = float(r_sq) if (np.isfinite(r_sq) and r_sq >= 0.0) else 0.0
-    if np.isfinite(sigma) and sigma > 0.0:
+    if 0.0 < r_sq_clean <= 1.0:
+        r2_term = 0.5 + r_sq_clean
+    elif np.isfinite(sigma) and sigma > 0.0:
         denom = sigma * sigma + r_sq_clean
         r2_term = 1.0 + (r_sq_clean / denom) if denom > 0.0 else 1.0
     else:
@@ -326,6 +352,7 @@ def score_signal_candidate(
         * r2_term
         * selectivity_term
         * stream_conviction_mult
+        * transform_state_mult
     )
 
 
@@ -427,17 +454,263 @@ def discover_symbol_files(input_dir: Path) -> dict:
     return symbol_map
 
 
-def load_symbol_ensemble_data(symbol_entries):
+def load_symbol_ensemble_data(symbol_entries, transform_mode: str = "continuous"):
     """
     Loads the base OHLC series once for a symbol and extracts active signals across all
     (generator, filter) CSV files indexed by bar index t.
+
+    transform_mode:
+      - 'continuous': takes raw generator candidates from 'baseline' and enriches each with
+                      the full continuous transform state (p, r_squared, predicted_return,
+                      weyl_bias, spectral_centroid, coeff_drift, plus Gaussian-vs-Hyperbolic
+                      tail-risk contrast) from all 6 integral-transform filters.
+      - 'binary':     legacy 21-stream binary mode (all filters including baseline where signal in {1, -1}).
+      - 'binary-strict': strict transform-only binary mask (excludes baseline; only transform filters
+                         whose R^2 > 0.95 & tail-p gate passed).
     """
     base_df = None
     ts_to_idx = None
     vel_arr = None
     signals_by_bar = {}
 
+    if transform_mode == "continuous":
+        by_gen = {}
+        for gen_name, fil_name, csv_path in symbol_entries:
+            by_gen.setdefault(gen_name, {})[fil_name] = csv_path
+
+        # 1. Load base OHLC and raw generator signals from each generator's baseline CSV
+        gen_base_cands = {}  # (gen_name, t_idx) -> base candidate dict
+        for gen_name, fil_map in by_gen.items():
+            base_csv = fil_map.get(PLAY_BASELINE_FILTER)
+            if base_csv is None:
+                continue
+            try:
+                df = pd.read_csv(base_csv)
+            except Exception:
+                continue
+            if df.empty or len(df) < MIN_RECORDS:
+                continue
+
+            df.columns = [str(c).strip().lower() for c in df.columns]
+            required_cols = {"timestamp", "close", "signal", "window_size", "x_min", "x_max"}
+            if not required_cols.issubset(df.columns):
+                continue
+
+            if base_df is None:
+                df = df.sort_values("timestamp").reset_index(drop=True)
+                base_df = (
+                    df[["timestamp", "open", "high", "low", "close"]].copy()
+                    if "open" in df.columns
+                    else df[["timestamp", "close"]].copy()
+                )
+                ts_list = base_df["timestamp"].astype(str).tolist()
+                ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+                vel_arr = compute_weighted_velocity_series(base_df["close"].astype(float).values)
+
+            sig_mask = df["signal"].isin([1, -1, 1.0, -1.0])
+            if not sig_mask.any():
+                continue
+
+            active_rows = df[sig_mask]
+            timestamps = active_rows["timestamp"].astype(str).values
+            directions = active_rows["signal"].astype(int).values
+            windows = active_rows["window_size"].values
+            x_mins = active_rows["x_min"].astype(float).values
+            x_maxs = active_rows["x_max"].astype(float).values
+            deltas = active_rows["δ"].astype(float).values if "δ" in active_rows.columns else np.zeros(len(active_rows))
+            mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
+            sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
+            rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
+            accs = active_rows["acceleration"].astype(float).values if "acceleration" in active_rows.columns else np.zeros(len(active_rows))
+            has_reason_col = "reason" in active_rows.columns
+            reasons = active_rows["reason"].astype(str).values if has_reason_col else None
+
+            for i in range(len(active_rows)):
+                t_idx = ts_to_idx.get(timestamps[i])
+                if t_idx is None:
+                    continue
+                w = windows[i]
+                if pd.isna(w) or int(w) < 1:
+                    continue
+                d_val = int(directions[i])
+                v_val = float(vel_arr[t_idx]) if (vel_arr is not None and np.isfinite(vel_arr[t_idx])) else 0.0
+                a_val = float(accs[i]) if pd.notna(accs[i]) and np.isfinite(accs[i]) else 0.0
+                if has_reason_col:
+                    raw_reason = reasons[i].strip().upper()
+                    reason_str = raw_reason if raw_reason in ("REVERSAL", "CONTINUATION") else (
+                        "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+                    )
+                else:
+                    reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+
+                r_val = float(rs[i]) if pd.notna(rs[i]) else 0.0
+                gen_base_cands[(gen_name, t_idx)] = {
+                    "generator": gen_name,
+                    "direction": d_val,
+                    "reason": reason_str,
+                    "velocity": v_val,
+                    "acceleration": a_val,
+                    "window_size": int(w),
+                    "x_min": float(x_mins[i]),
+                    "x_max": float(x_maxs[i]),
+                    "delta": float(deltas[i]) if pd.notna(deltas[i]) else 0.0,
+                    "mu": float(mus[i]) if pd.notna(mus[i]) else 0.0,
+                    "sigma": float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01,
+                    "r_val": r_val,
+                }
+
+        if base_df is None or not gen_base_cands:
+            return base_df, signals_by_bar
+
+        # 2. Load continuous transform-state columns from all 6 transform filters at active generator bars
+        gen_active_ts_sets = {}
+        for gen_name, t_idx in gen_base_cands.keys():
+            gen_active_ts_sets.setdefault(gen_name, set()).add(t_idx)
+
+        transform_states = {}  # (gen_name, t_idx) -> {fil_name: state_dict}
+        diag_cols = ("p", "r_squared", "predicted_return", "weyl_bias", "spectral_centroid", "coeff_drift")
+
+        for gen_name, fil_map in by_gen.items():
+            active_bars = gen_active_ts_sets.get(gen_name)
+            if not active_bars:
+                continue
+            for fil_name in TRANSFORM_FILTER_NAMES:
+                csv_path = fil_map.get(fil_name)
+                if csv_path is None:
+                    continue
+                try:
+                    df_f = pd.read_csv(csv_path)
+                except Exception:
+                    continue
+                if df_f.empty:
+                    continue
+                df_f.columns = [str(c).strip().lower() for c in df_f.columns]
+                if "timestamp" not in df_f.columns or "r_squared" not in df_f.columns:
+                    continue
+
+                n_rows = max(len(df_f), 1)
+                bin_sig_series = df_f["signal"] if "signal" in df_f.columns else pd.Series(0, index=df_f.index)
+                selectivity = 1.0 - (int(bin_sig_series.isin([1, -1, 1.0, -1.0]).sum()) / n_rows)
+
+                ts_vals = df_f["timestamp"].astype(str).values
+                sig_vals = bin_sig_series.values
+                col_arrays = {
+                    col: pd.to_numeric(df_f[col], errors="coerce").fillna(0.0).values
+                    if col in df_f.columns else np.zeros(len(df_f), dtype=float)
+                    for col in diag_cols
+                }
+
+                for i in range(len(df_f)):
+                    t_idx = ts_to_idx.get(ts_vals[i])
+                    if t_idx not in active_bars:
+                        continue
+                    spec_c = float(col_arrays["spectral_centroid"][i])
+                    if not np.isfinite(spec_c) or spec_c <= 0.0:
+                        continue  # still in warmup or unsolvable
+                    r2_val = float(col_arrays["r_squared"][i])
+                    p_val = float(col_arrays["p"][i])
+                    pred_r = float(col_arrays["predicted_return"][i])
+                    weyl_b = float(col_arrays["weyl_bias"][i])
+                    drift_v = float(col_arrays["coeff_drift"][i])
+                    bin_dir = int(sig_vals[i]) if pd.notna(sig_vals[i]) and sig_vals[i] in (1, -1, 1.0, -1.0) else 0
+                    transform_states.setdefault((gen_name, t_idx), {})[fil_name] = {
+                        "p": float(np.clip(p_val, 0.0, 1.0)) if np.isfinite(p_val) else 0.5,
+                        "r_squared": r2_val if np.isfinite(r2_val) else 0.0,
+                        "r2_pos": float(np.clip(r2_val, 0.0, 1.0)) if np.isfinite(r2_val) else 0.0,
+                        "predicted_return": pred_r if np.isfinite(pred_r) else 0.0,
+                        "weyl_bias": weyl_b if np.isfinite(weyl_b) else 0.0,
+                        "spectral_centroid": spec_c,
+                        "coeff_drift": max(0.0, drift_v) if np.isfinite(drift_v) else 0.0,
+                        "binary_dir": bin_dir,
+                        "selectivity": selectivity,
+                    }
+
+        # 3. Synthesize enriched candidates with cross-filter coherence, causal Weyl centering & tail contrast
+        weyl_running = {}  # (gen_name, fil_name) -> [sum, count]
+        for (gen_name, t_idx) in sorted(gen_base_cands.keys(), key=lambda k: (k[1], k[0])):
+            base_cand = gen_base_cands[(gen_name, t_idx)]
+            f_map = transform_states.get((gen_name, t_idx))
+            if not f_map:
+                continue
+
+            # Gaussian vs. Hyperbolic tail-risk contrast across matched pairs
+            r2_diffs = []
+            p_diffs = []
+            for g_fil, h_fil in TRANSFORM_FAMILY_PAIRS:
+                if g_fil in f_map and h_fil in f_map:
+                    r2_diffs.append(f_map[h_fil]["r2_pos"] - f_map[g_fil]["r2_pos"])
+                    p_diffs.append(abs(f_map[h_fil]["p"] - f_map[g_fil]["p"]))
+            delta_r2_tail = float(np.mean(r2_diffs)) if r2_diffs else 0.0
+            delta_p_tail = float(np.mean(p_diffs)) if p_diffs else 0.0
+            tail_risk_index = max(0.0, delta_r2_tail) + 0.5 * delta_p_tail
+
+            # Coherence-weighted cross-filter predicted return consensus
+            w_sum = sum(st["r2_pos"] for st in f_map.values())
+            if w_sum > 1e-9:
+                ens_pred_ret = sum(st["r2_pos"] * st["predicted_return"] for st in f_map.values()) / w_sum
+            else:
+                ens_pred_ret = 0.0
+
+            d_val = base_cand["direction"]
+            bin_confirms = sum(1 for st in f_map.values() if st["binary_dir"] == d_val)
+            for fil_name, st in f_map.items():
+                wb = st["weyl_bias"]
+                if "general" in fil_name:
+                    wb_centered = 0.0
+                else:
+                    acc = weyl_running.setdefault((gen_name, fil_name), [0.0, 0])
+                    prior_mean = (acc[0] / acc[1]) if acc[1] >= 5 else -0.50
+                    wb_centered = wb - prior_mean
+                    acc[0] += wb
+                    acc[1] += 1
+
+                cand = {
+                    **base_cand,
+                    "filter": fil_name,
+                    "r_sq": st["r2_pos"],
+                    "r_squared_raw": st["r_squared"],
+                    "p": st["p"],
+                    "predicted_return": st["predicted_return"],
+                    "ensemble_pred_return": ens_pred_ret,
+                    "weyl_bias": wb,
+                    "weyl_bias_centered": wb_centered,
+                    "spectral_centroid": st["spectral_centroid"],
+                    "coeff_drift": st["coeff_drift"],
+                    "delta_r2_tail": delta_r2_tail,
+                    "delta_p_tail": delta_p_tail,
+                    "tail_risk_index": tail_risk_index,
+                    "binary_passed": (st["binary_dir"] == d_val),
+                    "binary_confirmations": bin_confirms,
+                    "selectivity": st["selectivity"],
+                    "has_transform_state": True,
+                }
+                signals_by_bar.setdefault(t_idx, []).append(cand)
+
+        return base_df, signals_by_bar
+
+    # Binary modes ('binary' or 'binary-strict')
     for gen_name, fil_name, csv_path in symbol_entries:
+        if transform_mode == "binary-strict" and fil_name == PLAY_BASELINE_FILTER:
+            # Still load base_df if not initialized yet, then skip adding baseline signals
+            if base_df is None:
+                try:
+                    df_b = pd.read_csv(csv_path)
+                    if not df_b.empty and len(df_b) >= MIN_RECORDS:
+                        df_b.columns = [str(c).strip().lower() for c in df_b.columns]
+                        if {"timestamp", "close"}.issubset(df_b.columns):
+                            df_b = df_b.sort_values("timestamp").reset_index(drop=True)
+                            base_df = (
+                                df_b[["timestamp", "open", "high", "low", "close"]].copy()
+                                if "open" in df_b.columns
+                                else df_b[["timestamp", "close"]].copy()
+                            )
+                            ts_list = base_df["timestamp"].astype(str).tolist()
+                            ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+                            vel_arr = compute_weighted_velocity_series(base_df["close"].astype(float).values)
+                except Exception:
+                    pass
+            continue
+
         try:
             df = pd.read_csv(csv_path)
         except Exception:
@@ -477,6 +750,7 @@ def load_symbol_ensemble_data(symbol_entries):
         mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
         sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
         rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
+        r2_col = active_rows["r_squared"].astype(float).values if "r_squared" in active_rows.columns else None
         accs = active_rows["acceleration"].astype(float).values if "acceleration" in active_rows.columns else np.zeros(len(active_rows))
         has_reason_col = "reason" in active_rows.columns
         reasons = active_rows["reason"].astype(str).values if has_reason_col else None
@@ -500,6 +774,10 @@ def load_symbol_ensemble_data(symbol_entries):
                 reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
 
             r_val = float(rs[i]) if pd.notna(rs[i]) else 0.0
+            if r2_col is not None and pd.notna(r2_col[i]) and np.isfinite(r2_col[i]) and r2_col[i] > 0.0:
+                r_sq_val = float(np.clip(r2_col[i], 0.0, 1.0))
+            else:
+                r_sq_val = r_val * r_val
             cand = {
                 "generator": gen_name,
                 "filter": fil_name,
@@ -513,8 +791,9 @@ def load_symbol_ensemble_data(symbol_entries):
                 "delta": float(deltas[i]) if pd.notna(deltas[i]) else 0.0,
                 "mu": float(mus[i]) if pd.notna(mus[i]) else 0.0,
                 "sigma": float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01,
-                "r_sq": r_val * r_val,
+                "r_sq": r_sq_val,
                 "selectivity": selectivity,
+                "has_transform_state": False,
             }
             signals_by_bar.setdefault(t_idx, []).append(cand)
 
@@ -597,8 +876,66 @@ def select_best_candidate_at_bar(
             raw_overshoot = (velocity * velocity) / (2.0 * abs(acceleration))
             overshoot_c = min(raw_overshoot, kappa_max * base_sl_dist)
 
+        # Continuous integral-transform state gating & regime adaptation
+        has_tstate = bool(cand.get("has_transform_state", False))
+        beta_sl_eff = beta_sl
+        w_pb_eff = w_pb_cfg
+        stability_mult = 1.0
+        tail_throttle = 1.0
+        transform_state_mult = 1.0
+
+        if has_tstate:
+            coeff_drift = float(cand.get("coeff_drift", 0.0))
+            tail_risk_idx = float(cand.get("tail_risk_index", 0.0))
+            spec_centroid = float(cand.get("spectral_centroid", 0.0))
+            weyl_c = float(cand.get("weyl_bias_centered", 0.0))
+            p_val = float(cand.get("p", 0.5))
+            pred_ret = float(cand.get("predicted_return", 0.0))
+            ens_pred_ret = float(cand.get("ensemble_pred_return", pred_ret))
+            binary_passed = bool(cand.get("binary_passed", False))
+            bin_confirms = int(cand.get("binary_confirmations", 0))
+
+            # Build continuous transform-state refinement on top of strict coherence + tail confirmation
+            if not binary_passed:
+                skipped += 1
+                continue
+            if r_sq < CONTINUOUS_MIN_R2 or coeff_drift > CONTINUOUS_MAX_COEFF_DRIFT:
+                skipped += 1
+                continue
+
+            # Veto trades where the coherent forward Fourier synthesis strongly opposes trade direction
+            eff_pred_ret = 0.5 * pred_ret + 0.5 * ens_pred_ret
+            z_pred = (direction * eff_pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
+            if z_pred < CONTINUOUS_MIN_PRED_Z:
+                skipped += 1
+                continue
+
+            # Expand REVERSAL stop cushion under fat-tail dominance (Hyperbolic > Gaussian) or choppy high-freq spectrum
+            if reason == "REVERSAL":
+                beta_sl_eff = beta_sl + min(0.15, CONTINUOUS_TAIL_RISK_SL_SCALE * tail_risk_idx)
+                if spec_centroid > CONTINUOUS_HIGH_FREQ_NU:
+                    beta_sl_eff = min(0.75, beta_sl_eff + 0.05)
+
+            # Structural stability & gentle tail-risk leverage/risk throttling
+            stability_mult = 1.0 / (1.0 + 0.15 * min(coeff_drift, 10.0))
+            tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
+
+            # Full continuous transform-state scoring multiplier (centered Weyl, forward return, tail p, consensus)
+            pred_term = 1.0 + 0.25 * math.tanh(z_pred)
+            p_dir = p_val if direction == 1 else (1.0 - p_val)
+            cdf_term = 0.85 + 0.30 * float(np.clip(p_dir, 0.0, 1.0))
+            weyl_term = 1.0 + 0.10 * math.tanh(direction * weyl_c)
+            if reason == "CONTINUATION" and spec_centroid < CONTINUOUS_LOW_FREQ_NU:
+                spec_term = 1.08
+            elif reason == "REVERSAL" and spec_centroid > CONTINUOUS_HIGH_FREQ_NU:
+                spec_term = 1.06
+            else:
+                spec_term = 1.0
+            consensus_bonus = 1.0 + 0.04 * min(bin_confirms, 6)
+            transform_state_mult = stability_mult * pred_term * cdf_term * weyl_term * spec_term * consensus_bonus
+
         # Stage 2: Bounded Kinematic Overshoot Cushion on SL
-        sl_price = sl_raw - direction * (beta_sl * overshoot_c)
+        sl_price = sl_raw - direction * (beta_sl_eff * overshoot_c)
         if not np.isfinite(sl_price) or sl_price <= 0.0:
             skipped += 1
             continue
@@ -607,7 +944,7 @@ def select_best_candidate_at_bar(
         pb_limit_price = last_close - direction * (eta_lim * overshoot_c)
         use_staged_pb = (
             reason == "REVERSAL"
-            and w_pb_cfg > 0.0
+            and w_pb_eff > 0.0
             and eta_lim > 0.0
             and overshoot_c > 0.0
             and tau_star >= 1.0
@@ -643,7 +980,7 @@ def select_best_candidate_at_bar(
                 }
 
         eff_entry_ref = (
-            (1.0 - w_pb_cfg) * last_close + w_pb_cfg * pb_limit_price
+            (1.0 - w_pb_eff) * last_close + w_pb_eff * pb_limit_price
         ) if use_staged_pb else last_close
 
         tp_distance = direction * (tp_price - eff_entry_ref)
@@ -660,7 +997,7 @@ def select_best_candidate_at_bar(
         x_min_eff = min(x_min_val, sl_price) if direction == 1 else x_min_val
         x_max_eff = max(x_max_val, sl_price) if direction == -1 else x_max_val
 
-        leverage = compute_optimal_leverage(
+        raw_leverage = compute_optimal_leverage(
             direction=direction,
             entry_price=eff_entry_ref,
             sl_price=sl_price,
@@ -673,8 +1010,14 @@ def select_best_candidate_at_bar(
             r_sq=r_sq,
             max_leverage=MAX_LEVERAGE,
         )
+        if has_tstate:
+            lev_scale = min(1.0, (0.80 + 0.20 * stability_mult) * tail_throttle)
+            leverage = max(1, int(math.floor(raw_leverage * lev_scale + 0.5)))
+        else:
+            leverage = raw_leverage
 
-        risk_budget = capital * (RISK_PCT * risk_mult) * leverage
+        eff_risk_mult = risk_mult * (tail_throttle if has_tstate else 1.0)
+        risk_budget = capital * (RISK_PCT * eff_risk_mult) * leverage
         desired_shares = risk_budget / sl_distance
         max_shares_by_capital = (capital * MAX_POSITION_PCT * leverage) / eff_entry_ref
         shares = float(math.floor(min(desired_shares, max_shares_by_capital)))
@@ -719,6 +1062,7 @@ def select_best_candidate_at_bar(
             filter_agreement_ratio=filter_agreement_ratio,
             selectivity=cand.get("selectivity", 0.0),
             stream_conviction_mult=stream_mult,
+            transform_state_mult=transform_state_mult,
         )
 
         if score > best_score:
@@ -737,7 +1081,7 @@ def select_best_candidate_at_bar(
                 "use_staged_pb": use_staged_pb,
                 "pb_limit_price": pb_limit_price if use_staged_pb else last_close,
                 "pb_ttl": pb_ttl,
-                "w_pb": w_pb_cfg if use_staged_pb else 0.0,
+                "w_pb": w_pb_eff if use_staged_pb else 0.0,
                 "profile": probe_profile["profile"],
             }
 
@@ -853,7 +1197,7 @@ def format_today_signal_record(
     else:
         entry_plan = "100% MKT"
 
-    return {
+    rec = {
         "Symbol": symbol,
         "Timestamp": timestamp,
         "Generator": best_cand["generator"],
@@ -876,6 +1220,13 @@ def format_today_signal_record(
         "σ (%)": round(best_cand["sigma"] * 100.0, 3),
         "δ ($)": round(best_cand["delta"], 4),
     }
+    if best_cand.get("has_transform_state", False):
+        rec["R^2"] = round(float(best_cand.get("r_sq", 0.0)), 4)
+        rec["PredRet (%)"] = round(float(best_cand.get("predicted_return", 0.0)) * 100.0, 3)
+        rec["Weyl"] = round(float(best_cand.get("weyl_bias", 0.0)), 4)
+        rec["Nu"] = round(float(best_cand.get("spectral_centroid", 0.0)), 3)
+        rec["Drift"] = round(float(best_cand.get("coeff_drift", 0.0)), 3)
+    return rec
 
 
 def extract_today_signal_from_loaded(
@@ -945,8 +1296,9 @@ def evaluate_symbol_task(task_tuple):
     enable_conviction_sizing = sim_opts.get("conviction_sizing", True)
     enable_mid_probe = sim_opts.get("mid_probe", True)
     enable_open_rr_guard = sim_opts.get("open_rr_guard", False)
+    transform_mode = sim_opts.get("transform_mode", "continuous")
 
-    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries)
+    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
     if base_df is None or len(base_df) < MIN_RECORDS or not signals_by_bar:
         return None
 
@@ -1505,6 +1857,7 @@ def process_trading_simulation(
     conviction_sizing=True,
     mid_probe=True,
     open_rr_guard=False,
+    transform_mode="continuous",
 ):
     input_path = Path(input_dir)
     if not input_path.is_dir():
@@ -1519,6 +1872,7 @@ def process_trading_simulation(
         "conviction_sizing": conviction_sizing,
         "mid_probe": mid_probe,
         "open_rr_guard": open_rr_guard,
+        "transform_mode": transform_mode,
     }
 
     symbol_tasks = [
@@ -1527,7 +1881,7 @@ def process_trading_simulation(
     ]
     n_workers = int(workers) if workers and workers > 0 else cpu_count()
     print(
-        f"Simulating Trading-Guide Playbook across {len(symbol_tasks)} symbols "
+        f"Simulating Trading-Guide Playbook (mode={transform_mode}) across {len(symbol_tasks)} symbols "
         f"({len(GENERATOR_NAMES)} generators x {len(FILTER_NAMES)} filters) using {n_workers} CPU cores..."
     )
 
@@ -1624,6 +1978,16 @@ def parse_args():
         action="store_true",
         help="Disable 1-2 bar mid-probe delayed REVERSAL pullback entries.",
     )
+    parser.add_argument(
+        "--transform-mode",
+        choices=("continuous", "binary", "binary-strict"),
+        default="continuous",
+        help=(
+            "Integral transform consumption mode: 'continuous' (full continuous transform state across "
+            "all 6 filters), 'binary' (legacy binary signals including baseline), or 'binary-strict' "
+            "(only strict R^2 > 0.95 & tail-p binary-masked transform signals). Default: continuous."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1638,4 +2002,5 @@ if __name__ == "__main__":
         conviction_sizing=not args.no_conviction_sizing,
         mid_probe=not args.no_mid_probe,
         open_rr_guard=args.strict_open_rr,
+        transform_mode=args.transform_mode,
     )

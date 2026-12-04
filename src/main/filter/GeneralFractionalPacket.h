@@ -1,7 +1,6 @@
 #ifndef __GENERAL_FRACTIONAL_PACKET_H__
 #define __GENERAL_FRACTIONAL_PACKET_H__
 #include "Filter.h"
-#include "AugmentedFractionalPacket.h"
 #include "data/LST.h"
 #include "stats/averages.h"
 #include "stats/probability.h"
@@ -14,6 +13,7 @@
 #include <cstddef>
 #include <deque>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <unordered_map>
 
@@ -34,6 +34,7 @@ namespace filter {
         GENERAL_PACKET_SYS_ROWS * GENERAL_PACKET_SYS_COLUMNS + static_cast<int>(MIN_FILTER_BARS),
         GENERAL_SCALE_WINDOW
     );
+    constexpr double GENERAL_R2_THRESHOLD       = 0.95;
 
     constexpr auto generate_general_lst_indices() {
         std::array<std::size_t, GENERAL_MATRICES_COUNT> indices{};
@@ -53,6 +54,48 @@ namespace filter {
     /// Fixed well-conditioned SL(2, ℝ) basis matrices {M_0, ..., M_{n-1}} sampled across data::lst_space.
     inline constexpr std::array<data::LSTSpaceTuple, GENERAL_MATRICES_COUNT> GENERAL_LST_MATRICES =
         make_general_lst_matrices(std::make_index_sequence<GENERAL_MATRICES_COUNT>{});
+
+    constexpr double ce_sqrt(double x) {
+        if (x <= 0.0) {
+            return 0.0;
+        }
+        double curr = x > 1.0 ? x : 1.0;
+        double prev = 0.0;
+        for (int iter = 0; iter < 64 && curr != prev; ++iter) {
+            prev = curr;
+            curr = 0.5 * (curr + x / curr);
+        }
+        return curr;
+    }
+
+    constexpr void ce_sincos(double x, double & sin_out, double & cos_out) {
+        constexpr double half_pi = std::numbers::pi * 0.5;
+        const long long k = static_cast<long long>(x / half_pi + (x >= 0.0 ? 0.5 : -0.5));
+        const double r = x - static_cast<double>(k) * half_pi;
+        const double r2 = r * r;
+
+        double s = r;
+        double c = 1.0;
+        double term_s = r;
+        double term_c = 1.0;
+        for (int n = 1; n <= 9; ++n) {
+            term_c *= -r2 / static_cast<double>((2 * n - 1) * (2 * n));
+            c += term_c;
+            term_s *= -r2 / static_cast<double>((2 * n) * (2 * n + 1));
+            s += term_s;
+        }
+
+        const int quad = static_cast<int>((k % 4 + 4) % 4);
+        if (quad == 0) {
+            sin_out = s; cos_out = c;
+        } else if (quad == 1) {
+            sin_out = c; cos_out = -s;
+        } else if (quad == 2) {
+            sin_out = -s; cos_out = -c;
+        } else {
+            sin_out = -c; cos_out = s;
+        }
+    }
 
     /// Compute c_M = 1 / sqrt(2 π i b) using the principal branch of the complex square root for b != 0.
     constexpr std::complex<double> compute_c_lct(double b) {
@@ -74,6 +117,30 @@ namespace filter {
     }
 
     inline constexpr std::array<std::complex<double>, GENERAL_MATRICES_COUNT> C_M = generate_c_lct();
+
+    constexpr auto generate_general_lst_omegas() noexcept {
+        std::array<double, GENERAL_MATRICES_COUNT> omegas{};
+        for (std::size_t i = 0; i < static_cast<std::size_t>(GENERAL_MATRICES_COUNT); ++i) {
+            omegas[i] = (GENERAL_LST_MATRICES[i].b != 0.0) ? (-1.0 / GENERAL_LST_MATRICES[i].b) : 0.0;
+        }
+        return omegas;
+    }
+
+    inline constexpr std::array<double, GENERAL_MATRICES_COUNT> GENERAL_LST_OMEGAS = generate_general_lst_omegas();
+
+    struct TransformDiagnostics {
+        double p = 0.0;
+        double r_squared = 0.0;
+        double predicted_return = 0.0;
+        double weyl_bias = 0.0;
+        double spectral_centroid = 0.0;
+        double coeff_drift = 0.0;
+    };
+
+    double nig_cdf_gh(double x, double μ, double σ, double α, double β);
+    double invert_gaussian_fourier_return(const complex<double> & target_y, double μ_scaled, double σ_scaled, double scale);
+    double invert_hyperbolic_fourier_return(const complex<double> & target_y, double μ_scaled, double σ_scaled, double α_scaled, double β_scaled, double scale);
+    Signal emit_filtered_signal(const Signal & signal, bool passes_binary_gate, const TransformDiagnostics & diag);
 
     class GeneralFractionalPacketCoeff {
         private:
@@ -138,13 +205,15 @@ namespace filter {
             unordered_map<string, vector<double>> r_;
             unordered_map<string, vector<double>> μ_;
             unordered_map<string, vector<double>> σ_;
+            unordered_map<string, Eigen::Matrix<complex<double>, GENERAL_PACKET_SYS_COLUMNS, 1>> prev_coefficients_;
 
             virtual int solve_system(const GeneralFractionalPacketArgs & args);
-            template <typename ArgsFn, typename CdfFn>
+            template <typename ArgsFn, typename CdfFn, typename PredFn>
             vector<events::Signal> run_process_signals(
                 const vector<events::Signal> & signals,
                 ArgsFn && make_args,
-                CdfFn && eval_cdf
+                CdfFn && eval_cdf,
+                PredFn && eval_pred_return
             );
         public:
             GeneralFractionalPacket();
@@ -156,6 +225,9 @@ namespace filter {
             vector<events::Signal> process_signals(const vector<events::Signal> & signals) override;
     };
     using GaussianGeneralFractionalPacket = GuassianGeneralFractionalPacket;
+
+    complex<double> gaussian_fourier(double x, double μ, double σ);
+    complex<double> hyperbolic_fourier(double x, double μ, double σ, double α, double β);
 
     complex<double> gaussian_lct(const data::LSTSpaceTuple & M, double x, double μ, double σ);
     complex<double> gaussian_lct(size_t matrix_index, double x, double μ, double σ);

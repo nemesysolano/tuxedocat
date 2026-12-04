@@ -17,7 +17,6 @@
 #include "process/ThreadPool.h"
 #include "signal/LogVarianceGenerator.h"
 #include "CLI_FUNCTION.h"
-#include "filter/AugmentedFractionalPacket.h"
 using namespace names;
 using namespace std;
 using namespace strategy;
@@ -66,7 +65,7 @@ namespace cli {
 
         // Output `journal` into standard output as json format.
         
-        output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,reason,window_size,r,x_min,x_max,acceleration" << endl;
+        output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,reason,window_size,r,x_min,x_max,acceleration,p,r_squared,predicted_return,weyl_bias,spectral_centroid,coeff_drift" << endl;
         for (const auto & [symbol, entries] : journal) {
             bool first = true;
             for(const auto & [timestamp, pair]: entries) {
@@ -76,7 +75,7 @@ namespace cli {
                 }
 
                 output << format(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     pair.first.symbol(),
                     pair.first.timestamp(),
                     pair.first.open_price(),
@@ -94,7 +93,13 @@ namespace cli {
                     pair.second.r(),
                     pair.second.x_min(),
                     pair.second.x_max(),
-                    pair.second.a()
+                    pair.second.a(),
+                    pair.second.p(),
+                    pair.second.r_squared(),
+                    pair.second.predicted_return(),
+                    pair.second.weyl_bias(),
+                    pair.second.spectral_centroid(),
+                    pair.second.coeff_drift()
                 ) << endl;                
             }
         }
@@ -211,10 +216,11 @@ namespace cli {
         // rm documents/results/*.csv; for FILE in $(ls data/*.csv); do bin/tuxedocat play small-caps $FILE > documents/results/$FILE:t; done;
         
         string program_name(argv[0]);
-        if(argc < PLAY_MIN_ARGC) {
-            log_error_message("Not enough argument. Use `tuxedocat play <strategy> <portfolio> <dsn> <uid> <pwd> <output-directory>`."); //<input-directory>
+        const bool csv_dir_mode = (argc >= 7 && string(argv[4]) == "--csv-dir");
+        if(!csv_dir_mode && argc < PLAY_MIN_ARGC) {
+            log_error_message("Not enough argument. Use `tuxedocat play <strategy> <portfolio> <dsn> <uid> <pwd> <output-directory>` or `tuxedocat play <strategy> <portfolio> --csv-dir <input-directory> <output-directory>`.");
             return -1;
-        } // <dsn> <uid> <pwd>
+        }
 
         string strategy_name(argv[PLAY_STRATEGY_ARG]);
         if(!generator_names.contains(strategy_name)) {
@@ -226,6 +232,53 @@ namespace cli {
         if(!filter_names.contains(filter_name)) {
             log_error_message(std::format("'{}' is not a valid portfolio name.", filter_name));
             return -3;
+        }
+
+        if(csv_dir_mode) {
+            string input_directory(argv[5]);
+            string output_directory(argv[6]);
+            if(!Files::is_directory(input_directory)) {
+                log_error_message(std::format("'{}' is not a valid input directory.", input_directory));
+                return -4;
+            }
+            if(!Files::is_directory(output_directory)) {
+                log_error_message(std::format("'{}' is not a valid output directory.", output_directory));
+                return -4;
+            }
+
+            vector<string> csv_files = Files::listing(input_directory, "*.csv");
+            vector<string> filtered_files;
+            filtered_files.reserve(csv_files.size());
+            for(const string & file_path : csv_files) {
+                const string fname = filesystem::path(file_path).filename().string();
+                if(!fname.starts_with("._")) {
+                    filtered_files.push_back(file_path);
+                }
+            }
+            if(filtered_files.empty()) {
+                log_error_message(std::format("No CSV files found in '{}'.", input_directory));
+                return -3;
+            }
+
+            ThreadPool thread_pool;
+            vector<future<bool>> futures;
+            futures.reserve(filtered_files.size());
+            for(const string & file_path : filtered_files) {
+                futures.emplace_back(thread_pool.enqueue(
+                    [file_path, strategy_name, filter_name, output_directory]() {
+                        return play(file_path, strategy_name, filter_name, output_directory);
+                    }
+                ));
+            }
+
+            bool all_successful = true;
+            for(future<bool> & f : futures) {
+                if(!f.get()) {
+                    log_error_message("Failed to process one or more CSV symbols.");
+                    all_successful = false;
+                }
+            }
+            return all_successful ? 0 : -5;
         }
 
         string dsn(argv[PLAY_DSN_ARG]);

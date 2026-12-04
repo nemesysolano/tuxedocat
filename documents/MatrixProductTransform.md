@@ -171,10 +171,15 @@ $$
 \end{cases}
 $$
 
-#### Inference at $m_{\text{rows}} n + 1$ ####
+#### Inference and Continuous Transform State at $m_{\text{rows}} n + 1$ ####
 
 Solving $X \boldsymbol{α} \approx \mathbf{y}$ ($X_{r, j} = \mathcal{M}_{(M_j, z)}[f_{rn + j}](x_{rn + j})$, $y_r = \mathcal{F}[f_{(r+1)n - 1}](x_{(r+1)n})$) via column-pivoted Householder QR decomposition yields the coefficient of determination:
 
-$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2} > τ \qquad (τ = 0.95)$$
+$$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2}$$
 
-When $R^2 > 0.95$, the trailing return distributions are validated as phase-coherent across the joint symplectic-chirp and Rayleigh-normalized Weyl-shifted basis $\{M_0, \ldots, M_{n-1}\}$, and directional inference at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$).
+- **Strict Binary Coherence Mask:** When $R^2 > 0.95$, the trailing return distributions are validated as phase-coherent across the joint symplectic-chirp and Rayleigh-normalized Weyl-shifted basis $\{M_0, \ldots, M_{n-1}\}$, and directional output at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$; evaluated via closed-form $\Phi$ for Gaussian and Bessel-free 16-pair Gauss-Hermite subordinator quadrature for NIG). Bars in warmup or with $R^2 \le 0.95$ are strictly masked to `IDLE`.
+- **Continuous Transform State (Emitted on Every Solved Bar):** In addition to the binary mask, every solved bar exports $(p,\; R^2,\; \hat{r}_{t+1},\; \bar{\xi},\; \bar{\nu},\; d_{\boldsymbol{\alpha}})$:
+  1. **Forward Fourier Return Forecast ($\hat{r}_{t+1}$, `predicted_return`):** Synthesizes $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j \mathcal{M}_{(M_j, z)}[f_{m_{\text{rows}}n - n + 1 + j}](x_{m_{\text{rows}}n - n + 1 + j})$ and analytically inverts $\mathcal{F}[f_{m_{\text{rows}}n}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$.
+  2. **Energy-Weighted Weyl Bias ($\bar{\xi}$, `weyl_bias`):** $\bar{\xi} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 \xi_{M_j}}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ capturing active phase-space drift asymmetry (downstream trading engines causally center $\bar{\xi}$ per symbol to remove the dictionary's static negative baseline).
+  3. **Canonical Spectral Centroid ($\bar{\nu}$, `spectral_centroid`):** $\bar{\nu} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 |\nu_j|}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ measuring active frequency scale across the passband $[0.25, 3.00]$.
+  4. **Structural-Break Drift ($d_{\boldsymbol{\alpha}}$, `coeff_drift`):** Per-symbol relative norm change $\frac{\|\boldsymbol{\alpha}_t - \boldsymbol{\alpha}_{t-1}\|_2}{\|\boldsymbol{\alpha}_{t-1}\|_2}$.
