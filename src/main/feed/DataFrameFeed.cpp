@@ -94,7 +94,7 @@ namespace feed {
 
     vector<string> fetch_symbols(ODBCDataSource & datasource) {
         ODBCConnectionWrapper wrapper = datasource.get_connection();
-        nanodbc::result symbols_result = wrapper.result("SELECT SYMBOL, COUNT(*) FROM QUOTE GROUP BY SYMBOL ORDER BY COUNT(*) DESC");
+        nanodbc::result symbols_result = wrapper.result("SELECT SYMBOL, COUNT(*) AS QuoteCount FROM QUOTE GROUP BY SYMBOL HAVING MIN([TIMESTAMP]) <= DATEADD(YEAR, -9, GETDATE())");
         vector<string> symbols;
         while(symbols_result.next()) {
             string symbol = symbols_result.get<string>(0);

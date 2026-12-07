@@ -68,6 +68,7 @@ SEC_FEE_RATE = 0.0000206    # SEC fee on sell side
 FINRA_TAF_RATE = 0.0        # FINRA TAF rate (equities capped at $8.30)
 FINRA_CAT_RATE = 0.000003   # FINRA CAT rate per executed share
 ALPACA_MIN_MARGINABLE_PRICE = 5.0  # Under $5.00 leverage capped at 1x
+DEFAULT_MIN_ENTRY_PRICE = 10.0     # Causal minimum decision close price ($) to filter penny/micro-cap drag
 SPLIT_DISCONTINUITY_MAX_RATIO = 4.0  # > 300% jump/drop filter
 MIN_RR_RATIO = 0.65         # Reject inverted setups where TP/SL < 0.65
 MIN_TP_PCT = 0.04           # Require >= 4% TP move so fees don't eat small targets
@@ -88,6 +89,7 @@ CONTINUOUS_MIN_PRED_Z = -0.50         # Veto trade when forward Fourier synthesi
 CONTINUOUS_TAIL_RISK_SL_SCALE = 0.25  # Extra SL cushion fraction scaled by Gaussian-vs-Hyperbolic tail contrast
 CONTINUOUS_HIGH_FREQ_NU = 1.60        # Spectral centroid threshold for high-frequency choppy microstructure
 CONTINUOUS_LOW_FREQ_NU = 1.00         # Spectral centroid threshold for smooth macro trend regime
+DRIFT_BARRIER_MAX_LOG = 0.20          # Max +/-20% GBM expected-return log-shift exp(clip(mu * W, -0.20, 0.20))
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -237,11 +239,21 @@ def compute_alpaca_fees_and_costs(
     }
 
 
-def compute_barriers(direction: int, last_close: float, x_min: float, x_max: float, delta: float):
+def compute_barriers(
+    direction: int,
+    last_close: float,
+    x_min: float,
+    x_max: float,
+    delta: float,
+    mu: float = 0.0,
+    window_size: int = 0,
+    apply_drift_shift: bool = True,
+):
     """
     Long entry:  take_profit = x_max, stop_loss = x_min
     Short entry: take_profit = x_min, stop_loss = x_max
-    (Note: CLI_play.cpp already widens the target x_max/x_min by delta_ratio before writing to CSV)
+    When apply_drift_shift is True and window_size > 0, shifts both barriers by the
+    bounded Geometric Brownian Motion expected-return factor exp(clip(mu * W, -0.20, +0.20)).
     """
     if (
         not np.isfinite(last_close) or last_close <= 0.0
@@ -257,6 +269,13 @@ def compute_barriers(direction: int, last_close: float, x_min: float, x_max: flo
     else:
         tp_price = x_min
         sl_price = x_max
+
+    if apply_drift_shift and np.isfinite(mu) and int(window_size) > 0:
+        drift_shift = math.exp(
+            float(np.clip(float(mu) * int(window_size), -DRIFT_BARRIER_MAX_LOG, DRIFT_BARRIER_MAX_LOG))
+        )
+        tp_price *= drift_shift
+        sl_price *= drift_shift
 
     if not np.isfinite(tp_price) or tp_price <= 0.0 or not np.isfinite(sl_price) or sl_price <= 0.0:
         return None, None
@@ -706,6 +725,7 @@ def select_best_candidate_at_bar(
     candidates,
     last_close: float,
     capital: float,
+    enable_drift_barriers: bool = True,
 ):
     """
     Given all candidate signals at bar t, filter to tradeable signals under Alpaca rules
@@ -738,7 +758,16 @@ def select_best_candidate_at_bar(
         r_sq = cand["r_sq"]
         window_size = cand["window_size"]
 
-        tp_price, sl_raw = compute_barriers(direction, last_close, x_min_val, x_max_val, delta)
+        tp_price, sl_raw = compute_barriers(
+            direction,
+            last_close,
+            x_min_val,
+            x_max_val,
+            delta,
+            mu=mu,
+            window_size=window_size,
+            apply_drift_shift=enable_drift_barriers,
+        )
         if tp_price is None or sl_raw is None:
             skipped += 1
             continue
@@ -934,7 +963,13 @@ def select_best_candidate_at_bar(
     return best_cand, skipped
 
 
-def extract_today_signal_from_loaded(symbol: str, base_df: pd.DataFrame, signals_by_bar: dict):
+def extract_today_signal_from_loaded(
+    symbol: str,
+    base_df: pd.DataFrame,
+    signals_by_bar: dict,
+    enable_drift_barriers: bool = True,
+    min_price: float = DEFAULT_MIN_ENTRY_PRICE,
+):
     if base_df is None or base_df.empty or not signals_by_bar:
         return None
 
@@ -955,10 +990,14 @@ def extract_today_signal_from_loaded(symbol: str, base_df: pd.DataFrame, signals
 
     t = today_indices[-1]
     last_close = float(base_df.at[t, "close"])
+    if not np.isfinite(last_close) or last_close < min_price:
+        return None
     timestamp = str(base_df.at[t, "timestamp"])
 
     candidates = signals_by_bar[t]
-    best_cand, _ = select_best_candidate_at_bar(candidates, last_close, INITIAL_CAPITAL)
+    best_cand, _ = select_best_candidate_at_bar(
+        candidates, last_close, INITIAL_CAPITAL, enable_drift_barriers=enable_drift_barriers
+    )
     if best_cand is None:
         return None
 
@@ -1005,16 +1044,27 @@ def extract_today_signal_from_loaded(symbol: str, base_df: pd.DataFrame, signals
 
 
 def evaluate_symbol_task(task_tuple):
-    if len(task_tuple) == 3:
+    if len(task_tuple) == 5:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price = task_tuple
+    elif len(task_tuple) == 4:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers = task_tuple
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+    elif len(task_tuple) == 3:
         symbol, symbol_entries, transform_mode = task_tuple
+        enable_drift_barriers = True
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
     else:
         symbol, symbol_entries = task_tuple
         transform_mode = "continuous"
+        enable_drift_barriers = True
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
     base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
     if base_df is None or len(base_df) < MIN_RECORDS or not signals_by_bar:
         return None
 
-    today_sig = extract_today_signal_from_loaded(symbol, base_df, signals_by_bar)
+    today_sig = extract_today_signal_from_loaded(
+        symbol, base_df, signals_by_bar, enable_drift_barriers=enable_drift_barriers, min_price=min_entry_price
+    )
 
     closes = base_df["close"].astype(float).values
     opens = base_df["open"].astype(float).values if "open" in base_df.columns else closes
@@ -1054,11 +1104,13 @@ def evaluate_symbol_task(task_tuple):
             break
 
         decision_price = float(closes[t])
-        if not np.isfinite(decision_price) or decision_price <= 0.0:
+        if not np.isfinite(decision_price) or decision_price <= 0.0 or decision_price < min_entry_price:
             continue
 
         candidates = signals_by_bar[t]
-        best_cand, skipped_count = select_best_candidate_at_bar(candidates, decision_price, capital)
+        best_cand, skipped_count = select_best_candidate_at_bar(
+            candidates, decision_price, capital, enable_drift_barriers=enable_drift_barriers
+        )
         if best_cand is None:
             if skipped_count > 0:
                 skipped_low_delta += 1
@@ -1262,13 +1314,19 @@ def evaluate_symbol_task(task_tuple):
 
 
 def extract_latest_ensemble_signal_task(task_tuple):
-    if len(task_tuple) == 3:
+    if len(task_tuple) == 4:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers = task_tuple
+    elif len(task_tuple) == 3:
         symbol, symbol_entries, transform_mode = task_tuple
+        enable_drift_barriers = True
     else:
         symbol, symbol_entries = task_tuple
         transform_mode = "continuous"
+        enable_drift_barriers = True
     base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
-    return extract_today_signal_from_loaded(symbol, base_df, signals_by_bar)
+    return extract_today_signal_from_loaded(
+        symbol, base_df, signals_by_bar, enable_drift_barriers=enable_drift_barriers
+    )
 
 
 def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
@@ -1359,7 +1417,14 @@ def notify_active_signals(symbol_tasks, output_file, precomputed_signals=None):
 notify_active_ensemble_signals = notify_active_signals
 
 
-def process_ensemble_trades(input_dir, output_file, notify_today=False, transform_mode="continuous"):
+def process_ensemble_trades(
+    input_dir,
+    output_file,
+    notify_today=False,
+    transform_mode="continuous",
+    drift_barriers=True,
+    min_price=DEFAULT_MIN_ENTRY_PRICE,
+):
     input_path = Path(input_dir)
     if not input_path.is_dir():
         raise NotADirectoryError(f"Input directory does not exist: {input_dir}")
@@ -1369,7 +1434,7 @@ def process_ensemble_trades(input_dir, output_file, notify_today=False, transfor
         raise FileNotFoundError(f"No ensemble CSV files found under {input_dir}")
 
     symbol_tasks = [
-        (sym, entries, transform_mode)
+        (sym, entries, transform_mode, drift_barriers, float(min_price))
         for sym, entries in sorted(symbol_map.items(), key=lambda item: item[0])
     ]
     print(
@@ -1449,6 +1514,17 @@ def parse_args():
             "or 'binary' (legacy mode including raw baseline)."
         ),
     )
+    parser.add_argument(
+        "--no-drift-barriers",
+        action="store_true",
+        help="Disable GBM expected-return drift shift exp(clip(mu * W, -0.20, +0.20)) on TP/SL barriers.",
+    )
+    parser.add_argument(
+        "--min-price",
+        type=float,
+        default=DEFAULT_MIN_ENTRY_PRICE,
+        help="Minimum causal decision close price in USD to enter a trade (default: 10.0; pass 0 to disable).",
+    )
     return parser.parse_args()
 
 
@@ -1459,4 +1535,6 @@ if __name__ == "__main__":
         output_file=args.output_file,
         notify_today=args.notify_today,
         transform_mode=args.transform_mode,
+        drift_barriers=not args.no_drift_barriers,
+        min_price=args.min_price,
     )

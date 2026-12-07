@@ -27,10 +27,13 @@ REVERSAL_MAX_OVERSHOOT_SL_RATIO = 0.50
 REVERSAL_SL_CUSHION_FRAC = 0.50
 REVERSAL_PULLBACK_LIMIT_FRAC = 0.35
 
-# Continuous Integral-Transform Gate Constants (aligned with toolchain/trading.py)
+# Continuous Integral-Transform Gate & Drift Barrier Constants (aligned with toolchain/trading.py)
 CONTINUOUS_STRICT_R2 = 0.95
 CONTINUOUS_MAX_COEFF_DRIFT = 6.0
 CONTINUOUS_MIN_PRED_Z = -0.50
+DRIFT_BARRIER_MAX_LOG = 0.20
+MIN_RR_RATIO = 0.65
+MIN_TP_PCT = 0.04
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -293,6 +296,7 @@ def evaluate_symbol_task(task_args):
     weyl_arr = pd.to_numeric(df['weyl_bias'], errors='coerce').values if 'weyl_bias' in df.columns else None
     spec_arr = pd.to_numeric(df['spectral_centroid'], errors='coerce').values if 'spectral_centroid' in df.columns else None
     drift_arr = pd.to_numeric(df['coeff_drift'], errors='coerce').values if 'coeff_drift' in df.columns else None
+    mu_arr = pd.to_numeric(df['μ'], errors='coerce').values if 'μ' in df.columns else None
 
     for t in range(n_bars):
         sig = signals[t]
@@ -300,8 +304,29 @@ def evaluate_symbol_task(task_args):
             continue
 
         sig_dir = int(sig)
+        w_t = int(windows[t]) if pd.notna(windows[t]) and windows[t] > 0 else 0
+        raw_xmin_t = float(x_mins[t]) if pd.notna(x_mins[t]) else np.nan
+        raw_xmax_t = float(x_maxs[t]) if pd.notna(x_maxs[t]) else np.nan
+        sig_close = float(close_arr[t]) if np.isfinite(close_arr[t]) else np.nan
+
+        # Apply GBM expected-return drift shift exp(clip(mu * W, -0.20, +0.20)) matching trading.py
+        mu_t = float(mu_arr[t]) if (mu_arr is not None and np.isfinite(mu_arr[t])) else 0.0
+        if w_t > 0 and np.isfinite(mu_t) and np.isfinite(raw_xmin_t) and np.isfinite(raw_xmax_t):
+            drift_shift = float(np.exp(np.clip(mu_t * w_t, -DRIFT_BARRIER_MAX_LOG, DRIFT_BARRIER_MAX_LOG)))
+            raw_xmin_t *= drift_shift
+            raw_xmax_t *= drift_shift
+
+        # Enforce same post-shift barrier validity (channel brackets close, R/R >= 0.65, TP >= 4%)
+        if np.isfinite(sig_close) and sig_close > 0.0 and np.isfinite(raw_xmin_t) and np.isfinite(raw_xmax_t):
+            tp_t = raw_xmax_t if sig_dir == 1 else raw_xmin_t
+            sl_t = raw_xmin_t if sig_dir == 1 else raw_xmax_t
+            tp_d = sig_dir * (tp_t - sig_close)
+            sl_d = sig_dir * (sig_close - sl_t)
+            if tp_d <= 0.0 or sl_d <= 0.0 or (tp_d / sl_d) < MIN_RR_RATIO or (tp_d / sig_close) < MIN_TP_PCT:
+                continue
+
         latest_sig_idx = t
-        latest_w = int(windows[t]) if pd.notna(windows[t]) and windows[t] > 0 else 0
+        latest_w = w_t
         latest_timestamp = str(df.at[t, 'timestamp'])
         latest_direction = sig_dir
 
@@ -315,8 +340,6 @@ def evaluate_symbol_task(task_args):
         else:
             latest_reason = "REVERSAL" if (sig_dir * v_t < 0.0 and sig_dir * a_t > 0.0) else "CONTINUATION"
 
-        raw_xmin_t = float(x_mins[t]) if pd.notna(x_mins[t]) else np.nan
-        raw_xmax_t = float(x_maxs[t]) if pd.notna(x_maxs[t]) else np.nan
         latest_x_min = round(raw_xmin_t, 4) if np.isfinite(raw_xmin_t) else np.nan
         latest_x_max = round(raw_xmax_t, 4) if np.isfinite(raw_xmax_t) else np.nan
         latest_p = round(float(p_arr[t]), 4) if (p_arr is not None and np.isfinite(p_arr[t])) else np.nan
@@ -326,7 +349,6 @@ def evaluate_symbol_task(task_args):
         latest_spec_centroid = round(float(spec_arr[t]), 4) if (spec_arr is not None and np.isfinite(spec_arr[t])) else np.nan
         latest_coeff_drift = round(float(drift_arr[t]), 4) if (drift_arr is not None and np.isfinite(drift_arr[t])) else np.nan
 
-        sig_close = float(close_arr[t]) if np.isfinite(close_arr[t]) else np.nan
         raw_sl_t = raw_xmin_t if sig_dir == 1 else raw_xmax_t
         tau_star = 0.0
         overshoot_c = 0.0
@@ -366,8 +388,8 @@ def evaluate_symbol_task(task_args):
         if pd.isna(w) or w <= 0:
             continue
 
-        target_high = x_maxs[t]
-        target_low = x_mins[t]
+        target_high = raw_xmax_t
+        target_low = raw_xmin_t
         if pd.isna(target_high) or pd.isna(target_low):
             continue
 
@@ -407,19 +429,22 @@ def evaluate_symbol_task(task_args):
                     sl_whipsaw_to_tp += 1
                     break
 
-    # Determine if the latest signal is still valid/tradable within active cushioned bounds
+    # Determine if the latest signal is still unexpired AND current close lies strictly inside active bounds
     is_tradable = False
     latest_close_val = round(float(close_arr[-1]), 4) if n_bars > 0 and np.isfinite(close_arr[-1]) else np.nan
-    if latest_sig_idx is not None and pd.notna(latest_direction) and pd.notna(latest_x_min) and pd.notna(latest_x_max):
-        ref_close = (
-            float(close_arr[-1])
-            if latest_sig_idx + latest_w >= n_bars - 1
-            else float(close_arr[latest_sig_idx])
-        )
-        if pd.notna(ref_close):
+    if (
+        latest_sig_idx is not None
+        and latest_w > 0
+        and pd.notna(latest_direction)
+        and pd.notna(latest_x_min)
+        and pd.notna(latest_x_max)
+        and (latest_sig_idx + latest_w >= n_bars - 1)
+    ):
+        cur_close = float(close_arr[-1])
+        if np.isfinite(cur_close):
             low_bound = min(latest_x_min, latest_sl_cushioned) if np.isfinite(latest_sl_cushioned) else latest_x_min
             high_bound = max(latest_x_max, latest_sl_cushioned) if np.isfinite(latest_sl_cushioned) else latest_x_max
-            is_tradable = (low_bound < ref_close < high_bound)
+            is_tradable = (low_bound < cur_close < high_bound)
 
     symbol_display = f"{symbol} ✅" if is_tradable else f"{symbol} 💀"
     whipsaw_pct = round((sl_whipsaw_to_tp / sl_count) * 100.0, 2) if sl_count > 0 else 0.0

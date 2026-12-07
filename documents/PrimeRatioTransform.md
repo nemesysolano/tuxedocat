@@ -59,9 +59,9 @@ For $β_M \neq 0$, the kernel $K_{(M, y)}(t, x)$ of the **Prime Ratio Transform*
 
 $$K_{(M, y)}(t, x) = \frac{1}{\sqrt{2 π i β_M}}\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i\left(\frac{y^T M y}{y^T y} - 1\right) x\right)$$
 
-For $f \in L^1(ℝ) \cap L^2(ℝ)$ and $t \in ℝ$, the **Prime Ratio Transform** $\mathcal{P}_{(M, y)}[f](t)$ is defined across both branches as:
+For $f \in L^1(ℝ) \cap L^2(ℝ)$ and $t \in ℝ$, the **Prime Ratio Transform** $℘_{(M, y)}[f](t)$ is defined across both branches as:
 
-$$\mathcal{P}_{(M, y)}[f](t) = \begin{cases}
+$$℘_{(M, y)}[f](t) = \begin{cases}
 \dfrac{1}{\sqrt{2 π i β_M}} \displaystyle\int_ℝ f(x)\,\exp\!\left(\frac{i}{2 β_M}\left[α_M x^2 - 2 x t + δ_M t^2\right] + i ξ_{(M, y)} x\right) dx & \text{if } β_M \neq 0, \\[12pt]
 \dfrac{1}{\sqrt{α_M}}\,\exp\!\left(\dfrac{i γ_M t^2}{2 α_M} + \dfrac{i ξ_{(M, y)} t}{α_M}\right) f\!\left(\dfrac{t}{α_M}\right) & \text{if } β_M = 0.
 \end{cases}$$
@@ -80,22 +80,22 @@ $$\iota_y(L) = \operatorname{diag}\!\left(\begin{pmatrix} a_L & b_L \\ c_L & d_L
 
 Then $\det(\iota_y(L)) = 1$, $\widehat{L}(\iota_y(L)) = L$, and $ξ_{(\iota_y(L), y)} = 0$ to full 53-bit IEEE-754 precision, yielding:
 
-$$\mathcal{P}_{(\iota_y(L), y)}[f](t) \equiv \mathcal{L}_L[f](t) \qquad \forall\, L \in SL(2, ℝ),\; \forall\, f \in L^1(ℝ) \cap L^2(ℝ),\; \forall\, t \in ℝ$$
+$$℘_{(\iota_y(L), y)}[f](t) \equiv \mathcal{L}_L[f](t) \qquad \forall\, L \in SL(2, ℝ),\; \forall\, f \in L^1(ℝ) \cap L^2(ℝ),\; \forall\, t \in ℝ$$
 
-Conversely, whenever $y^T M y \neq y^T y$ ($ξ_{(M, y)} \neq 0$) and $β_M \neq 0$, $\big|\mathcal{P}_{(M, y)}[\mathcal{N}(0, σ^2)](t)\big|$ attains its unique global maximum at $t_* = β_M ξ_{(M, y)} \neq 0$, whereas every homogeneous LCT peaks at $t = 0$, proving $\text{LCT} \subsetneq \text{PRT}$.
+Conversely, whenever $y^T M y \neq y^T y$ ($ξ_{(M, y)} \neq 0$) and $β_M \neq 0$, $\big|℘_{(M, y)}[\mathcal{N}(0, σ^2)](t)\big|$ attains its unique global maximum at $t_* = β_M ξ_{(M, y)} \neq 0$, whereas every homogeneous LCT peaks at $t = 0$, proving $\text{LCT} \subsetneq \text{PRT}$.
 
 ---
 
 ## Operational Properties and Closed-Form Integrals ##
 
-Because $\mathcal{P}_{(M, y)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i ξ_{(M, y)} (\cdot)} f\right](t)$ shares the exact Extended Metaplectic operator structure of [MatrixProductTransform.md](MatrixProductTransform.md) with $ξ_M$ replaced by $ξ_{(M, y)} = \frac{y^T M y}{y^T y} - 1$:
+Because $℘_{(M, y)}[f](t) = \mathcal{L}_{\widehat{L}(M)}\!\left[e^{i ξ_{(M, y)} (\cdot)} f\right](t)$ shares the exact Extended Metaplectic operator structure of [MatrixProductTransform.md](MatrixProductTransform.md) with $ξ_M$ replaced by $ξ_{(M, y)} = \frac{y^T M y}{y^T y} - 1$:
 
-- **Unitarity & Inversion:** $\langle \mathcal{P}_{(M, y)}[f], \mathcal{P}_{(M, y)}[g] \rangle_{L^2} = \langle f, g \rangle_{L^2}$ and $\mathcal{P}_{(M, y)}^{-1} = \mathcal{P}_{(M, y)}^*$.
+- **Unitarity & Inversion:** $\langle ℘_{(M, y)}[f], ℘_{(M, y)}[g] \rangle_{L^2} = \langle f, g \rangle_{L^2}$ and $℘_{(M, y)}^{-1} = ℘_{(M, y)}^*$.
 - **Spatial Differentiation & Coordinate Multiplication:**
 
-  $$\mathcal{P}_{(M, y)}[f'(x)](t) = \left(α_M \frac{∂}{∂t} - i γ_M t - i ξ_{(M, y)}\right) \mathcal{P}_{(M, y)}[f](t), \qquad \mathcal{P}_{(M, y)}[x f(x)](t) = \left(i β_M \frac{∂}{∂t} + δ_M t\right) \mathcal{P}_{(M, y)}[f](t)$$
+  $$℘_{(M, y)}[f'(x)](t) = \left(α_M \frac{∂}{∂t} - i γ_M t - i ξ_{(M, y)}\right) ℘_{(M, y)}[f](t), \qquad ℘_{(M, y)}[x f(x)](t) = \left(i β_M \frac{∂}{∂t} + δ_M t\right) ℘_{(M, y)}[f](t)$$
 
-- **Convolution Theorem:** $\mathcal{P}_{(M, y)}[f *_M g](t) = e^{-\frac{i δ_M t^2}{2 β_M}}\,\mathcal{P}_{(M, y)}[f](t)\,\mathcal{P}_{(M, y)}[g](t)$.
+- **Convolution Theorem:** $℘_{(M, y)}[f *_M g](t) = e^{-\frac{i δ_M t^2}{2 β_M}}\,℘_{(M, y)}[f](t)\,℘_{(M, y)}[g](t)$.
 - **Gaussian & Hyperbolic NIG Densities:** Evaluates $\mathcal{N}(μ, σ^2)$ in exact $O(1)$ closed form at $t_{\text{eff}} = t - β_M ξ_{(M, y)}$, and evaluates NIG ($λ = -\frac{1}{2}$) via the $O(1)$ closed form when $α_M = 0$ or 16-pair symmetric Gauss-Hermite subordinator quadrature when $α_M \neq 0$.
 
 ---
@@ -117,10 +117,10 @@ All transforms are evaluated in units of the shared slow-window standard deviati
 $$
 \begin{cases}
 \begin{aligned}
-    α_0 \mathcal{P}_{(M_0, y)}[f_0](x_0) + α_1 \mathcal{P}_{(M_1, y)}[f_1](x_1) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{n-1}](x_{n-1}) &= \mathcal{F}[f_{n-1}](x_n) \\
-    α_0 \mathcal{P}_{(M_0, y)}[f_n](x_n) + α_1 \mathcal{P}_{(M_1, y)}[f_{n + 1}](x_{n + 1}) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{2n - 1}](x_{2n - 1}) &= \mathcal{F}[f_{2n - 1}](x_{2n}) \\
+    α_0 ℘_{(M_0, y)}[f_0](x_0) + α_1 ℘_{(M_1, y)}[f_1](x_1) + \cdots + α_{n-1} ℘_{(M_{n-1}, y)}[f_{n-1}](x_{n-1}) &= ℱ[f_{n-1}](x_n) \\
+    α_0 ℘_{(M_0, y)}[f_n](x_n) + α_1 ℘_{(M_1, y)}[f_{n + 1}](x_{n + 1}) + \cdots + α_{n-1} ℘_{(M_{n-1}, y)}[f_{2n - 1}](x_{2n - 1}) &= ℱ[f_{2n - 1}](x_{2n}) \\
     \cdots \\
-    α_0 \mathcal{P}_{(M_0, y)}[f_{(m_{\text{rows}}-1)n}](x_{(m_{\text{rows}}-1)n}) + \cdots + α_{n-1} \mathcal{P}_{(M_{n-1}, y)}[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n - 1}) &= \mathcal{F}[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n}) \\
+    α_0 ℘_{(M_0, y)}[f_{(m_{\text{rows}}-1)n}](x_{(m_{\text{rows}}-1)n}) + \cdots + α_{n-1} ℘_{(M_{n-1}, y)}[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n - 1}) &= ℱ[f_{m_{\text{rows}} n - 1}](x_{m_{\text{rows}} n}) \\
 \end{aligned}
 \end{cases}
 $$
@@ -129,7 +129,7 @@ Solving $X \boldsymbol{α} \approx \mathbf{y}$ via column-pivoted Householder QR
 
 - **Strict Binary Coherence Mask:** When $R^2 > 0.95$, directional output at bar $m_{\text{rows}} n + 1$ is gated by the tail probability $p = \int_{-\infty}^{x_{m_{\text{rows}} n}} f_{m_{\text{rows}} n - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$; evaluated via closed-form $\Phi$ for Gaussian and Bessel-free 16-pair Gauss-Hermite subordinator quadrature for NIG). Bars in warmup or with $R^2 \le 0.95$ are strictly masked to `IDLE`.
 - **Continuous Transform State (Emitted on Every Solved Bar):** Every solved bar also exports $(p,\; R^2,\; \hat{r}_{t+1},\; \bar{\xi},\; \bar{\nu},\; d_{\boldsymbol{\alpha}})$:
-  1. **Forward Fourier Return Forecast ($\hat{r}_{t+1}$, `predicted_return`):** Synthesizes $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j \mathcal{P}_{(M_j, y)}[f_{m_{\text{rows}}n - n + 1 + j}](x_{m_{\text{rows}}n - n + 1 + j})$ and analytically inverts $\mathcal{F}[f_{m_{\text{rows}}n}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$.
+  1. **Forward Fourier Return Forecast ($\hat{r}_{t+1}$, `predicted_return`):** Synthesizes $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j ℘_{(M_j, y)}[f_{m_{\text{rows}}n - n + 1 + j}](x_{m_{\text{rows}}n - n + 1 + j})$ and analytically inverts $ℱ[f_{m_{\text{rows}}n}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$.
   2. **Energy-Weighted Twin-Prime Weyl Bias ($\bar{\xi}$, `weyl_bias`):** $\bar{\xi} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 \xi_{(M_j, y)}}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ (causally centered per symbol in downstream trading engines to remove the dictionary's static baseline offset).
   3. **Canonical Spectral Centroid ($\bar{\nu}$, `spectral_centroid`):** $\bar{\nu} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 |\nu_j|}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ measuring active passband frequency scale.
   4. **Structural-Break Drift ($d_{\boldsymbol{\alpha}}$, `coeff_drift`):** Per-symbol relative norm change $\frac{\|\boldsymbol{\alpha}_t - \boldsymbol{\alpha}_{t-1}\|_2}{\|\boldsymbol{\alpha}_{t-1}\|_2}$.

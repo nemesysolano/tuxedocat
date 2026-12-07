@@ -50,6 +50,7 @@ DEFAULT_MAX_POSITION_PCT = 0.05  # Max 5% of capital per trade
 DEFAULT_MIN_R2 = 0.50            # Minimum mean QR coherence R^2 in continuous transform mode
 DEFAULT_MAX_COEFF_DRIFT = 6.0    # Maximum structural-break coefficient drift in continuous mode
 DEFAULT_MIN_PRED_Z = -0.50       # Veto trades when forward Fourier synthesis opposes direction by > 0.5 sigma
+DEFAULT_MIN_PRICE = 10.0         # Causal minimum decision close price ($) to exclude penny/micro-cap drag
 
 TRANSFORM_FILTER_NAMES = (
     "gaussian-general",
@@ -870,6 +871,8 @@ def run_portfolio_backtest(
     max_coeff_drift: float = DEFAULT_MAX_COEFF_DRIFT,
     min_pred_z: float = DEFAULT_MIN_PRED_Z,
     require_binary_confirm: bool = True,
+    drift_barriers: bool = True,
+    min_price: float = DEFAULT_MIN_PRICE,
 ):
     all_dates_set = set()
     date_to_signals = defaultdict(list)
@@ -966,7 +969,7 @@ def run_portfolio_backtest(
             sdata = symbols_dict[sym]
             direction = sig_info["direction"]
             dec_price = sdata["closes"][t]
-            if not np.isfinite(dec_price) or dec_price <= 0.0:
+            if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
                 continue
 
             x_min_val = sig_info["x_min"]
@@ -1006,7 +1009,16 @@ def run_portfolio_backtest(
                 weyl_term = 1.0 + 0.10 * math.tanh(direction * weyl_c)
                 tstate_mult = (0.5 + 0.5 * r_sq) * stability_mult * pred_term * cdf_term * weyl_term
 
-            tp_price, sl_price = compute_barriers(direction, dec_price, x_min_val, x_max_val, delta)
+            tp_price, sl_price = compute_barriers(
+                direction,
+                dec_price,
+                x_min_val,
+                x_max_val,
+                delta,
+                mu=mu,
+                window_size=window_size,
+                apply_drift_shift=drift_barriers,
+            )
             if tp_price is None or sl_price is None:
                 continue
 
@@ -1244,6 +1256,8 @@ def parse_args():
     parser.add_argument("--max-coeff-drift", type=float, default=DEFAULT_MAX_COEFF_DRIFT, help="Max coefficient drift in continuous mode (default: 6.0).")
     parser.add_argument("--min-pred-z", type=float, default=DEFAULT_MIN_PRED_Z, help="Minimum aligned forward Fourier z-score in continuous mode (default: -0.50).")
     parser.add_argument("--no-require-binary-confirm", dest="require_binary_confirm", action="store_false", default=True, help="Allow continuous-mode trades even when 0 transforms pass the strict R^2>0.95 & tail-p gate.")
+    parser.add_argument("--no-drift-barriers", dest="drift_barriers", action="store_false", default=True, help="Disable GBM expected-return drift shift exp(clip(mu * W, -0.20, +0.20)) on TP/SL barriers.")
+    parser.add_argument("--min-price", type=float, default=DEFAULT_MIN_PRICE, help="Minimum causal decision close price in USD to enter a trade (default: 10.0; pass 0 to disable).")
     parser.add_argument("--max-position-pct", type=float, default=DEFAULT_MAX_POSITION_PCT, help="Max fraction of capital per trade (default: 0.05 = 5%%).")
     parser.add_argument("--max-concurrent", type=int, default=20, help="Max concurrent open positions (default: 20).")
     parser.add_argument("--leverage-cap", type=float, default=1.0, help="Max total portfolio notional / capital (default: 1.0).")
@@ -1344,6 +1358,8 @@ def main():
         max_coeff_drift=args.max_coeff_drift,
         min_pred_z=args.min_pred_z,
         require_binary_confirm=args.require_binary_confirm,
+        drift_barriers=args.drift_barriers,
+        min_price=args.min_price,
     )
 
     print("\n" + "=" * 115)

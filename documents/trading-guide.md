@@ -219,6 +219,7 @@ Rather than reducing the 6 integral-transform filters (`*-general`, `*-matrix-pr
 3. **Causally Centered Weyl Phase-Space Asymmetry (`weyl_bias`)**: Subtracts each symbol's strictly causal running mean of `weyl_bias` (using prior bars `< t`) before directional scoring so the static negative baseline of MPT/PRT dictionaries never biases rankings toward `SHORT` over `LONG`.
 4. **Gaussian-vs-Hyperbolic Tail Contrast (`tail_risk_index`) & Spectral Regime (`spectral_centroid`)**: Computes cross-family fat-tail divergence $\max(0, \overline{R^2_{\text{hyp}} - R^2_{\text{gauss}}}) + 0.5\,\overline{|p_{\text{hyp}} - p_{\text{gauss}}|}$ to gently throttle risk/leverage and widen the `REVERSAL` stop-loss cushion (`beta_sl_eff`) during fat-tail dominance or choppy high-frequency spectra ($\bar{\nu} > 1.60$).
 5. **Multi-Transform Consensus + Continuous Edge Ranking**: Ranks competing same-day candidates primarily by multi-transform strict confirmation count (`binary_confirmations`), breaking ties and selecting top setups using the continuous transform-state edge score.
+6. **GBM Expected-Return Barrier Shift (`exp(clip(μ · W, ±0.20))`)**: Before applying `REVERSAL` kinematic cushioning, shifts both raw `TP` and `SL` multiplicatively by the bounded Geometric Brownian Motion drift factor $\exp(\operatorname{clip}(\mu \cdot W,\; -0.20,\; +0.20))$ (applied identically across `trading.py`, `ensemble.py`, `portfolio-backtest.py`, and `signal-accuracy.py`; disable with `--no-drift-barriers`). This advances barriers with trend-aligned drift while automatically filtering out extreme counter-trend falling-knife setups whose shifted `TP` compresses below `4%` or `R/R < 0.65`, cutting max drawdown by more than half across both single-symbol and portfolio backtests.
 
 ### Usage ###
 
@@ -252,9 +253,10 @@ toolchain/ensemble results/ensemble documents/ensemble.csv --notify-today
   - `--generate-input` (first flag on `toolchain/trade` or `toolchain/ensemble`): Rebuilds `bin/tuxedocat` and regenerates all `3 × 7 = 21` `(generator, filter)` CSV directories under `results/ensemble/` before running the simulation.
   - `--transform-mode {continuous,binary,binary-strict}` (default: `continuous`): Selects full continuous transform-state mode (excluding raw `baseline`), strict binary mask across the 6 transform filters only, or legacy binary mode (including `baseline`).
   - `--notify-today`: Prints actionable signals generated on today's session bar $t$ **only for tickers with positive `Hist Ret (%)` (`> 0`)**, ready for execution at next open ($t + 1$), including `Reason`, `Entry Plan`, `TP ($)`, `SL ($)`, continuous transform diagnostics (`R^2`, `PredRet (%)`, `Weyl`, `Nu`, `Drift`), and historical performance (`Hist Win (%)`, `Hist PF`, `Hist DD (%)`, `Hist Ret (%)`).
+  - `--no-drift-barriers`: Disables the GBM expected-return drift shift $\exp(\operatorname{clip}(\mu \cdot W, -0.20, +0.20))$ on `TP`/`SL` barriers for ablation testing.
   - `trading.py`-only flags: `--strict-open-rr` (aborts entries at `open[t + 1]` if an overnight gap compresses open `R/R < 0.65` or remaining `TP < 3.0%`), `--no-adaptive-profiles`, `--no-conviction-sizing`, `--no-mid-probe`.
 - **`toolchain/portfolio-backtest.py`**:
-  - `--transform-mode {continuous,binary}` (default: `continuous`), `--filter-mode {all,intersection,...}` (for `binary` mode), `--min-r2` (default `0.50`), `--max-coeff-drift` (default `6.0`), `--min-pred-z` (default `-0.50`), `--no-require-binary-confirm`, `--apply-fees`, `--refresh-cache`.
+  - `--transform-mode {continuous,binary}` (default: `continuous`), `--filter-mode {all,intersection,...}` (for `binary` mode), `--min-r2` (default `0.50`), `--max-coeff-drift` (default `6.0`), `--min-pred-z` (default `-0.50`), `--no-require-binary-confirm`, `--no-drift-barriers`, `--apply-fees`, `--refresh-cache`.
 
 ### 409-Symbol Universe Benchmark Summary ###
 
@@ -265,13 +267,16 @@ Benchmarked across all 409 symbols after fixing the `R^2 <= 0.95` / warmup pass-
 | `trading.py` — Old pass-through (buggy `R^2 <= 0.95`) | 409 symbols sum | `-$50,484.24` | `-1.23%` mean | 14,182 | `33.30%` | `1.010` | `18.57%` mean |
 | `trading.py` — Fixed `binary` (with `baseline`) | 409 symbols sum | `-$40,403.60` | `-0.99%` mean | 13,952 | `33.37%` | `1.019` | `13.95%` mean |
 | `trading.py` — Fixed `binary-strict` (6 transforms) | 409 symbols sum | `+$18,242.47` | `+0.45%` mean | 9,965 | `33.86%` | `1.105` | `9.81%` mean |
-| **`trading.py` — Continuous (gated + centered, `2026-12-04`)** | **409 symbols sum** | **`+$25,640.95`** | **`+0.63%` mean** | **8,838** | **`34.30%`** | **`1.135`** | **`8.96%` mean** |
+| `trading.py` — Continuous (no drift shift, `2026-12-04`) | 409 symbols sum | `+$25,640.95` | `+0.63%` mean | 8,838 | `34.30%` | `1.135` | `8.96%` mean |
+| **`trading.py` — Continuous + GBM drift (`B3`, default)** | **409 symbols sum** | **`+$18,045.67`** | **`+0.44%` mean (`-0.34%` med)** | **3,133** | **`40.03%`** | **`1.458`** | **`3.92%` mean** |
 | `ensemble.py` — Legacy `binary` (`99%` `baseline`) | 409 symbols sum | `-$55,903.03` | `-1.37%` mean | 14,327 | `32.96%` | `1.010` | `15.67%` mean |
-| **`ensemble.py` — Continuous (gated + centered, `2026-12-04`)** | **409 symbols sum** | **`+$22,659.67`** | **`+0.55%` mean** | **8,931** | **`33.93%`** | **`1.134`** | **`9.17%` mean** |
+| `ensemble.py` — Continuous (no drift shift, `2026-12-04`) | 409 symbols sum | `+$22,659.67` | `+0.55%` mean | 8,931 | `33.93%` | `1.134` | `9.17%` mean |
+| **`ensemble.py` — Continuous + GBM drift (`B3`, default)** | **409 symbols sum** | **`+$19,534.05`** | **`+0.48%` mean (`-0.35%` med)** | **3,218** | **`38.58%`** | **`1.916`** | **`4.00%` mean** |
 | `portfolio-backtest.py` — Binary (`intersection`) | `$10k` portfolio | `$10,293.81` | `+2.94%` | 2,584 | `33.17%` | `1.01` | `20.82%` |
 | `portfolio-backtest.py` — Binary (`all` 6 strict) | `$10k` portfolio | `$11,074.85` | `+10.75%` | 3,481 | `33.01%` | `1.02` | `32.92%` |
 | `portfolio-backtest.py` — Continuous (unconstrained `R^2 >= 0.50`) | `$10k` portfolio | `$9,147.61` | `-8.52%` | 4,180 | `32.34%` | `0.98` | `36.50%` |
-| **`portfolio-backtest.py` — Continuous (gated + centered)** | **`$10k` portfolio** | **`$13,706.57`** | **`+37.07%`** | **3,428** | **`34.04%`** | **`1.07`** | **`21.87%`** |
+| `portfolio-backtest.py` — Continuous (no drift shift) | `$10k` portfolio | `$13,706.57` | `+37.07%` | 3,428 | `34.04%` | `1.07` | `21.87%` |
+| **`portfolio-backtest.py` — Continuous + GBM drift (`B3`, default)** | **`$10k` portfolio** | **`$13,026.86`** | **`+30.27%`** | **1,744** | **`31.82%`** | **`1.15`** | **`10.26%`** |
 
 ---
 

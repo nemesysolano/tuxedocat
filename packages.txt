@@ -9,3 +9,4 @@ mplfinance
 plotly
 pyodbc
 alpaca-py
+psutil

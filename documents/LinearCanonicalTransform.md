@@ -91,18 +91,18 @@ $$H_M(t) = e^{-\frac{i d t^2}{2 b}} F_M(t) G_M(t) \qquad \Longleftrightarrow \qq
 
 ## General Fractional Packet ##
 
-Consider a sequence of $n$ distinct unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(2, ℝ)$ ($\det(M_j) = a_j d_j - b_j c_j = 1$) sampled from a well-conditioned Iwasawa $KAN$ dictionary ($M_j = K(θ_j) A(s_j) N(τ_j)$ with $b_j > 0$), where $ℒ_{M_j}[f_k](x_k)$ denotes the Linear Canonical Transform associated with $M_j$ and $\mathcal{F}[f_{k-1}](x_k)$ denotes the classical Fourier transform.
+Consider a sequence of $n$ distinct unimodular matrices $\{M_0, \ldots, M_{n-1}\} \subset SL(2, ℝ)$ ($\det(M_j) = a_j d_j - b_j c_j = 1$) sampled from a well-conditioned Iwasawa $KAN$ dictionary ($M_j = K(θ_j) A(s_j) N(τ_j)$ with $b_j > 0$), where $ℒ_{M_j}[f_k](x_k)$ denotes the Linear Canonical Transform associated with $M_j$ and $ℱ[f_{k-1}](x_k)$ denotes the classical Fourier transform.
 
 As in the [Augmented Fractional Packet](FractionalIntegralTransforms.md), all transforms are evaluated in units of a shared slow-window scale $s > 0$ (the standard deviation of the trailing $N_s = 360$ log returns), replacing $f_k$ by the rescaled density $f_k^{(s)}(u) = s\,f_k(s u)$ and $x_k$ by $x_k / s$. For $m > n$ (specifically $n = 7$ columns and $m = n + 1 = 8$ rows), the **General Fractional Packet** assembles the overdetermined $m \times n$ stride-$n$ block system in the complex coefficients $α_0, \ldots, α_{n-1} \in ℂ$:
 
 $$
 \begin{cases}
 \begin{aligned}
-    α_0 ℒ_{M_0}[f_0](x_0) + α_1 ℒ_{M_1}[f_1](x_1) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{n-1}](x_{n-1}) &= \mathcal{F}[f_{n-1}](x_n) \\
-    α_0 ℒ_{M_0}[f_n](x_n) + α_1 ℒ_{M_1}[f_{n + 1}](x_{n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{2n - 1}](x_{2n - 1}) &= \mathcal{F}[f_{2n - 1}](x_{2n}) \\
-    α_0 ℒ_{M_0}[f_{2n}](x_{2n}) + α_1 ℒ_{M_1}[f_{2n + 1}](x_{2n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{3n - 1}](x_{3n - 1}) &= \mathcal{F}[f_{3n - 1}](x_{3n}) \\
+    α_0 ℒ_{M_0}[f_0](x_0) + α_1 ℒ_{M_1}[f_1](x_1) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{n-1}](x_{n-1}) &= ℱ[f_{n-1}](x_n) \\
+    α_0 ℒ_{M_0}[f_n](x_n) + α_1 ℒ_{M_1}[f_{n + 1}](x_{n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{2n - 1}](x_{2n - 1}) &= ℱ[f_{2n - 1}](x_{2n}) \\
+    α_0 ℒ_{M_0}[f_{2n}](x_{2n}) + α_1 ℒ_{M_1}[f_{2n + 1}](x_{2n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{3n - 1}](x_{3n - 1}) &= ℱ[f_{3n - 1}](x_{3n}) \\
     \cdots \\
-    α_0 ℒ_{M_0}[f_{(m-1)n}](x_{(m-1)n}) + α_1 ℒ_{M_1}[f_{(m-1)n + 1}](x_{(m-1)n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{mn - 1}](x_{mn - 1}) &= \mathcal{F}[f_{mn - 1}](x_{mn}) \\
+    α_0 ℒ_{M_0}[f_{(m-1)n}](x_{(m-1)n}) + α_1 ℒ_{M_1}[f_{(m-1)n + 1}](x_{(m-1)n + 1}) + \cdots + α_{n-1} ℒ_{M_{n-1}}[f_{mn - 1}](x_{mn - 1}) &= ℱ[f_{mn - 1}](x_{mn}) \\
 \end{aligned}
 \end{cases}
 $$
@@ -111,13 +111,13 @@ When this system admits a least-squares solution achieving $R^2 > τ$ (with $τ 
 
 #### Inference and Continuous Transform State at $mn + 1$ ####
 
-Let $X \in ℂ^{m \times n}$ denote the system matrix with entries $X_{r, j} = ℒ_{M_j}[f_{rn + j}](x_{rn + j})$ and $\mathbf{y} \in ℂ^m$ denote the right-hand side vector with entries $y_r = \mathcal{F}[f_{(r+1)n - 1}](x_{(r+1)n})$ for $r \in \{0, \ldots, m - 1\}$. Solving $X \boldsymbol{α} \approx \mathbf{y}$ via column-pivoted Householder QR decomposition yields $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$ and the coefficient of determination:
+Let $X \in ℂ^{m \times n}$ denote the system matrix with entries $X_{r, j} = ℒ_{M_j}[f_{rn + j}](x_{rn + j})$ and $\mathbf{y} \in ℂ^m$ denote the right-hand side vector with entries $y_r = ℱ[f_{(r+1)n - 1}](x_{(r+1)n})$ for $r \in \{0, \ldots, m - 1\}$. Solving $X \boldsymbol{α} \approx \mathbf{y}$ via column-pivoted Householder QR decomposition yields $\boldsymbol{α} = (α_0, \ldots, α_{n-1})^T \in ℂ^n$ and the coefficient of determination:
 
 $$R^2 = 1 - \frac{\Vert X\boldsymbol{α} - \mathbf{y} \Vert_2^2}{\Vert \mathbf{y} - \bar{y}\mathbf{1} \Vert_2^2}$$
 
 - **Strict Binary Coherence Mask:** When $R^2 > 0.95$, the sequence of densities up to $f_{mn - 1}$ is validated as phase-coherent across the $SL(2, ℝ)$ rotation, dilation, and chirp-shear operators $\{M_0, \ldots, M_{n-1}\}$, and binary directional output is gated by the tail probability $p = \int_{-\infty}^{x_{mn}} f_{mn - 1}(ξ)\,dξ$ ($p > 0.95 \implies \text{LONG}$, $p < 0.05 \implies \text{SHORT}$, otherwise $\text{IDLE}$). Bars in warmup or with $R^2 \le 0.95$ are strictly masked to `IDLE` (never passed through unfiltered).
 - **Continuous Transform State (Emitted on Every Solved Bar):** Regardless of whether the binary mask passes, every solved bar emits the full continuous diagnostic tuple $(p,\; R^2,\; \hat{r}_{t+1},\; \bar{\xi},\; \bar{\nu},\; d_{\boldsymbol{\alpha}})$ for downstream regime adaptation and ranking:
-  - **Forward Fourier Return Synthesis ($\hat{r}_{t+1}$, `predicted_return`):** Evaluates the one-step-ahead linear combination $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j ℒ_{M_j}[f_{mn - n + 1 + j}](x_{mn - n + 1 + j})$ and analytically inverts $\mathcal{F}[f_{mn}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$ back to a raw log-return forecast (rescaled by $s$, decaying smoothly to $0$ when the synthesized phase/modulus is incoherent).
+  - **Forward Fourier Return Synthesis ($\hat{r}_{t+1}$, `predicted_return`):** Evaluates the one-step-ahead linear combination $\hat{y}_{\text{fwd}} = \sum_{j=0}^{n-1} \alpha_j ℒ_{M_j}[f_{mn - n + 1 + j}](x_{mn - n + 1 + j})$ and analytically inverts $ℱ[f_{mn}](\hat{x}_{t+1}) \approx \hat{y}_{\text{fwd}}$ back to a raw log-return forecast (rescaled by $s$, decaying smoothly to $0$ when the synthesized phase/modulus is incoherent).
   - **Weyl Phase-Space Bias ($\bar{\xi}$, `weyl_bias`):** Identically $0$ for the homogeneous LCT (non-zero in [MatrixProductTransform.md](MatrixProductTransform.md) and [PrimeRatioTransform.md](PrimeRatioTransform.md)).
   - **Canonical Spectral Centroid ($\bar{\nu}$, `spectral_centroid`):** Energy-weighted mean canonical frequency $\bar{\nu} = \frac{\sum_{j=0}^{n-1} |\alpha_j|^2 |\omega_j|}{\sum_{j=0}^{n-1} |\alpha_j|^2}$ distinguishing smooth macro regimes from choppy high-frequency microstructure.
   - **Structural-Break Coefficient Drift ($d_{\boldsymbol{\alpha}}$, `coeff_drift`):** Per-symbol relative norm change $\frac{\|\boldsymbol{\alpha}_t - \boldsymbol{\alpha}_{t-1}\|_2}{\|\boldsymbol{\alpha}_{t-1}\|_2}$ detecting sudden basis instability.
@@ -128,7 +128,7 @@ When each $f_k$ is a Gaussian density $\mathcal{N}(μ_k, σ_k^2)$ with variance 
 
 $$ℒ_{M_j}[f_k](x_k) = \frac{c_{M_j}}{\sqrt{1 - i \frac{a_j}{b_j} v_k}} \exp\!\left( -\frac{v_k (a_j μ_k - x_k)^2}{2\left(b_j^2 + a_j^2 v_k^2\right)} + i \left[ \frac{a_j μ_k^2 - 2 μ_k x_k + d_j x_k^2}{2 b_j} - \frac{a_j v_k^2 (a_j μ_k - x_k)^2}{2 b_j \left(b_j^2 + a_j^2 v_k^2\right)} \right] \right)$$
 
-where $c_{M_j} = \frac{1}{\sqrt{2π i b_j}} = \frac{1 - i \operatorname{sgn}(b_j)}{2\sqrt{π |b_j|}}$, and the right-hand side target is $\mathcal{F}[f_{t-1}](x_t) = \frac{1}{\sqrt{2π}} \exp\!\left(i μ_{t-1} x_t - \frac{1}{2} σ_{t-1}^2 x_t^2\right)$.
+where $c_{M_j} = \frac{1}{\sqrt{2π i b_j}} = \frac{1 - i \operatorname{sgn}(b_j)}{2\sqrt{π |b_j|}}$, and the right-hand side target is $ℱ[f_{t-1}](x_t) = \frac{1}{\sqrt{2π}} \exp\!\left(i μ_{t-1} x_t - \frac{1}{2} σ_{t-1}^2 x_t^2\right)$.
 
 ### Hyperbolic General Fractional Packet ###
 
@@ -136,9 +136,9 @@ When each $f_{h,k}$ is the Generalized Hyperbolic Normal Inverse Gaussian ($λ =
 
 $$ℒ_{M_j}[f_{h,k}](x_k) = \int_{-\infty}^{\infty} ℒ_{M_j}\!\left[\mathcal{N}\!\left(μ_k + β_k v(z),\; v(z)\right)\right](x_k) \left(1 + \frac{z}{\sqrt{z^2 + 4 σ_k γ_k}}\right) \frac{e^{-z^2 / 2}}{\sqrt{2π}}\,dz$$
 
-evaluated via 16 symmetric Gauss-Hermite node pairs $v(\pm z)$, while each RHS entry $y_r = \mathcal{F}[f_{h, (r+1)n - 1}](x_{(r+1)n})$ uses the exact closed-form NIG Fourier transform:
+evaluated via 16 symmetric Gauss-Hermite node pairs $v(\pm z)$, while each RHS entry $y_r = ℱ[f_{h, (r+1)n - 1}](x_{(r+1)n})$ uses the exact closed-form NIG Fourier transform:
 
-$$\mathcal{F}[f_{h,t-1}](x_t) = \frac{1}{\sqrt{2π}} \exp\!\left( i μ_{t-1} x_t + σ_{t-1} \left( \sqrt{α_{t-1}^2 - β_{t-1}^2} - \sqrt{α_{t-1}^2 - (β_{t-1} + i x_t)^2} \right) \right)$$
+$$ℱ[f_{h,t-1}](x_t) = \frac{1}{\sqrt{2π}} \exp\!\left( i μ_{t-1} x_t + σ_{t-1} \left( \sqrt{α_{t-1}^2 - β_{t-1}^2} - \sqrt{α_{t-1}^2 - (β_{t-1} + i x_t)^2} \right) \right)$$
 
 Similarly, the tail probability $p = \int_{-\infty}^{x_{mn}} f_{h, mn - 1}(\xi)\,d\xi$ is computed via the same **Bessel-free 16-pair Gauss-Hermite subordinator quadrature** over conditional Gaussian CDFs $\Phi\!\left(\frac{x_{mn} - (\mu + \beta v(z))}{\sqrt{v(z)}}\right)$, integrating the full $(-\infty, x_{mn}]$ support without Bessel evaluations or finite lower-bound truncation error.
 

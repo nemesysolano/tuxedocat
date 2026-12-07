@@ -66,6 +66,7 @@ SEC_FEE_RATE = 0.0000206              # SEC fee on sell side
 FINRA_TAF_RATE = 0.0                  # FINRA TAF rate (equities capped at $8.30)
 FINRA_CAT_RATE = 0.000003             # FINRA CAT rate per executed share
 ALPACA_MIN_MARGINABLE_PRICE = 5.0     # Under $5.00 leverage capped at 1x
+DEFAULT_MIN_ENTRY_PRICE = 10.0        # Causal minimum decision close price ($) to filter penny/micro-cap drag
 SPLIT_DISCONTINUITY_MAX_RATIO = 4.0   # > 300% jump/drop split filter
 MIN_RR_RATIO = 0.65                   # Sec 3 Rule 3: Minimum effective reward-to-risk ratio
 MIN_TP_PCT = 0.04                     # Sec 3 Rule 3: >= 4.0% TP target floor at signal bar
@@ -105,13 +106,14 @@ PROVEN_CONVICTION_PF = 1.25                 # Sec 2: Profit Factor >= 1.25 prove
 HIGH_CONVICTION_RISK_MULT = 1.20            # Risk multiplier on high-conviction symbols (PF >= 1.50, N >= 12)
 PROVEN_CONVICTION_RISK_MULT = 1.10          # Risk multiplier on proven-edge symbols (PF >= 1.25, N >= 8)
 
-# Continuous Integral-Transform State Constants
+# Continuous Integral-Transform State & Expected-Return Barrier Constants
 CONTINUOUS_MIN_R2 = 0.50                    # Minimum QR coherence R^2 to accept a continuous transform candidate
 CONTINUOUS_MAX_COEFF_DRIFT = 6.0            # Abort candidate during extreme structural break (||d_alpha|| / ||alpha||)
 CONTINUOUS_MIN_PRED_Z = -0.50               # Veto trade when forward Fourier synthesis strongly opposes direction (< -0.5 sigma)
 CONTINUOUS_TAIL_RISK_SL_SCALE = 0.25        # Extra SL cushion fraction scaled by Gaussian-vs-Hyperbolic tail contrast
 CONTINUOUS_HIGH_FREQ_NU = 1.60              # Spectral centroid threshold for high-frequency choppy microstructure
 CONTINUOUS_LOW_FREQ_NU = 1.00               # Spectral centroid threshold for smooth macro trend regime
+DRIFT_BARRIER_MAX_LOG = 0.20                # Max +/-20% GBM expected-return log-shift exp(clip(mu * W, -0.20, 0.20))
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -261,10 +263,21 @@ def compute_alpaca_fees_and_costs(
     }
 
 
-def compute_barriers(direction: int, last_close: float, x_min: float, x_max: float, delta: float):
+def compute_barriers(
+    direction: int,
+    last_close: float,
+    x_min: float,
+    x_max: float,
+    delta: float,
+    mu: float = 0.0,
+    window_size: int = 0,
+    apply_drift_shift: bool = True,
+):
     """
     Long entry:  take_profit = x_max, raw stop_loss = x_min
     Short entry: take_profit = x_min, raw stop_loss = x_max
+    When apply_drift_shift is True and window_size > 0, shifts both barriers by the
+    bounded Geometric Brownian Motion expected-return factor exp(clip(mu * W, -0.20, +0.20)).
     """
     if (
         not np.isfinite(last_close) or last_close <= 0.0
@@ -280,6 +293,13 @@ def compute_barriers(direction: int, last_close: float, x_min: float, x_max: flo
     else:
         tp_price = x_min
         sl_price = x_max
+
+    if apply_drift_shift and np.isfinite(mu) and int(window_size) > 0:
+        drift_shift = math.exp(
+            float(np.clip(float(mu) * int(window_size), -DRIFT_BARRIER_MAX_LOG, DRIFT_BARRIER_MAX_LOG))
+        )
+        tp_price *= drift_shift
+        sl_price *= drift_shift
 
     if not np.isfinite(tp_price) or tp_price <= 0.0 or not np.isfinite(sl_price) or sl_price <= 0.0:
         return None, None
@@ -807,6 +827,7 @@ def select_best_candidate_at_bar(
     probe_profile: dict = None,
     stream_stats: dict = None,
     risk_mult: float = 1.0,
+    enable_drift_barriers: bool = True,
 ):
     """
     Evaluate all candidate signals at bar t under the trading-guide.md playbook:
@@ -852,7 +873,16 @@ def select_best_candidate_at_bar(
         r_sq = cand["r_sq"]
         window_size = cand["window_size"]
 
-        tp_price, sl_raw = compute_barriers(direction, last_close, x_min_val, x_max_val, delta)
+        tp_price, sl_raw = compute_barriers(
+            direction,
+            last_close,
+            x_min_val,
+            x_max_val,
+            delta,
+            mu=mu,
+            window_size=window_size,
+            apply_drift_shift=enable_drift_barriers,
+        )
         if tp_price is None or sl_raw is None:
             skipped += 1
             continue
@@ -1238,6 +1268,8 @@ def extract_today_signal_from_loaded(
     risk_mult: float = 1.0,
     pending_mid_probes: list = None,
     enable_mid_probe: bool = True,
+    enable_drift_barriers: bool = True,
+    min_price: float = DEFAULT_MIN_ENTRY_PRICE,
 ):
     if base_df is None or base_df.empty or not signals_by_bar:
         return None
@@ -1262,6 +1294,8 @@ def extract_today_signal_from_loaded(
 
     t = matching_rows[-1]
     last_close = float(base_df.at[t, "close"])
+    if not np.isfinite(last_close) or last_close < min_price:
+        return None
     timestamp = str(base_df.at[t, "timestamp"])
 
     best_cand = None
@@ -1273,6 +1307,7 @@ def extract_today_signal_from_loaded(
             probe_profile=probe_profile,
             stream_stats=stream_stats,
             risk_mult=risk_mult,
+            enable_drift_barriers=enable_drift_barriers,
         )
     elif enable_mid_probe and pending_mid_probes:
         best_cand, _ = evaluate_mid_probe_candidate(
@@ -1296,6 +1331,8 @@ def evaluate_symbol_task(task_tuple):
     enable_conviction_sizing = sim_opts.get("conviction_sizing", True)
     enable_mid_probe = sim_opts.get("mid_probe", True)
     enable_open_rr_guard = sim_opts.get("open_rr_guard", False)
+    enable_drift_barriers = sim_opts.get("drift_barriers", True)
+    min_entry_price = float(sim_opts.get("min_price", DEFAULT_MIN_ENTRY_PRICE))
     transform_mode = sim_opts.get("transform_mode", "continuous")
 
     base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
@@ -1389,7 +1426,12 @@ def evaluate_symbol_task(task_tuple):
                         hist_sl_total, hist_sl_whipsaw, hist_win_maes, enable_adaptive_profiles
                     )
                     _, _, rev_busy = select_best_candidate_at_bar(
-                        signals_by_bar[t], dp_busy, capital, probe_profile=prof_busy, stream_stats=stream_stats
+                        signals_by_bar[t],
+                        dp_busy,
+                        capital,
+                        probe_profile=prof_busy,
+                        stream_stats=stream_stats,
+                        enable_drift_barriers=enable_drift_barriers,
                     )
                     if rev_busy is not None and (t + rev_busy["pb_ttl"]) > active_until_idx:
                         pending_mid_probes.append({
@@ -1402,7 +1444,7 @@ def evaluate_symbol_task(task_tuple):
             continue
 
         decision_price = float(closes[t])
-        if not np.isfinite(decision_price) or decision_price <= 0.0:
+        if not np.isfinite(decision_price) or decision_price <= 0.0 or decision_price < min_entry_price:
             t += 1
             continue
 
@@ -1422,6 +1464,7 @@ def evaluate_symbol_task(task_tuple):
                 probe_profile=probe_profile,
                 stream_stats=stream_stats,
                 risk_mult=risk_mult,
+                enable_drift_barriers=enable_drift_barriers,
             )
             if best_cand is None:
                 if skipped_count > 0:
@@ -1718,6 +1761,8 @@ def evaluate_symbol_task(task_tuple):
         risk_mult=final_risk_mult,
         pending_mid_probes=pending_mid_probes,
         enable_mid_probe=enable_mid_probe,
+        enable_drift_barriers=enable_drift_barriers,
+        min_price=min_entry_price,
     )
 
     if evaluations == 0:
@@ -1867,6 +1912,8 @@ def process_trading_simulation(
     conviction_sizing=True,
     mid_probe=True,
     open_rr_guard=False,
+    drift_barriers=True,
+    min_price=DEFAULT_MIN_ENTRY_PRICE,
     transform_mode="continuous",
 ):
     input_path = Path(input_dir)
@@ -1882,6 +1929,8 @@ def process_trading_simulation(
         "conviction_sizing": conviction_sizing,
         "mid_probe": mid_probe,
         "open_rr_guard": open_rr_guard,
+        "drift_barriers": drift_barriers,
+        "min_price": float(min_price),
         "transform_mode": transform_mode,
     }
 
@@ -1989,6 +2038,17 @@ def parse_args():
         help="Disable 1-2 bar mid-probe delayed REVERSAL pullback entries.",
     )
     parser.add_argument(
+        "--no-drift-barriers",
+        action="store_true",
+        help="Disable GBM expected-return drift shift exp(clip(mu * W, -0.20, +0.20)) on TP/SL barriers.",
+    )
+    parser.add_argument(
+        "--min-price",
+        type=float,
+        default=DEFAULT_MIN_ENTRY_PRICE,
+        help="Minimum causal decision close price in USD to enter a trade (default: 10.0; pass 0 to disable).",
+    )
+    parser.add_argument(
         "--transform-mode",
         choices=("continuous", "binary", "binary-strict"),
         default="continuous",
@@ -2012,5 +2072,7 @@ if __name__ == "__main__":
         conviction_sizing=not args.no_conviction_sizing,
         mid_probe=not args.no_mid_probe,
         open_rr_guard=args.strict_open_rr,
+        drift_barriers=not args.no_drift_barriers,
+        min_price=args.min_price,
         transform_mode=args.transform_mode,
     )
