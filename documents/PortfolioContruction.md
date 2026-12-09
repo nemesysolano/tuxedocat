@@ -309,12 +309,12 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache
 | `--risk-pct` | `0.01` | L4 | Base stop-loss equity risk per trade (`1%` default; `2%` recommended with `H-PDE-PRT` gate) |
 | `--target-vol` / `--vol-m-eff` | `0.12` / `15` | L4 | Volatility-parity sizing target (`--no-vol-target` disables) |
 | `--max-net-exposure` | `0.50` | L5 | Cap on `|GrossLong - GrossShort| / equity` (`0` disables) |
-| `--short-regime` | `all` | L5 | Macro gate for `SHORT` entries: `all`, `bear-sma200`, or `bear-sma50` (`Mkt < SMA50 & ret20 < 0`) |
+| `--short-regime` | `bear-sma50` | L5 | Macro gate for `SHORT` entries: `bear-sma50` (default: `Mkt < SMA50 & ret20 < 0`), `bear-sma200`, or `all` |
 | `--sector-csv` | `None` | L5 | Optional `symbol,sector` CSV for `--max-sector-gross` (`0.25`) and `--max-sector-net` (`0.15`) |
 | `--corr-threshold` / `--max-corr-cluster` | `0.65` / `4` | L5 | Causal 60-day signed correlation cluster cap (`--no-corr-throttle` disables) |
 | `--no-regime-overlay` | `False` | L5 | Disables macro 20-day vol throttle and `SMA_200` bear-tape gate |
 | `--dd-tier1` / `--dd-tier2` | `8.0` / `12.0` | L5 | MTM drawdown circuit-breaker thresholds in `%` (`--no-dd-breaker` disables) |
-| `--direction-mode` | `both` | L6 | `both` (long & short) or `long-only` |
+| `--direction-mode` | `both` | L6 | `both` (default, paired with `bear-sma50` short gate) or `long-only` |
 | `--timeout` | `None` | L6 | Optional time-stop horizon (`w`, `2w`, `3w`, `4w`; keep `None` to preserve right-tail winners) |
 | `--reentry-cooldown` | `5` | L6 | Trading-day cooldown after an `SL` exit in the same direction |
 | `--apply-fees` / `--no-fees` | `True` | L6 | Includes full Alpaca brokerage fees and `5 bps` per-leg slippage |

@@ -23,7 +23,7 @@ PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER = "gaussian-pde-prime-ratio"
 PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER = "hyperbolic-pde-prime-ratio"
 PLAY_BASELINE_FILTER = "baseline"
 
-INITIAL_CAPITAL = 10000.0
+INITIAL_CAPITAL = 15000.0
 
 # Kinematic & 3-Stage REVERSAL Probe Constants (aligned with toolchain/trading.py)
 KINEMATIC_FILTER_BARS = 60

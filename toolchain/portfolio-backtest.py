@@ -97,7 +97,8 @@ DEFAULT_CORR_WINDOW = 60              # Layer 5: Trailing 60-day causal correlat
 DEFAULT_CORR_THRESHOLD = 0.65         # Layer 5: Same-direction correlation cluster threshold
 DEFAULT_MAX_CORR_CLUSTER = 4          # Layer 5: Max open positions correlated >= threshold
 DEFAULT_ENABLE_REGIME_OVERLAY = False # Layer 5: Off by default (A/B proved vol throttling hurts dislocation alpha)
-DEFAULT_DIRECTION_MODE = "long-only"  # Layer 6: A/B optimal direction (use --direction-mode both --short-regime bear-sma50)
+DEFAULT_DIRECTION_MODE = "both"       # Layer 6: Long + bear-regime gated shorts (7/9 = 77.8% positive active years)
+DEFAULT_SHORT_REGIME = "bear-sma50"   # Layer 5: Allow SHORT entries only when Mkt < SMA50 & trailing 20d return < 0
 DEFAULT_REQUIRE_FILTER = PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER  # Layer 3: A/B optimal confirmation filter (pass 'any' to disable)
 DEFAULT_DD_TIER1_PCT = 8.0            # Layer 5: DD >= 8% halves risk & caps concurrent to 12
 DEFAULT_DD_TIER2_PCT = 12.0           # Layer 5: DD >= 12% throttles risk to 0.25x & requires PDE/High-Conviction
@@ -1393,7 +1394,7 @@ def run_portfolio_backtest(
     direction_mode: str = DEFAULT_DIRECTION_MODE,
     reason_mode: str = "all",
     require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
-    short_regime: str = "all",
+    short_regime: str = DEFAULT_SHORT_REGIME,
     directional_layer2: bool = False,
     allow_cold_start: bool = True,
     slippage_bps: float = SLIPPAGE_BPS,
@@ -2159,7 +2160,7 @@ def parse_args():
     parser.add_argument("--no-corr-throttle", dest="enable_corr_throttle", action="store_false", default=True, help="Disable Layer 5 causal correlation cluster throttling.")
     parser.add_argument("--enable-regime-overlay", dest="enable_regime_overlay", action="store_true", default=DEFAULT_ENABLE_REGIME_OVERLAY, help="Enable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default: disabled).")
     parser.add_argument("--no-regime-overlay", dest="enable_regime_overlay", action="store_false", help="Disable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default).")
-    parser.add_argument("--short-regime", choices=("all", "bear-sma200", "bear-sma50"), default="all", help="Macro regime gate for SHORT entries: 'all' (default), 'bear-sma200' (Mkt < SMA200), or 'bear-sma50' (Mkt < SMA50 & ret20 < 0).")
+    parser.add_argument("--short-regime", choices=("all", "bear-sma200", "bear-sma50"), default=DEFAULT_SHORT_REGIME, help="Macro regime gate for SHORT entries: 'bear-sma50' (default, Mkt < SMA50 & ret20 < 0), 'bear-sma200' (Mkt < SMA200), or 'all'.")
     parser.add_argument("--no-dd-breaker", dest="enable_dd_breaker", action="store_false", default=True, help="Disable Layer 5 8%%/12%% drawdown circuit breaker.")
     parser.add_argument("--dd-tier1", type=float, default=DEFAULT_DD_TIER1_PCT, help="Layer 5 Tier-1 drawdown threshold %% (default: 8.0).")
     parser.add_argument("--dd-tier2", type=float, default=DEFAULT_DD_TIER2_PCT, help="Layer 5 Tier-2 drawdown threshold %% (default: 12.0).")
@@ -2167,7 +2168,7 @@ def parse_args():
     # Layer 6: Execution, Costs & Output
     parser.add_argument("--reentry-cooldown", type=int, default=DEFAULT_REENTRY_COOLDOWN, help="Layer 6 trading-day cooldown after SL in same direction (default: 5; 0 disables).")
     parser.add_argument("--no-reversal-kinematics", dest="enable_reversal_kinematics", action="store_false", default=True, help="Disable Stage 1 REVERSAL inflection gate and Stage 2 kinematic SL cushion.")
-    parser.add_argument("--direction-mode", choices=("both", "long-only"), default=DEFAULT_DIRECTION_MODE, help="Allowed trade directions: 'long-only' (default, A/B optimal) or 'both'.")
+    parser.add_argument("--direction-mode", choices=("both", "long-only"), default=DEFAULT_DIRECTION_MODE, help="Allowed trade directions: 'both' (default, paired with bear-sma50 short gate) or 'long-only'.")
     parser.add_argument("--compound", action="store_true", default=True, help="Compound sizing capital on MTM equity (default: True).")
     parser.add_argument("--no-compound", dest="compound", action="store_false", help="Fixed initial capital sizing.")
     parser.add_argument("--apply-fees", action="store_true", default=True, help="Subtract Alpaca fees and slippage (default: True).")
@@ -2313,7 +2314,7 @@ def emit_today_orders(
     direction_mode: str = DEFAULT_DIRECTION_MODE,
     reason_mode: str = "all",
     require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
-    short_regime: str = "all",
+    short_regime: str = DEFAULT_SHORT_REGIME,
     directional_layer2: bool = False,
     allow_cold_start: bool = True,
 ) -> list:
