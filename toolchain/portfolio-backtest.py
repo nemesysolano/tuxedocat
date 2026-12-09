@@ -53,18 +53,24 @@ DEFAULT_MIN_PRED_Z = -0.50       # Veto trades when forward Fourier synthesis op
 DEFAULT_MIN_PRICE = 10.0         # Causal minimum decision close price ($) to exclude penny/micro-cap drag
 
 TRANSFORM_FILTER_NAMES = (
-    "gaussian-general",
+    # "gaussian-general",
     "hyperbolic-general",
-    "gaussian-matrix-product",
-    "hyperbolic-matrix-product",
-    "gaussian-prime-ratio",
+    # "gaussian-matrix-product",
+    # "hyperbolic-matrix-product",
+    # "gaussian-prime-ratio",
     "hyperbolic-prime-ratio",
+    # "gaussian-pde-matrix-product",
+    "hyperbolic-pde-matrix-product",
+    # "gaussian-pde-prime-ratio",
+    "hyperbolic-pde-prime-ratio",
 )
 
 TRANSFORM_FAMILY_PAIRS = (
-    ("gaussian-general", "hyperbolic-general"),
-    ("gaussian-matrix-product", "hyperbolic-matrix-product"),
-    ("gaussian-prime-ratio", "hyperbolic-prime-ratio"),
+    # ("gaussian-general", "hyperbolic-general"),
+    # ("gaussian-matrix-product", "hyperbolic-matrix-product"),
+    # ("gaussian-prime-ratio", "hyperbolic-prime-ratio"),
+    # ("gaussian-pde-matrix-product", "hyperbolic-pde-matrix-product"),
+    # ("gaussian-pde-prime-ratio", "hyperbolic-pde-prime-ratio"),
 )
 
 FILTER_SET_A = (
@@ -84,7 +90,7 @@ def fast_discover_symbol_files(
     """Fast directory scan using os.listdir to avoid per-file stat() overhead on external volumes."""
     symbol_map = defaultdict(list)
     if transform_mode == "continuous":
-        active_filters = FILTER_NAMES  # needs baseline + all 6 transform filters
+        active_filters = FILTER_NAMES  # needs baseline + all 10 transform filters
     elif filter_mode == "all":
         active_filters = TRANSFORM_FILTER_NAMES
     elif filter_mode == "intersection":
@@ -515,7 +521,7 @@ def load_symbol_continuous_transform_task(task_tuple):
     """
     Loads base OHLC + raw generator signals from 'baseline' and joins the full continuous
     transform state (p, r_squared, predicted_return, weyl_bias, spectral_centroid, coeff_drift)
-    from all 6 transform filters (*-general, *-matrix-product, *-prime-ratio) on every active bar.
+    from all 10 transform filters (*-general, *-matrix-product, *-prime-ratio, *-pde-matrix-product, *-pde-prime-ratio) on every active bar.
     """
     sym, symbol_entries = task_tuple
     if not symbol_entries:
@@ -633,7 +639,7 @@ def load_symbol_continuous_transform_task(task_tuple):
     if timestamps is None or not gen_active:
         return None
 
-    # Parse continuous transform diagnostics from the 6 transform filters on active bars
+    # Parse continuous transform diagnostics from all transform filters on active bars
     tstate_by_gen_bar = defaultdict(dict)  # (gen_name, t_idx) -> {fil_name: tuple}
     for gen_name, target_bars in bars_by_gen.items():
         fil_map = by_gen[gen_name]
@@ -1244,13 +1250,13 @@ def parse_args():
     parser.add_argument(
         "--filter-mode",
         default="all",
-        help="Filter mode (used in binary mode): 'all' (all 6 transform filters), 'intersection' (All A & All B), or a single filter like 'hyperbolic-general'.",
+        help="Filter mode (used in binary mode): 'all' (all 10 transform filters), 'intersection' (All A & All B), or a single filter like 'hyperbolic-general'.",
     )
     parser.add_argument(
         "--transform-mode",
         choices=("continuous", "binary"),
         default="continuous",
-        help="Transform consumption mode: 'continuous' (full continuous transform state across all 6 filters) or 'binary' (strict binary mask). Default: continuous.",
+        help="Transform consumption mode: 'continuous' (full continuous transform state across all 10 transform filters) or 'binary' (strict binary mask). Default: continuous.",
     )
     parser.add_argument("--min-r2", type=float, default=DEFAULT_MIN_R2, help="Minimum mean R^2 in continuous mode (default: 0.50).")
     parser.add_argument("--max-coeff-drift", type=float, default=DEFAULT_MAX_COEFF_DRIFT, help="Max coefficient drift in continuous mode (default: 6.0).")
@@ -1288,11 +1294,11 @@ def main():
 
     ensemble_path = Path(args.ensemble_dir)
     if args.transform_mode == "continuous":
-        cache_tag = "continuous_all6"
+        cache_tag = f"continuous_all{len(TRANSFORM_FILTER_NAMES)}"
     elif args.filter_mode == "intersection":
         cache_tag = "binary_intersect_" + "_".join(list(FILTER_SET_A) + list(FILTER_SET_B))
     elif args.filter_mode == "all":
-        cache_tag = "binary_all_" + "_".join(TRANSFORM_FILTER_NAMES)
+        cache_tag = f"binary_all{len(TRANSFORM_FILTER_NAMES)}"
     else:
         cache_tag = f"binary_{args.filter_mode}"
     cache_file = ensemble_path / f".signal_sum_cache_{cache_tag}.pkl"

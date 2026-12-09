@@ -2,18 +2,20 @@ import pandas as pd
 import pyodbc
 import datetime
 import os
+import re
 import sys
 import argparse
 from multiprocessing import Pool
 import subprocess
 import psutil
 import numpy as np
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
-OUT_OF_DATE_SYMBOLS="""
+OUT_OF_DATE_SYMBOLS = """
 SELECT 
     S.SYMBOL, 
     MAX(
@@ -26,6 +28,30 @@ LEFT JOIN QUOTE Q ON S.SYMBOL = Q.SYMBOL
 GROUP BY S.SYMBOL
 """
 
+PORTFOLIO_STOCK_WITHOUT_QUOTES = """
+SELECT DISTINCT
+    CAST(PS.SYMBOL AS VARCHAR(20)) AS SYMBOL,
+    CAST(DATEADD(YEAR, -10, CAST(GETDATE() AS DATE)) AS DATETIME) AS LAST_TIMESTAMP
+FROM PORTFOLIO_STOCK PS
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM QUOTE Q
+    WHERE Q.SYMBOL = CAST(PS.SYMBOL AS VARCHAR(20))
+)
+ORDER BY SYMBOL
+"""
+
+QUOTE_COLUMNS = [
+    "SYMBOL",
+    "TIMESTAMP",
+    "OPEN_PRICE",
+    "HIGH_PRICE",
+    "LOW_PRICE",
+    "CLOSE_PRICE",
+    "VOLUME",
+]
+
+
 def get_mac_p_cores():
     try:
         output = subprocess.check_output(["sysctl", "-n", "hw.perflevel0.physicalcpu"])
@@ -33,20 +59,23 @@ def get_mac_p_cores():
     except Exception:
         return None
 
+
 def get_gen_p_cores():
     freqs = psutil.cpu_freq(percpu=True)
     if not freqs:
         return psutil.cpu_count(logical=False)
-    
+
     max_freq = max(f.max for f in freqs)
     # Count logical cores running at the highest max frequency tier
     p_logical = sum(1 for f in freqs if f.max == max_freq)
     return p_logical
 
+
 def get_p_cores():
     if sys.platform == "darwin":
-        return get_mac_p_cores()
-    return get_gen_p_cores()
+        return get_mac_p_cores() or os.cpu_count() or 1
+    return get_gen_p_cores() or os.cpu_count() or 1
+
 
 def get_last_record_dates(dsn):
     connection = pyodbc.connect(dsn)
@@ -61,51 +90,117 @@ def get_last_record_dates(dsn):
         return data_frame
     finally:
         cursor.close()
-        connection.close()        
+        connection.close()
 
-def download_chunk(arguments):
-    (chunk, dsn, api_key, secret_key) = arguments
+
+def get_portfolio_symbols_without_quotes(dsn):
+    """Return distinct symbols in PORTFOLIO_STOCK that currently have no QUOTE records."""
     connection = pyodbc.connect(dsn)
     cursor = connection.cursor()
-    client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
 
-    try:    
-        start_date = chunk["LAST_TIMESTAMP"].min() + pd.Timedelta(days=1)
-        start_date = pd.Timestamp(start_date).tz_localize(None).date()
-        end_date = pd.Timestamp.today().normalize().tz_localize(None).date()        
-        symbols = chunk["SYMBOL"].tolist()
-        request_params = StockBarsRequest(
-            symbol_or_symbols=symbols,
-            timeframe=TimeFrame.Day,
-            start=start_date,
-            end=end_date,
-            adjustment=Adjustment.RAW,
-            feed=DataFeed.SIP,
+    try:
+        print("before get_portfolio_symbols_without_quotes->cursor.execute(PORTFOLIO_STOCK_WITHOUT_QUOTES)")
+        cursor.execute(PORTFOLIO_STOCK_WITHOUT_QUOTES)
+        print("after get_portfolio_symbols_without_quotes->cursor.execute(PORTFOLIO_STOCK_WITHOUT_QUOTES)")
+
+        rows = cursor.fetchall()
+        print("get_portfolio_symbols_without_quotes->cursor.fetchall()")
+
+        if not rows:
+            return pd.DataFrame(columns=["SYMBOL", "LAST_TIMESTAMP"])
+        return pd.DataFrame.from_records(
+            rows,
+            columns=["SYMBOL", "LAST_TIMESTAMP"],
         )
-        bars = client.get_stock_bars(request_params)
-        history = bars.df if hasattr(bars, "df") else pd.DataFrame()
-        return history
     finally:
         cursor.close()
-        connection.close()     
-    
+        connection.close()
 
 
-def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key):
-    chunks = tuple(
-        (last_record_dates.iloc[idx], dsn,  api_key, secret_key)
-        for _, idx in enumerate(
-            np.array_split(range(len(last_record_dates)), cores * 10)
-        )
+_INVALID_SYMBOL_RE = re.compile(r"invalid symbol:\s*([^\s\"',}]+)", re.IGNORECASE)
+
+
+def _fetch_bars_for_symbols(client, symbols, start_date, end_date):
+    request_params = StockBarsRequest(
+        symbol_or_symbols=symbols,
+        timeframe=TimeFrame.Day,
+        start=start_date,
+        end=end_date,
+        adjustment=Adjustment.RAW,
+        feed=DataFeed.SIP,
     )
-    pool = Pool(cores)
-    chunk_dataframes = pool.map(download_chunk, chunks)
-    merged_dataframe = pd.concat(chunk_dataframes)
+    bars = client.get_stock_bars(request_params)
+    return bars.df if hasattr(bars, "df") else pd.DataFrame()
+
+
+def download_chunk(arguments):
+    (chunk, dsn, api_key, secret_key, idx) = arguments
+    if chunk.empty:
+        return pd.DataFrame()
+
+    client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
+    start_date = chunk["LAST_TIMESTAMP"].min() + pd.Timedelta(days=1)
+    start_date = pd.Timestamp(start_date).tz_localize(None).date()
+    end_date = pd.Timestamp.today().normalize().tz_localize(None).date()
+    if start_date > end_date:
+        return pd.DataFrame()
+
+    remaining = [str(s).strip() for s in chunk["SYMBOL"].tolist() if s and str(s).strip()]
+    while remaining:
+        try:
+            history = _fetch_bars_for_symbols(client, remaining, start_date, end_date)
+            print(f"Downloaded chunk {idx}")
+            return history
+        except APIError as exc:
+            err_msg = str(exc)
+            match = _INVALID_SYMBOL_RE.search(err_msg)
+            if match:
+                bad_sym = match.group(1)
+                filtered = [s for s in remaining if s.upper() != bad_sym.upper()]
+                if len(filtered) < len(remaining):
+                    print(f"[WARN] Chunk {idx}: ignoring invalid Alpaca symbol '{bad_sym}' and continuing.")
+                    remaining = filtered
+                    continue
+
+            # Fallback: fetch remaining symbols individually so valid symbols are not lost
+            print(f"[WARN] Chunk {idx}: batch request failed ({err_msg}); retrying symbols individually.")
+            frames = []
+            for sym in remaining:
+                try:
+                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date)
+                    if df_sym is not None and not df_sym.empty:
+                        frames.append(df_sym)
+                except Exception as sym_exc:
+                    print(f"[WARN] Chunk {idx}: skipping symbol '{sym}' due to error: {sym_exc}")
+            print(f"Downloaded chunk {idx} (with individual fallback)")
+            return pd.concat(frames) if frames else pd.DataFrame()
+        except Exception as exc:
+            print(f"[WARN] Chunk {idx}: unexpected error ({exc}); retrying symbols individually.")
+            frames = []
+            for sym in remaining:
+                try:
+                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date)
+                    if df_sym is not None and not df_sym.empty:
+                        frames.append(df_sym)
+                except Exception as sym_exc:
+                    print(f"[WARN] Chunk {idx}: skipping symbol '{sym}' due to error: {sym_exc}")
+            return pd.concat(frames) if frames else pd.DataFrame()
+
+    print(f"[WARN] Chunk {idx}: no valid symbols remaining after skipping invalid entries.")
+    return pd.DataFrame()
+
+
+def _format_quote_dataframe(chunk_dataframes):
+    non_empty = [df for df in chunk_dataframes if df is not None and not df.empty]
+    if not non_empty:
+        return pd.DataFrame(columns=QUOTE_COLUMNS)
+    
+    merged_dataframe = pd.concat(non_empty)
+    print("_format_quote_dataframe->pd.concat(non_empty)")
+
     if isinstance(merged_dataframe.index, pd.MultiIndex):
         index = merged_dataframe.index
-        timestamp_values = (
-            index.get_level_values(-1).tz_localize(None).normalize()
-        )
+        timestamp_values = index.get_level_values(-1).tz_localize(None).normalize()
         merged_dataframe.index = pd.MultiIndex.from_arrays(
             [
                 *(index.get_level_values(level) for level in range(index.nlevels - 1)),
@@ -113,40 +208,61 @@ def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key):
             ],
             names=index.names,
         )
+        print("_format_quote_dataframe->pd.MultiIndex.from_arrays")
     elif isinstance(merged_dataframe.index, pd.DatetimeIndex):
+        print("_format_quote_dataframe->merged_dataframe.index.tz_localize(None).normalize()")
         merged_dataframe.index = merged_dataframe.index.tz_localize(None).normalize()
 
-    quote_columns = [
-        "SYMBOL",
-        "TIMESTAMP",
-        "OPEN_PRICE",
-        "HIGH_PRICE",
-        "LOW_PRICE",
-        "CLOSE_PRICE",
-        "VOLUME",
-    ]
     if merged_dataframe.empty:
-        quote_dataframe = pd.DataFrame(columns=quote_columns)
-    else:
-        quote_dataframe = merged_dataframe.reset_index()
-        quote_dataframe = quote_dataframe.rename(
-            columns={
-                column: str(column).strip().lower()
-                for column in quote_dataframe.columns
-            }
-        )
-        quote_dataframe = quote_dataframe.rename(
-            columns={
-                "symbol": "SYMBOL",
-                "timestamp": "TIMESTAMP",
-                "open": "OPEN_PRICE",
-                "high": "HIGH_PRICE",
-                "low": "LOW_PRICE",
-                "close": "CLOSE_PRICE",
-                "volume": "VOLUME",
-            }
-        )[quote_columns]
+        return pd.DataFrame(columns=QUOTE_COLUMNS)
 
+    quote_dataframe = merged_dataframe.reset_index()
+    quote_dataframe = quote_dataframe.rename(
+        columns={
+            column: str(column).strip().lower()
+            for column in quote_dataframe.columns
+        }
+    )
+    print("_format_quote_dataframe->quote_dataframe.rename().1")
+
+    quote_dataframe = quote_dataframe.rename(
+        columns={
+            "symbol": "SYMBOL",
+            "timestamp": "TIMESTAMP",
+            "open": "OPEN_PRICE",
+            "high": "HIGH_PRICE",
+            "low": "LOW_PRICE",
+            "close": "CLOSE_PRICE",
+            "volume": "VOLUME",
+        }
+    )[QUOTE_COLUMNS]
+    print("_format_quote_dataframe->quote_dataframe.rename().2")
+    return quote_dataframe
+
+
+def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key):
+    if symbol_dates is None or symbol_dates.empty:
+        return pd.DataFrame(columns=QUOTE_COLUMNS)
+
+    n_splits = max(1, min(len(symbol_dates), max(cores, 1) * 10))
+    non_empty_splits = [
+        idx for idx in np.array_split(range(len(symbol_dates)), n_splits) if len(idx) > 0
+    ]
+    chunks = tuple(
+        (symbol_dates.iloc[idx], dsn, api_key, secret_key, chunk_index)
+        for chunk_index, idx in enumerate(non_empty_splits)
+    )
+    if not chunks:
+        return pd.DataFrame(columns=QUOTE_COLUMNS)
+
+    with Pool(min(max(cores, 1), len(chunks))) as pool:
+        chunk_dataframes = pool.map(download_chunk, chunks)
+    return _format_quote_dataframe(chunk_dataframes)
+
+
+def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key):
+    quote_dataframe = fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key)
+    print("download->fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key)")
     output_file_path = os.path.join(output_folder, "alpaca.csv")
     quote_dataframe.to_csv(
         output_file_path,
@@ -154,57 +270,116 @@ def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key):
         date_format="%Y-%m-%d %H:%M:%S",
         lineterminator="\n",
     )
-    
+    print("download->quote_dataframe.to_csv")
+    return quote_dataframe
+
+
+def load_missing_portfolio_quotes(
+    cores,
+    dsn,
+    output_folder,
+    api_key,
+    secret_key,
+    exclude_symbols=None,
+):
+    """
+    Step 2: Unconditionally fetch quotes for every symbol in PORTFOLIO_STOCK that
+    currently has no QUOTE records and append them to `<output_folder>/alpaca.csv`
+    without writing to the database.
+    """
+    print("before load_missing_portfolio_quotes-> get_portfolio_symbols_without_quotes(dsn)")
+    missing_symbols = get_portfolio_symbols_without_quotes(dsn)
+    print(f"after load_missing_portfolio_quotes-> get_portfolio_symbols_without_quotes(dsn)->{len(missing_symbols)}")
+
+    if exclude_symbols:
+        excluded = {str(s).strip().upper() for s in exclude_symbols if s}
+        missing_symbols = missing_symbols[
+            ~missing_symbols["SYMBOL"].astype(str).str.strip().str.upper().isin(excluded)
+        ].reset_index(drop=True)
+
+    if missing_symbols.empty:
+        print("Step 2: All PORTFOLIO_STOCK symbols already have QUOTE records (or were fetched in Step 1).")
+        return 0, 0
+
+    print(
+        f"Step 2: Fetching quotes for {len(missing_symbols)} PORTFOLIO_STOCK symbol(s) "
+        f"with no QUOTE records..."
+    )
+    quote_dataframe = fetch_quotes_dataframe(cores, missing_symbols, dsn, api_key, secret_key)
+    if quote_dataframe.empty:
+        print("Step 2: Alpaca returned no bars for the missing PORTFOLIO_STOCK symbols.")
+        return 0, 0
+
+    output_file_path = os.path.join(output_folder, "alpaca.csv")
+    write_header = (not os.path.exists(output_file_path)) or (os.path.getsize(output_file_path) == 0)
+    quote_dataframe.to_csv(
+        output_file_path,
+        mode="a",
+        header=write_header,
+        index=False,
+        date_format="%Y-%m-%d %H:%M:%S",
+        lineterminator="\n",
+    )
+
+    sym_count = int(quote_dataframe["SYMBOL"].nunique())
+    row_count = len(quote_dataframe)
+    print(
+        f"Step 2: Appended {row_count:,} QUOTE record(s) across {sym_count} symbol(s) "
+        f"from PORTFOLIO_STOCK to {output_file_path}."
+    )
+    return sym_count, row_count
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Download historical quotes from Alpaca for tickers in a listing CSV and insert them into SQL Server."
+        description="Download historical quotes from Alpaca for existing SYMBOLS and missing PORTFOLIO_STOCK symbols."
     )
     parser.add_argument(
         "sqlserver_host",
         metavar="sqlserver-host",
         nargs="?",
-        default="nas",
-        help="SQL Server database host (default: nas).",
+        default=os.environ.get("ENSEMBLE_SERVER", "nas"),
+        help="SQL Server database host (default: $ENSEMBLE_SERVER or nas).",
     )
     parser.add_argument(
         "sqlserver_user",
         metavar="sqlserver-user",
         nargs="?",
-        default="sa",
-        help="SQL Server database user (default: sa).",
+        default=os.environ.get("ENSEMBLE_UID", "sa"),
+        help="SQL Server database user (default: $ENSEMBLE_UID or sa).",
     )
     parser.add_argument(
         "sqlserver_password",
         metavar="sqlserver-password",
         nargs="?",
-        default="YourStrongPass123!",
-        help="SQL Server database password (default: YourStrongPass123!).",
+        default=os.environ.get("ENSEMBLE_PWD", "YourStrongPass123!"),
+        help="SQL Server database password (default: $ENSEMBLE_PWD or built-in default).",
     )
     parser.add_argument(
         "database",
         metavar="database",
         nargs="?",
-        default="CRM",
-        help="SQL Server database name (default: CRM).",
+        default=os.environ.get("ENSEMBLE_DB", "CRM"),
+        help="SQL Server database name (default: $ENSEMBLE_DB or CRM).",
     )
     parser.add_argument(
         "--api-key",
         metavar="api_key",
         default=None,
-        help="Alpaca API key ID (defaults to APCA_API_KEY_ID / ALPACA_API_KEY env var or built-in default).",
+        help="Alpaca API key ID (defaults to ALPACA_API_KEY / APCA_API_KEY_ID env var).",
     )
-    parser.add_argument( # nfs://nas/media/rafael-solano-martinez/seagate_data/alpaca-downloads
+    parser.add_argument(  # nfs://nas/media/rafael-solano-martinez/seagate_data/alpaca-downloads
         "--secret-key",
         metavar="secret_key",
         default=None,
-        help="Alpaca API secret key (defaults to APCA_API_SECRET_KEY / ALPACA_SECRET_KEY env var or built-in default).",
+        help="Alpaca API secret key (defaults to ALPACA_API_SECRET / APCA_API_SECRET_KEY env var).",
     )
-    parser.add_argument( # nfs://nas/media/rafael-solano-martinez/seagate_data/alpaca-downloads
+    parser.add_argument(  # nfs://nas/media/rafael-solano-martinez/seagate_data/alpaca-downloads
         "--output-folder",
         metavar="output_folder",
         default="/Volumes/alpaca-downloads",
-        help="Folder wherein downloaded data will be stored.",
-    )    
+        help="Folder wherein downloaded Step 1 data will be stored.",
+    )
     return parser.parse_args()
 
 
@@ -213,12 +388,14 @@ if __name__ == "__main__":
     api_key = (
         arguments.api_key
         or os.environ.get("ALPACA_API_KEY")
+        or os.environ.get("APCA_API_KEY_ID")
     )
     secret_key = (
         arguments.secret_key
         or os.environ.get("ALPACA_API_SECRET")
+        or os.environ.get("APCA_API_SECRET_KEY")
     )
-    
+
     dsn = (
         "DRIVER={ODBC Driver 18 for SQL Server};"
         f"SERVER={arguments.sqlserver_host};"
@@ -227,8 +404,23 @@ if __name__ == "__main__":
         f"PWD={arguments.sqlserver_password};"
         "Encrypt=yes;"
         "TrustServerCertificate=yes;"
-    )    
+    )
     output_folder = arguments.output_folder
-    last_record_dates = get_last_record_dates(dsn)
     cores = get_p_cores()
+
+    # Step 1: Incremental quote refresh for existing SYMBOLS -> alpaca.csv
+    last_record_dates = get_last_record_dates(dsn)
     download(cores, last_record_dates, dsn, output_folder, api_key, secret_key)
+
+    # Step 2: Unconditionally fetch quotes for PORTFOLIO_STOCK symbols without QUOTE records and append to alpaca.csv
+    step1_symbols = last_record_dates["SYMBOL"].tolist() if not last_record_dates.empty else []
+    load_missing_portfolio_quotes(
+        cores,
+        dsn,
+        output_folder,
+        api_key,
+        secret_key,
+        exclude_symbols=step1_symbols,
+    )
+
+    

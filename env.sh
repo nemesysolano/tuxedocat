@@ -28,3 +28,5 @@ fi
 export ENSEMBLE_DSN="TUXEDOCAT"
 export ENSEMBLE_UID="sa"
 export ENSEMBLE_PWD="YourStrongPass123!"
+export ENSEMBLE_SERVER="nas"
+export ENSEMBLE_DB="CRM"

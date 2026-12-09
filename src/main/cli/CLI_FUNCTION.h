@@ -29,6 +29,10 @@ namespace cli {
     extern const string PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER;
     extern const string PLAY_GAUSSIAN_PRIME_RATIO_FILTER;
     extern const string PLAY_HYPERBOLIC_PRIME_RATIO_FILTER;
+    extern const string PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER;
+    extern const string PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER;
+    extern const string PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER;
+    extern const string PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER;
     extern const string PLAY_MERTON_JUMP; 
     extern const string PLAY_EXTREME_VALUE;
     extern const string PLAY_STUDENT_T;

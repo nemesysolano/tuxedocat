@@ -8,6 +8,7 @@
 #include "filter/GeneralFractionalPacket.h"
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
+#include "filter/PDEAndMatrixTransform.h"
 #include "filter/Baseline.h"
 
 using namespace std;
@@ -28,6 +29,10 @@ namespace cli {
     const string PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER("hyperbolic-matrix-product");
     const string PLAY_GAUSSIAN_PRIME_RATIO_FILTER("gaussian-prime-ratio");
     const string PLAY_HYPERBOLIC_PRIME_RATIO_FILTER("hyperbolic-prime-ratio");
+    const string PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER("gaussian-pde-matrix-product");
+    const string PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER("hyperbolic-pde-matrix-product");
+    const string PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER("gaussian-pde-prime-ratio");
+    const string PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER("hyperbolic-pde-prime-ratio");
 
     const set<string> generator_names({PLAY_SMALL_CAPS_STRATEGY, PLAY_ESTIMATED_STDEV_STRATEGY, PLAY_LOG_VARIANCE_STRATEGY});
     const set<string> filter_names({
@@ -37,7 +42,11 @@ namespace cli {
         PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
         PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
         PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
-        PLAY_HYPERBOLIC_PRIME_RATIO_FILTER
+        PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+        PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER,
+        PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
+        PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER,
+        PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER
     });
     
     journal_map create_journal_map(const vector<Signal> & signals, const DataFrameFeed & dataframe_feed) {
@@ -103,6 +112,14 @@ namespace cli {
             return make_unique<GaussianPrimeRatioTransform>();
         } else if (name == PLAY_HYPERBOLIC_PRIME_RATIO_FILTER) {
             return make_unique<HyperbolicPrimeRatioTransform>();
+        } else if (name == PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER) {
+            return make_unique<GaussianPDEMatrixProductTransform>();
+        } else if (name == PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER) {
+            return make_unique<HyperbolicPDEMatrixProductTransform>();
+        } else if (name == PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER) {
+            return make_unique<GaussianPDEPrimeRatioTransform>();
+        } else if (name == PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER) {
+            return make_unique<HyperbolicPDEPrimeRatioTransform>();
         }        
         return nullptr;
     }    

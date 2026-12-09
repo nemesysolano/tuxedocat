@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]:-$0}"; )" &> /dev/null && pwd 2> /dev/null; )"
+PROJECT_ROOT="$(realpath "${SCRIPT_DIR}/..")"
+PYTHON_ENV="${PROJECT_ROOT}/pydevs"
+
+if [ -x "${PYTHON_ENV}/bin/python" ]; then
+    PYTHON="${PYTHON_ENV}/bin/python"
+elif [ -x "${PYTHON_ENV}/Scripts/python.exe" ]; then
+    PYTHON="${PYTHON_ENV}/Scripts/python.exe"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON="$(command -v python)"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON="$(command -v python3)"
+else
+    echo "Error: Python is required to run select-portfolio.py." >&2
+    exit 127
+fi
+
+exec "$PYTHON" "${SCRIPT_DIR}/select-portfolio.py" "$@"

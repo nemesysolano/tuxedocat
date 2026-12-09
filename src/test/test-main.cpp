@@ -3,6 +3,7 @@
 #include "filter/GeneralFractionalPacket.h"
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
+#include "filter/PDEAndMatrixTransform.h"
 #include "stats/distributions.h"
 #include <boost/math/special_functions/bessel.hpp>
 #include <array>
@@ -309,8 +310,139 @@ int main(int argc, char* argv[]) {
     verify_filter_stream(g_prt_filter, true);
     verify_filter_stream(h_prt_filter, true);
 
-    // 9. Verify CLI factory wiring (7 active filters; *-fractional removed)
-    assert(cli::filter_names.size() == 7);
+    // 9. Verify Formulation C (PDEAndMatrixTransform):
+    //    - Unimodular chirp-free targets (MPT & PRT) with exact Weyl shifts
+    //    - Exact M-domain spatial derivative intertwining identity (chirp-free, general symplectic, and singular I_m)
+    //    - Chirp-free target return inversion (Gaussian & Hyperbolic NIG)
+    //    - End-to-end synthetic stream across General MPT-PDE & Prime Ratio PRT-PDE (Mixed Real-PDE, Full-Complex, and Compact n=7)
+    {
+        // 9a. Shifted chirp-free targets in SL(16, R) and SL(20, R)
+        const Matrix16x16 M_cf_mpt = pde_make_chirp_free_target_mpt(1.25, -0.35);
+        assert(std::abs(mpt_det(M_cf_mpt) - 1.0) < 1e-12);
+        const CanonicalSL2Block L_cf_mpt = mpt_canonical_sl2(M_cf_mpt);
+        assert(std::abs(L_cf_mpt.alpha) < 1e-14 && std::abs(L_cf_mpt.delta) < 1e-14);
+        assert(std::abs(L_cf_mpt.beta - 1.25) < 1e-13);
+        assert(std::abs(mpt_weyl_shift(M_cf_mpt) - (-0.35)) < 1e-13);
+
+        const auto g_cf_mpt = gaussian_chirp_free_target(1.25, -0.35, mpt_c_lct(1.25), test_x, test_mu, test_sigma);
+        assert(std::abs(g_cf_mpt - gaussian_mpt(M_cf_mpt, MATRIX_PRODUCT_Z, test_x, test_mu, test_sigma)) < 1e-13);
+        const auto h_cf_mpt = hyperbolic_chirp_free_target(1.25, -0.35, mpt_c_lct(1.25), test_x, test_mu, test_sigma, test_alpha, test_beta);
+        assert(std::abs(h_cf_mpt - hyperbolic_mpt(M_cf_mpt, MATRIX_PRODUCT_Z, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-13);
+
+        const Matrix20x20 M_cf_prt = pde_make_chirp_free_target_prt(0.80, 0.45);
+        assert(std::abs(prt_det(M_cf_prt) - 1.0) < 1e-12);
+        const CanonicalSL2Block L_cf_prt = prt_canonical_sl2(M_cf_prt);
+        assert(std::abs(L_cf_prt.alpha) < 1e-14 && std::abs(L_cf_prt.delta) < 1e-14);
+        assert(std::abs(L_cf_prt.beta - 0.80) < 1e-13);
+        assert(std::abs(prt_weyl_shift(M_cf_prt) - 0.45) < 1e-13);
+
+        const auto g_cf_prt = gaussian_chirp_free_target(0.80, 0.45, mpt_c_lct(0.80), test_x, test_mu, test_sigma);
+        assert(std::abs(g_cf_prt - gaussian_prt(M_cf_prt, PRIME_RATIO_Y, test_x, test_mu, test_sigma)) < 1e-13);
+        const auto h_cf_prt = hyperbolic_chirp_free_target(0.80, 0.45, mpt_c_lct(0.80), test_x, test_mu, test_sigma, test_alpha, test_beta);
+        assert(std::abs(h_cf_prt - hyperbolic_prt(M_cf_prt, PRIME_RATIO_Y, test_x, test_mu, test_sigma, test_alpha, test_beta)) < 1e-13);
+
+        // 9b. Verify exact M-domain spatial derivative intertwining identity \Lambda_0 = \alpha_0 \partial_t - i\gamma_0 t - i\xi_0
+        const double h_fd = 1e-5;
+        auto check_intertwining = [&](const CanonicalSL2Block & L_anc, double xi_anc) {
+            const auto c_anc = mpt_c_lct(L_anc.beta);
+            const auto g0 = gaussian_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x, test_mu, test_sigma);
+            const auto gp = gaussian_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x + h_fd, test_mu, test_sigma);
+            const auto gm = gaussian_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x - h_fd, test_mu, test_sigma);
+            const std::complex<double> dval_dt = (gp.val - gm.val) / (2.0 * h_fd);
+            const std::complex<double> ddx_dt  = (gp.dx  - gm.dx)  / (2.0 * h_fd);
+            const std::complex<double> op_mul(0.0, -(L_anc.gamma * test_x + xi_anc));
+            const std::complex<double> g_dx_ref  = L_anc.alpha * dval_dt + op_mul * g0.val;
+            const std::complex<double> g_dxx_ref = L_anc.alpha * ddx_dt  + op_mul * g0.dx;
+            assert(std::abs(g0.dx - g_dx_ref) < 1e-7);
+            assert(std::abs(g0.dxx - g_dxx_ref) < 1e-6);
+
+            const auto h0 = hyperbolic_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x, test_mu, test_sigma, test_alpha, test_beta);
+            const auto hp = hyperbolic_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x + h_fd, test_mu, test_sigma, test_alpha, test_beta);
+            const auto hm = hyperbolic_m_transform_and_derivs(L_anc, xi_anc, c_anc, test_x - h_fd, test_mu, test_sigma, test_alpha, test_beta);
+            const std::complex<double> hdval_dt = (hp.val - hm.val) / (2.0 * h_fd);
+            const std::complex<double> hddx_dt  = (hp.dx  - hm.dx)  / (2.0 * h_fd);
+            const std::complex<double> h_dx_ref  = L_anc.alpha * hdval_dt + op_mul * h0.val;
+            const std::complex<double> h_dxx_ref = L_anc.alpha * hddx_dt  + op_mul * h0.dx;
+            assert(std::abs(h0.dx - h_dx_ref) < 1e-7);
+            assert(std::abs(h0.dxx - h_dxx_ref) < 1e-6);
+        };
+        check_intertwining(PDE_PRT_RHS_BLOCK, PDE_PRT_RHS_WEYL_SHIFT);               // Chirp-free anchor (alpha_0 = 0)
+        check_intertwining(L_cf_prt, 0.45);                                          // Chirp-free shifted anchor (xi_0 != 0)
+        check_intertwining(PRIME_RATIO_CANONICAL_BLOCKS[0], PRIME_RATIO_WEYL_SHIFTS[0]); // General symplectic anchor (alpha_0 != 0)
+
+        // Singular branch M_pde = I_m recovers exact spatial Gaussian PDF and its 1st/2nd derivatives (Formulation A limit)
+        const CanonicalSL2Block L_id{1.0, 0.0, 0.0, 1.0};
+        const auto g_id = gaussian_m_transform_and_derivs(L_id, 0.0, std::complex<double>(0.0, 0.0), test_x, test_mu, test_sigma);
+        const double v_test = test_sigma * test_sigma;
+        const double pdf_ref = (1.0 / (std::sqrt(2.0 * std::numbers::pi) * test_sigma))
+                             * std::exp(-0.5 * (test_x - test_mu) * (test_x - test_mu) / v_test);
+        const double dx_ref = -((test_x - test_mu) / v_test) * pdf_ref;
+        const double dxx_ref = (((test_x - test_mu) * (test_x - test_mu)) / (v_test * v_test) - 1.0 / v_test) * pdf_ref;
+        assert(std::abs(g_id.val - pdf_ref) < 1e-14);
+        assert(std::abs(g_id.dx - dx_ref) < 1e-14);
+        assert(std::abs(g_id.dxx - dxx_ref) < 1e-14);
+
+        // 9c. Chirp-free return inversion recovery (both centered and Weyl-shifted targets)
+        const double s_test = 0.02;
+        const double x_true = 1.15;
+        const auto tgt_g0 = gaussian_chirp_free_target(1.0, 0.0, PDE_PRT_RHS_C_PREFACTOR, x_true, 0.25, 0.85);
+        assert(std::abs(invert_chirp_free_gaussian_return(tgt_g0, 1.0, 0.0, PDE_PRT_RHS_C_PREFACTOR, 0.25, 0.85, s_test) - s_test * x_true) < 1e-3 * s_test);
+        const auto tgt_h0 = hyperbolic_chirp_free_target(1.0, 0.0, PDE_PRT_RHS_C_PREFACTOR, x_true, 0.25, 0.85, 2.30, -0.45);
+        assert(std::abs(invert_chirp_free_hyperbolic_return(tgt_h0, 1.0, 0.0, PDE_PRT_RHS_C_PREFACTOR, 0.25, 0.85, 2.30, -0.45, s_test) - s_test * x_true) < 1e-3 * s_test);
+
+        const auto c_sh = mpt_c_lct(0.80);
+        const auto tgt_gs = gaussian_chirp_free_target(0.80, 0.45, c_sh, x_true, 0.25, 0.85);
+        assert(std::abs(invert_chirp_free_gaussian_return(tgt_gs, 0.80, 0.45, c_sh, 0.25, 0.85, s_test) - s_test * x_true) < 1e-3 * s_test);
+        const auto tgt_hs = hyperbolic_chirp_free_target(0.80, 0.45, c_sh, x_true, 0.25, 0.85, 2.30, -0.45);
+        assert(std::abs(invert_chirp_free_hyperbolic_return(tgt_hs, 0.80, 0.45, c_sh, 0.25, 0.85, 2.30, -0.45, s_test) - s_test * x_true) < 1e-3 * s_test);
+
+        // Out-of-phase target must decay cleanly to 0.0
+        const std::complex<double> anti_phase = -(PDE_PRT_RHS_C_PREFACTOR * std::sqrt(2.0 * std::numbers::pi)) * std::complex<double>(0.25, -0.05);
+        assert(invert_chirp_free_gaussian_return(anti_phase, 1.0, 0.0, PDE_PRT_RHS_C_PREFACTOR, 0.25, 0.85, s_test) == 0.0);
+
+        // 9d. End-to-end stream verification across all Formulation C variants
+        GaussianPDEMatrixProductTransform g_pde_mpt_mixed;
+        GaussianPDEMatrixProductTransform g_pde_mpt_complex(PDESolveMode::FULL_COMPLEX_DISPERSIVE);
+        HyperbolicPDEMatrixProductTransform h_pde_mpt_mixed;
+        GaussianPDEPrimeRatioTransform g_pde_prt_full;
+        GaussianPDEPrimeRatioTransform g_pde_prt_complex(PDESolveMode::FULL_COMPLEX_DISPERSIVE);
+        GaussianPDEPrimeRatioTransform g_pde_prt_compact(PDESolveMode::MIXED_REAL_PDE_COMPLEX_PACKET, PDE_PRT_COMPACT_ATOMS);
+        HyperbolicPDEPrimeRatioTransform h_pde_prt_full;
+        HyperbolicPDEPrimeRatioTransform h_pde_prt_compact(PDESolveMode::MIXED_REAL_PDE_COMPLEX_PACKET, PDE_PRT_COMPACT_ATOMS);
+
+        assert(g_pde_mpt_mixed.atoms_count() == 7 && g_pde_mpt_mixed.sys_rows() == 11);
+        assert(g_pde_mpt_complex.atoms_count() == 7 && g_pde_mpt_complex.sys_rows() == 13);
+        assert(g_pde_prt_full.atoms_count() == 9 && g_pde_prt_full.sys_rows() == 13);
+        assert(g_pde_prt_complex.atoms_count() == 9 && g_pde_prt_complex.sys_rows() == 15);
+        assert(g_pde_prt_compact.atoms_count() == 7 && g_pde_prt_compact.sys_rows() == 11);
+
+        verify_filter_stream(g_pde_mpt_mixed, true);
+        verify_filter_stream(g_pde_mpt_complex, true);
+        verify_filter_stream(h_pde_mpt_mixed, true);
+        verify_filter_stream(g_pde_prt_full, true);
+        verify_filter_stream(g_pde_prt_complex, true);
+        verify_filter_stream(g_pde_prt_compact, true);
+        verify_filter_stream(h_pde_prt_full, true);
+        verify_filter_stream(h_pde_prt_compact, true);
+
+        // Mixed Real-PDE mode must produce strictly real (A, B, C, D) and bounded PDE energy share in [0, 1]
+        for (const PDEAndMatrixTransform * mixed_flt : {
+            static_cast<const PDEAndMatrixTransform *>(&g_pde_mpt_mixed),
+            static_cast<const PDEAndMatrixTransform *>(&h_pde_mpt_mixed),
+            static_cast<const PDEAndMatrixTransform *>(&g_pde_prt_full),
+            static_cast<const PDEAndMatrixTransform *>(&h_pde_prt_full),
+            static_cast<const PDEAndMatrixTransform *>(&g_pde_prt_compact),
+            static_cast<const PDEAndMatrixTransform *>(&h_pde_prt_compact)
+        }) {
+            const auto & c = mixed_flt->last_coeff();
+            assert(c.valid(mixed_flt->atoms_count()));
+            assert(c.A().imag() == 0.0 && c.B().imag() == 0.0 && c.C().imag() == 0.0 && c.D().imag() == 0.0);
+            assert(c.pde_energy_share() >= 0.0 && c.pde_energy_share() <= 1.0);
+        }
+    }
+
+    // 10. Verify CLI factory wiring (11 active filters; *-fractional removed)
+    assert(cli::filter_names.size() == 11);
     assert(!cli::filter_names.contains("gaussian-fractional"));
     assert(!cli::filter_names.contains("hyperbolic-fractional"));
     assert(cli::filter_factory("gaussian-fractional") == nullptr);
@@ -322,8 +454,12 @@ int main(int argc, char* argv[]) {
     assert(cli::filter_factory("hyperbolic-matrix-product") != nullptr);
     assert(cli::filter_factory("gaussian-prime-ratio") != nullptr);
     assert(cli::filter_factory("hyperbolic-prime-ratio") != nullptr);
+    assert(cli::filter_factory("gaussian-pde-matrix-product") != nullptr);
+    assert(cli::filter_factory("hyperbolic-pde-matrix-product") != nullptr);
+    assert(cli::filter_factory("gaussian-pde-prime-ratio") != nullptr);
+    assert(cli::filter_factory("hyperbolic-pde-prime-ratio") != nullptr);
 
-    std::cout << "All Rayleigh-normalized 16x16 MatrixProductPacket (8x7) & 20x20 PrimeRatioTransform (11x9) unit tests passed.\n";
+    std::cout << "All MatrixProductPacket (8x7), PrimeRatioTransform (11x9), and Formulation C PDEAndMatrixTransform unit tests passed.\n";
     return 0;
 }
 #endif

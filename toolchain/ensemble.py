@@ -1,4 +1,5 @@
 import argparse
+from bisect import bisect_right
 import datetime
 import math
 import os
@@ -22,6 +23,10 @@ PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER = "gaussian-matrix-product"
 PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER = "hyperbolic-matrix-product"
 PLAY_GAUSSIAN_PRIME_RATIO_FILTER = "gaussian-prime-ratio"
 PLAY_HYPERBOLIC_PRIME_RATIO_FILTER = "hyperbolic-prime-ratio"
+PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER = "gaussian-pde-matrix-product"
+PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER = "hyperbolic-pde-matrix-product"
+PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER = "gaussian-pde-prime-ratio"
+PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER = "hyperbolic-pde-prime-ratio"
 
 GENERATOR_NAMES = (
     PLAY_SMALL_CAPS_STRATEGY,
@@ -31,27 +36,37 @@ GENERATOR_NAMES = (
 
 FILTER_NAMES = (
     PLAY_BASELINE_FILTER,
-    PLAY_GAUSSIAN_GENERAL_FILTER,
+    # PLAY_GAUSSIAN_GENERAL_FILTER,
     PLAY_HYPERBOLIC_GENERAL_FILTER,
-    PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
-    PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
-    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
+    # PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
     PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
 )
 
 TRANSFORM_FILTER_NAMES = (
-    PLAY_GAUSSIAN_GENERAL_FILTER,
+    # PLAY_GAUSSIAN_GENERAL_FILTER,
     PLAY_HYPERBOLIC_GENERAL_FILTER,
-    PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
-    PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
-    PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER,
+    # PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_PRIME_RATIO_FILTER,
     PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
 )
 
 TRANSFORM_FAMILY_PAIRS = (
-    (PLAY_GAUSSIAN_GENERAL_FILTER, PLAY_HYPERBOLIC_GENERAL_FILTER),
-    (PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER, PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER),
-    (PLAY_GAUSSIAN_PRIME_RATIO_FILTER, PLAY_HYPERBOLIC_PRIME_RATIO_FILTER),
+    # (PLAY_GAUSSIAN_GENERAL_FILTER, PLAY_HYPERBOLIC_GENERAL_FILTER),
+    # (PLAY_GAUSSIAN_MATRIX_PRODUCT_FILTER, PLAY_HYPERBOLIC_MATRIX_PRODUCT_FILTER),
+    # (PLAY_GAUSSIAN_PRIME_RATIO_FILTER, PLAY_HYPERBOLIC_PRIME_RATIO_FILTER),
+    # (PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER, PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER),
+    # (PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER, PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER),
 )
 
 # ==============================================================================
@@ -90,6 +105,22 @@ CONTINUOUS_TAIL_RISK_SL_SCALE = 0.25  # Extra SL cushion fraction scaled by Gaus
 CONTINUOUS_HIGH_FREQ_NU = 1.60        # Spectral centroid threshold for high-frequency choppy microstructure
 CONTINUOUS_LOW_FREQ_NU = 1.00         # Spectral centroid threshold for smooth macro trend regime
 DRIFT_BARRIER_MAX_LOG = 0.20          # Max +/-20% GBM expected-return log-shift exp(clip(mu * W, -0.20, 0.20))
+
+# Layer 2 — Causal Walk-Forward Eligibility Constants (PortfolioContruction.md Sec 3)
+LAYER2_DECAY_GAMMA = 0.90             # Exponential recency decay per resolved trade (half-life ~6.6 trades)
+LAYER2_BAYES_PRIOR_N0 = 5.0           # Empirical Bayes shrinkage prior pseudo-count N_0
+LAYER2_BAYES_PRIOR_MU0 = 0.0          # Conservative prior mean expectancy (0.0 R)
+LAYER2_MIN_RESOLVED = 4               # Minimum resolved trades for Active Eligible tier
+LAYER2_MIN_PF = 1.10                  # Minimum exponentially decayed Profit Factor
+LAYER2_HIGH_CONV_PF = 1.50            # Decayed Profit Factor threshold for High-Conviction 1.25x sizing
+LAYER2_MAX_WHIPSAW_PCT = 25.0         # Maximum allowed SL whipsaw rate (< 25% excludes STOP-HUNTERs)
+LAYER2_COLD_START_RISK = 0.50         # Cold-Start (N < 4) risk multiplier (requires Formulation C PDE confirm)
+LAYER2_HIGH_CONV_RISK = 1.25          # High-Conviction risk multiplier (PF >= 1.50, N >= 4)
+
+PDE_CONFIRM_FILTERS = (
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+)
 
 _VELOCITY_WEIGHTS = np.arange(1, KINEMATIC_FILTER_BARS, dtype=float)
 _VELOCITY_WEIGHT_SUM = float(KINEMATIC_FILTER_BARS * (KINEMATIC_FILTER_BARS - 1)) / 2.0
@@ -386,7 +417,11 @@ def discover_symbol_files(input_dir: Path) -> dict:
     return symbol_map
 
 
-def load_symbol_ensemble_data(symbol_entries, transform_mode: str = "continuous"):
+def load_symbol_ensemble_data(
+    symbol_entries,
+    transform_mode: str = "continuous",
+    exclude_baseline_signals: bool = False,
+):
     """
     Loads the base OHLC series once for a symbol and extracts active signals across all
     (generator, filter) CSV files indexed by bar index t.
@@ -394,8 +429,8 @@ def load_symbol_ensemble_data(symbol_entries, transform_mode: str = "continuous"
     Modes:
       - 'continuous': Reads generator signals from 'baseline' and joins the full continuous
         transform state (p, r_squared, predicted_return, weyl_bias, spectral_centroid, coeff_drift)
-        across all 6 integral-transform filters, excluding raw 'baseline' as a tradable filter.
-      - 'binary-strict': Consumes only the 6 transform filters' binary-masked signals (excludes 'baseline').
+        across all 10 integral-transform filters, excluding raw 'baseline' as a tradable filter.
+      - 'binary-strict': Consumes only the 10 transform filters' binary-masked signals (excludes 'baseline').
       - 'binary': Legacy binary mode across all filters including 'baseline'.
     """
     base_df = None
@@ -491,7 +526,7 @@ def load_symbol_ensemble_data(symbol_entries, transform_mode: str = "continuous"
         if base_df is None or not gen_base_cands:
             return base_df, signals_by_bar
 
-        # 2. Load continuous transform-state columns from all 6 transform filters at active generator bars
+        # 2. Load continuous transform-state columns from all transform filters at active generator bars
         gen_active_ts_sets = {}
         for gen_name, t_idx in gen_base_cands.keys():
             gen_active_ts_sets.setdefault(gen_name, set()).add(t_idx)
@@ -616,7 +651,7 @@ def load_symbol_ensemble_data(symbol_entries, transform_mode: str = "continuous"
         return base_df, signals_by_bar
 
     for gen_name, fil_name, csv_path in symbol_entries:
-        if transform_mode == "binary-strict" and fil_name == PLAY_BASELINE_FILTER:
+        if (transform_mode == "binary-strict" or exclude_baseline_signals) and fil_name == PLAY_BASELINE_FILTER:
             if base_df is None:
                 try:
                     df_b = pd.read_csv(csv_path)
@@ -726,6 +761,7 @@ def select_best_candidate_at_bar(
     last_close: float,
     capital: float,
     enable_drift_barriers: bool = True,
+    risk_mult: float = 1.0,
 ):
     """
     Given all candidate signals at bar t, filter to tradeable signals under Alpaca rules
@@ -904,7 +940,7 @@ def select_best_candidate_at_bar(
         else:
             leverage = raw_leverage
 
-        risk_budget = capital * (RISK_PCT * (tail_throttle if has_tstate else 1.0)) * leverage
+        risk_budget = capital * (RISK_PCT * risk_mult * (tail_throttle if has_tstate else 1.0)) * leverage
         desired_shares = risk_budget / sl_distance
         max_shares_by_capital = (capital * MAX_POSITION_PCT * leverage) / eff_entry_ref
         shares = float(math.floor(min(desired_shares, max_shares_by_capital)))
@@ -963,12 +999,236 @@ def select_best_candidate_at_bar(
     return best_cand, skipped
 
 
+def compute_layer2_state(events, up_to_bar: int = None) -> dict:
+    """
+    Compute Layer 2 causal walk-forward eligibility metrics (PortfolioContruction.md Sec 3.1):
+      - Exponentially decayed Profit Factor (gamma = 0.90)
+      - Empirical Bayes shrunk expectancy E_Bayes(R) (N_0 = 5, mu_0 = 0.0)
+      - Causal SL whipsaw rate (%)
+    Each event is (exit_idx, check_end_idx, r_mult, hit_sl, is_whipsaw).
+    When up_to_bar is provided, only trade outcomes with exit_idx <= up_to_bar and
+    SL whipsaw checks with check_end_idx <= up_to_bar are visible.
+    """
+    if up_to_bar is None:
+        r_vals = [float(ev[2]) for ev in events]
+        sl_events = [ev for ev in events if ev[3]]
+    else:
+        r_vals = [float(ev[2]) for ev in events if ev[0] <= up_to_bar]
+        sl_events = [ev for ev in events if ev[3] and ev[1] <= up_to_bar]
+
+    n_trades = len(r_vals)
+    sl_total = len(sl_events)
+    sl_whipsaw = sum(1 for ev in sl_events if ev[4])
+    whipsaw_pct = (sl_whipsaw / sl_total) * 100.0 if sl_total > 0 else 0.0
+
+    pos_w = 0.0
+    neg_w = 0.0
+    for idx_r, r_val in enumerate(r_vals):
+        w = LAYER2_DECAY_GAMMA ** (n_trades - 1 - idx_r)
+        if r_val > 0.0:
+            pos_w += w * r_val
+        elif r_val < 0.0:
+            neg_w += w * (-r_val)
+    pf = (pos_w / (neg_w + 1e-9)) if pos_w > 0.0 else 0.0
+    e_bayes = (sum(r_vals) + LAYER2_BAYES_PRIOR_N0 * LAYER2_BAYES_PRIOR_MU0) / (
+        n_trades + LAYER2_BAYES_PRIOR_N0
+    )
+
+    if n_trades < LAYER2_MIN_RESOLVED:
+        eligible = True
+        tier = "COLD_START"
+        require_pde = True
+        risk_mult = LAYER2_COLD_START_RISK
+    elif (
+        pf >= LAYER2_MIN_PF
+        and e_bayes > 0.0
+        and whipsaw_pct < LAYER2_MAX_WHIPSAW_PCT
+    ):
+        eligible = True
+        tier = "HIGH_CONVICTION" if pf >= LAYER2_HIGH_CONV_PF else "ACTIVE"
+        require_pde = False
+        risk_mult = LAYER2_HIGH_CONV_RISK if pf >= LAYER2_HIGH_CONV_PF else 1.0
+    else:
+        eligible = False
+        tier = "PROBATION"
+        require_pde = False
+        risk_mult = 0.0
+
+    return {
+        "eligible": eligible,
+        "tier": tier,
+        "require_pde": require_pde,
+        "risk_mult": risk_mult,
+        "n_trades": n_trades,
+        "pf": pf,
+        "e_bayes": e_bayes,
+        "whipsaw_pct": whipsaw_pct,
+    }
+
+
+def align_baseline_events_to_df(baseline_ts_events, base_df: pd.DataFrame) -> list:
+    """Map timestamp-keyed baseline events onto base_df bar indices."""
+    if not baseline_ts_events or base_df is None or base_df.empty:
+        return []
+    ts_list = base_df["timestamp"].astype(str).tolist()
+    ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+    aligned = []
+    for exit_ts, check_end_ts, r_mult, hit_sl, is_whipsaw in baseline_ts_events:
+        ex_idx = ts_to_idx.get(exit_ts)
+        if ex_idx is None:
+            pos = bisect_right(ts_list, exit_ts) - 1
+            ex_idx = max(0, pos)
+        chk_idx = ts_to_idx.get(check_end_ts)
+        if chk_idx is None:
+            pos = bisect_right(ts_list, check_end_ts) - 1
+            chk_idx = max(ex_idx, pos)
+        aligned.append((ex_idx, chk_idx, r_mult, hit_sl, is_whipsaw))
+    return aligned
+
+
+def evaluate_baseline_eligibility(
+    symbol_entries,
+    enable_drift_barriers: bool = True,
+    min_entry_price: float = DEFAULT_MIN_ENTRY_PRICE,
+):
+    """
+    Evaluate Layer 2 eligibility strictly over all 'baseline' generator streams.
+    Returns: (passed_overall: bool, baseline_ts_events: list, overall_state: dict)
+    Baseline transactions are used ONLY for eligibility gating and are never emitted to CSV.
+    """
+    baseline_entries = [
+        (g, f, p) for (g, f, p) in symbol_entries if f == PLAY_BASELINE_FILTER
+    ]
+    if not baseline_entries:
+        return False, [], None
+
+    base_df, signals_by_bar = load_symbol_ensemble_data(
+        baseline_entries, transform_mode="binary", exclude_baseline_signals=False
+    )
+    if base_df is None or len(base_df) < MIN_RECORDS or not signals_by_bar:
+        return False, [], None
+
+    timestamps = base_df["timestamp"].astype(str).values
+    closes = base_df["close"].astype(float).values
+    opens = base_df["open"].astype(float).values if "open" in base_df.columns else closes
+    highs = base_df["high"].astype(float).values if "high" in base_df.columns else closes
+    lows = base_df["low"].astype(float).values if "low" in base_df.columns else closes
+    n = len(base_df)
+
+    capital = float(INITIAL_CAPITAL)
+    active_until_idx = -1
+    baseline_events = []
+
+    for t in sorted(signals_by_bar.keys()):
+        if t <= active_until_idx or t + 1 >= n:
+            continue
+        if capital <= 0.0:
+            break
+
+        decision_price = float(closes[t])
+        if not np.isfinite(decision_price) or decision_price <= 0.0 or decision_price < min_entry_price:
+            continue
+
+        best_cand, _ = select_best_candidate_at_bar(
+            signals_by_bar[t], decision_price, capital, enable_drift_barriers=enable_drift_barriers
+        )
+        if best_cand is None:
+            continue
+
+        entry_price = float(opens[t + 1])
+        if not np.isfinite(entry_price) or entry_price <= 0.0:
+            continue
+        if is_split_discontinuity(decision_price, entry_price, float(highs[t + 1]), float(lows[t + 1])):
+            continue
+
+        direction = best_cand["direction"]
+        tp_price = best_cand["tp_price"]
+        sl_price = best_cand["sl_price"]
+        total_shares = best_cand["shares"]
+        horizon_end_idx = t + int(best_cand["window_size"])
+
+        exit_price = None
+        exit_idx = None
+        exit_reason = None
+
+        for idx in range(t + 1, n):
+            b_open = float(opens[idx])
+            b_high = float(highs[idx])
+            b_low = float(lows[idx])
+            b_close = float(closes[idx])
+
+            if idx > (t + 1) and is_split_discontinuity(float(closes[idx - 1]), b_open, b_high, b_low):
+                exit_price = float(closes[idx - 1])
+                exit_idx = idx - 1
+                exit_reason = "TIMEOUT"
+                break
+
+            if direction == 1:
+                if b_open <= sl_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "SL"; break
+                if b_open >= tp_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "TP"; break
+                if b_low <= sl_price:
+                    exit_price = sl_price; exit_idx = idx; exit_reason = "SL"; break
+                if b_high >= tp_price:
+                    exit_price = tp_price; exit_idx = idx; exit_reason = "TP"; break
+            else:
+                if b_open >= sl_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "SL"; break
+                if b_open <= tp_price:
+                    exit_price = b_open; exit_idx = idx; exit_reason = "TP"; break
+                if b_high >= sl_price:
+                    exit_price = sl_price; exit_idx = idx; exit_reason = "SL"; break
+                if b_low <= tp_price:
+                    exit_price = tp_price; exit_idx = idx; exit_reason = "TP"; break
+
+            if idx == n - 1:
+                exit_price = b_close; exit_idx = idx; exit_reason = "TIMEOUT"; break
+
+        fees = compute_alpaca_fees_and_costs(
+            shares=total_shares, entry_price=entry_price, exit_price=exit_price, direction=direction
+        )["total_cost"]
+        net_pnl = total_shares * (exit_price - entry_price) * direction - fees
+        risk_dollars = max(total_shares * abs(entry_price - sl_price), 1e-6)
+        r_mult = net_pnl / risk_dollars
+
+        hit_sl = (exit_reason == "SL")
+        is_whipsaw = False
+        check_end_idx = exit_idx
+        if hit_sl:
+            check_end_idx = min(max(horizon_end_idx, exit_idx), n - 1)
+            for k_w in range(exit_idx + 1, check_end_idx + 1):
+                if (direction == 1 and highs[k_w] >= tp_price) or (direction == -1 and lows[k_w] <= tp_price):
+                    is_whipsaw = True
+                    break
+
+        baseline_events.append((
+            str(timestamps[exit_idx]),
+            str(timestamps[check_end_idx]),
+            float(r_mult),
+            bool(hit_sl),
+            bool(is_whipsaw),
+        ))
+        capital += net_pnl
+        active_until_idx = exit_idx
+
+    overall_state = compute_layer2_state(baseline_events, up_to_bar=None)
+    passed_overall = (
+        overall_state["n_trades"] >= LAYER2_MIN_RESOLVED
+        and overall_state["pf"] >= LAYER2_MIN_PF
+        and overall_state["e_bayes"] > 0.0
+        and overall_state["whipsaw_pct"] < LAYER2_MAX_WHIPSAW_PCT
+    )
+    return passed_overall, baseline_events, overall_state
+
+
 def extract_today_signal_from_loaded(
     symbol: str,
     base_df: pd.DataFrame,
     signals_by_bar: dict,
     enable_drift_barriers: bool = True,
     min_price: float = DEFAULT_MIN_ENTRY_PRICE,
+    layer2_events: list = None,
 ):
     if base_df is None or base_df.empty or not signals_by_bar:
         return None
@@ -995,8 +1255,23 @@ def extract_today_signal_from_loaded(
     timestamp = str(base_df.at[t, "timestamp"])
 
     candidates = signals_by_bar[t]
+    risk_mult = 1.0
+    if layer2_events is not None:
+        l2_state = compute_layer2_state(layer2_events, up_to_bar=t)
+        if not l2_state["eligible"]:
+            return None
+        if l2_state["require_pde"]:
+            candidates = [c for c in candidates if c["filter"] in PDE_CONFIRM_FILTERS]
+            if not candidates:
+                return None
+        risk_mult = l2_state["risk_mult"]
+
     best_cand, _ = select_best_candidate_at_bar(
-        candidates, last_close, INITIAL_CAPITAL, enable_drift_barriers=enable_drift_barriers
+        candidates,
+        last_close,
+        INITIAL_CAPITAL,
+        enable_drift_barriers=enable_drift_barriers,
+        risk_mult=risk_mult,
     )
     if best_cand is None:
         return None
@@ -1044,26 +1319,57 @@ def extract_today_signal_from_loaded(
 
 
 def evaluate_symbol_task(task_tuple):
-    if len(task_tuple) == 5:
+    if len(task_tuple) == 6:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price, enable_layer2 = task_tuple
+    elif len(task_tuple) == 5:
         symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price = task_tuple
+        enable_layer2 = True
     elif len(task_tuple) == 4:
         symbol, symbol_entries, transform_mode, enable_drift_barriers = task_tuple
         min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+        enable_layer2 = True
     elif len(task_tuple) == 3:
         symbol, symbol_entries, transform_mode = task_tuple
         enable_drift_barriers = True
         min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+        enable_layer2 = True
     else:
         symbol, symbol_entries = task_tuple
         transform_mode = "continuous"
         enable_drift_barriers = True
         min_entry_price = DEFAULT_MIN_ENTRY_PRICE
-    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
+        enable_layer2 = True
+
+    baseline_ts_events = None
+    baseline_overall = None
+    if enable_layer2:
+        passed_l2, baseline_ts_events, baseline_overall = evaluate_baseline_eligibility(
+            symbol_entries,
+            enable_drift_barriers=enable_drift_barriers,
+            min_entry_price=min_entry_price,
+        )
+        if not passed_l2:
+            return None
+
+    base_df, signals_by_bar = load_symbol_ensemble_data(
+        symbol_entries,
+        transform_mode=transform_mode,
+        exclude_baseline_signals=enable_layer2,
+    )
     if base_df is None or len(base_df) < MIN_RECORDS or not signals_by_bar:
         return None
 
+    layer2_events = (
+        align_baseline_events_to_df(baseline_ts_events, base_df) if enable_layer2 else None
+    )
+
     today_sig = extract_today_signal_from_loaded(
-        symbol, base_df, signals_by_bar, enable_drift_barriers=enable_drift_barriers, min_price=min_entry_price
+        symbol,
+        base_df,
+        signals_by_bar,
+        enable_drift_barriers=enable_drift_barriers,
+        min_price=min_entry_price,
+        layer2_events=layer2_events,
     )
 
     closes = base_df["close"].astype(float).values
@@ -1108,8 +1414,23 @@ def evaluate_symbol_task(task_tuple):
             continue
 
         candidates = signals_by_bar[t]
+        l2_risk_mult = 1.0
+        if layer2_events is not None:
+            l2_state = compute_layer2_state(layer2_events, up_to_bar=t)
+            if not l2_state["eligible"]:
+                continue
+            if l2_state["require_pde"]:
+                candidates = [c for c in candidates if c["filter"] in PDE_CONFIRM_FILTERS]
+                if not candidates:
+                    continue
+            l2_risk_mult = l2_state["risk_mult"]
+
         best_cand, skipped_count = select_best_candidate_at_bar(
-            candidates, decision_price, capital, enable_drift_barriers=enable_drift_barriers
+            candidates,
+            decision_price,
+            capital,
+            enable_drift_barriers=enable_drift_barriers,
+            risk_mult=l2_risk_mult,
         )
         if best_cand is None:
             if skipped_count > 0:
@@ -1287,7 +1608,7 @@ def evaluate_symbol_task(task_tuple):
     top_gen = generator_Selections.most_common(1)[0][0] if generator_Selections else "N/A"
     top_fil = filter_selections.most_common(1)[0][0] if filter_selections else "N/A"
 
-    return {
+    record = {
         "Symbol": symbol,
         "Best Generator": top_gen,
         "Best Filter": top_fil,
@@ -1311,21 +1632,61 @@ def evaluate_symbol_task(task_tuple):
         "Avg Hold Bars": round(avg_hold_bars, 2),
         "_today_signal": today_sig,
     }
+    if baseline_overall is not None:
+        record["Baseline N"] = int(baseline_overall["n_trades"])
+        record["Baseline PF"] = round(min(baseline_overall["pf"], 999.99), 2)
+        record["Baseline E(R)"] = round(baseline_overall["e_bayes"], 4)
+        record["Baseline Whipsaw (%)"] = round(baseline_overall["whipsaw_pct"], 2)
+    return record
 
 
 def extract_latest_ensemble_signal_task(task_tuple):
-    if len(task_tuple) == 4:
+    if len(task_tuple) == 6:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price, enable_layer2 = task_tuple
+    elif len(task_tuple) == 5:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price = task_tuple
+        enable_layer2 = True
+    elif len(task_tuple) == 4:
         symbol, symbol_entries, transform_mode, enable_drift_barriers = task_tuple
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+        enable_layer2 = True
     elif len(task_tuple) == 3:
         symbol, symbol_entries, transform_mode = task_tuple
         enable_drift_barriers = True
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+        enable_layer2 = True
     else:
         symbol, symbol_entries = task_tuple
         transform_mode = "continuous"
         enable_drift_barriers = True
-    base_df, signals_by_bar = load_symbol_ensemble_data(symbol_entries, transform_mode=transform_mode)
+        min_entry_price = DEFAULT_MIN_ENTRY_PRICE
+        enable_layer2 = True
+
+    layer2_events = None
+    baseline_ts_events = None
+    if enable_layer2:
+        passed_l2, baseline_ts_events, _ = evaluate_baseline_eligibility(
+            symbol_entries,
+            enable_drift_barriers=enable_drift_barriers,
+            min_entry_price=min_entry_price,
+        )
+        if not passed_l2:
+            return None
+
+    base_df, signals_by_bar = load_symbol_ensemble_data(
+        symbol_entries,
+        transform_mode=transform_mode,
+        exclude_baseline_signals=enable_layer2,
+    )
+    if enable_layer2 and base_df is not None:
+        layer2_events = align_baseline_events_to_df(baseline_ts_events, base_df)
     return extract_today_signal_from_loaded(
-        symbol, base_df, signals_by_bar, enable_drift_barriers=enable_drift_barriers
+        symbol,
+        base_df,
+        signals_by_bar,
+        enable_drift_barriers=enable_drift_barriers,
+        min_price=min_entry_price,
+        layer2_events=layer2_events,
     )
 
 
@@ -1424,6 +1785,7 @@ def process_ensemble_trades(
     transform_mode="continuous",
     drift_barriers=True,
     min_price=DEFAULT_MIN_ENTRY_PRICE,
+    enable_layer2=True,
 ):
     input_path = Path(input_dir)
     if not input_path.is_dir():
@@ -1434,12 +1796,13 @@ def process_ensemble_trades(
         raise FileNotFoundError(f"No ensemble CSV files found under {input_dir}")
 
     symbol_tasks = [
-        (sym, entries, transform_mode, drift_barriers, float(min_price))
+        (sym, entries, transform_mode, drift_barriers, float(min_price), bool(enable_layer2))
         for sym, entries in sorted(symbol_map.items(), key=lambda item: item[0])
     ]
+    l2_tag = "on (baseline pre-screen + causal gate; baseline txns excluded)" if enable_layer2 else "off"
     print(
-        f"Simulating Alpaca Ensemble trades (mode={transform_mode}) across {len(symbol_tasks)} symbols "
-        f"({len(GENERATOR_NAMES)} generators x {len(FILTER_NAMES)} filters) using {cpu_count()} CPU cores..."
+        f"Simulating Alpaca Ensemble trades (mode={transform_mode}, layer2={l2_tag}) across {len(symbol_tasks)} symbols "
+        f"({len(GENERATOR_NAMES)} generators x {len(TRANSFORM_FILTER_NAMES)} transform filters) using {cpu_count()} CPU cores..."
     )
 
     with Pool(cpu_count()) as pool:
@@ -1472,6 +1835,11 @@ def process_ensemble_trades(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df_results.to_csv(output_path, index=False)
 
+    if enable_layer2:
+        print(
+            f"Layer 2 baseline eligibility filter: kept {len(valid_records)}/{len(symbol_tasks)} symbols "
+            f"(excluded {len(symbol_tasks) - len(valid_records)})."
+        )
     print(f"Saved {len(valid_records)} ensemble symbol records to {output_file}")
     print(df_results.head(20).to_string())
 
@@ -1502,7 +1870,7 @@ def parse_args():
         "--notify-tody",
         dest="notify_today",
         action="store_true",
-        help="Inspect the latest session row across symbols and print active trade signals for tickers with positive Hist Ret (%) to stdout."
+        help="Inspect the latest session row across symbols and print active trade signals for tickers with positive Hist Ret (%%) to stdout."
     )
     parser.add_argument(
         "--transform-mode",
@@ -1510,7 +1878,7 @@ def parse_args():
         default="continuous",
         help=(
             "Integral transform consumption mode: 'continuous' (full continuous transform state across "
-            "all 6 filters, default), 'binary-strict' (strict R^2 > 0.95 & tail-p transform signals only), "
+            "all 10 transform filters, default), 'binary-strict' (strict R^2 > 0.95 & tail-p transform signals only), "
             "or 'binary' (legacy mode including raw baseline)."
         ),
     )
@@ -1525,6 +1893,11 @@ def parse_args():
         default=DEFAULT_MIN_ENTRY_PRICE,
         help="Minimum causal decision close price in USD to enter a trade (default: 10.0; pass 0 to disable).",
     )
+    parser.add_argument(
+        "--no-layer2",
+        action="store_true",
+        help="Disable Layer 2 baseline eligibility pre-screen and causal walk-forward gating.",
+    )
     return parser.parse_args()
 
 
@@ -1537,4 +1910,5 @@ if __name__ == "__main__":
         transform_mode=args.transform_mode,
         drift_barriers=not args.no_drift_barriers,
         min_price=args.min_price,
+        enable_layer2=not args.no_layer2,
     )

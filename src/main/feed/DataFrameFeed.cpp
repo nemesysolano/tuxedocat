@@ -18,6 +18,9 @@ using namespace dataframe;
 using namespace process;
 
 namespace feed {
+    const string HYPERBOLIC_PORTFOLIO_SQL("SELECT s.SYMBOL, COUNT(*) FROM PORTFOLIO_STOCK s INNER JOIN QUOTE q ON s.SYMBOL  = q.SYMBOL WHERE s.PORTFOLIO_NAME='hyperbolic' GROUP BY s.SYMBOL HAVING MIN([TIMESTAMP]) <= DATEADD(YEAR, -9, GETDATE())");
+    const string UNFILTERED_PORTFOLIO_SQL("SELECT SYMBOL, COUNT(*) AS QuoteCount FROM QUOTE GROUP BY SYMBOL HAVING MIN([TIMESTAMP]) <= DATEADD(YEAR, -9, GETDATE())");
+
     vector<reference_wrapper<const string>> EXPECTED_COLUMN_NAMES({
         names::OPEN_PRICE,
         names::LOW_PRICE,
@@ -92,9 +95,9 @@ namespace feed {
         return full_file_path.substr(name_offset, extension_start - name_offset);
     }
 
-    vector<string> fetch_symbols(ODBCDataSource & datasource) {
+    vector<string> fetch_symbols(ODBCDataSource & datasource, const string portfolio_sql) {
         ODBCConnectionWrapper wrapper = datasource.get_connection();
-        nanodbc::result symbols_result = wrapper.result("SELECT SYMBOL, COUNT(*) AS QuoteCount FROM QUOTE GROUP BY SYMBOL HAVING MIN([TIMESTAMP]) <= DATEADD(YEAR, -9, GETDATE())");
+        nanodbc::result symbols_result = wrapper.result(portfolio_sql);
         vector<string> symbols;
         while(symbols_result.next()) {
             string symbol = symbols_result.get<string>(0);
@@ -102,6 +105,10 @@ namespace feed {
         }        
 
         return symbols;
+    }
+
+    vector<string> fetch_symbols(ODBCDataSource & datasource) {
+        return fetch_symbols(datasource, HYPERBOLIC_PORTFOLIO_SQL);
     }
 
     expected<DataFrameFeed,TuxedoError> DataFrameFeed::Create(ODBCDataSource & datasource) {
