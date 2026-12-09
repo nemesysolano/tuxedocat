@@ -196,11 +196,145 @@ Before promoting any portfolio configuration to live capital, validate it causal
 
 Each layer maps cleanly onto existing scripts without modifying the C++ transform math:
 
-1. **Phase 1 — Liquidity, Cooldown & Daily Ranking ([portfolio-backtest.py](../toolchain/portfolio-backtest.py)):**
-   - Add `--min-addv 20000000` (20-day dollar volume from OHLCV), `--max-daily-entries 4`, `--max-concurrent 25`, `--reentry-cooldown 5`, and the Layer-3 composite conviction score $S_i(t)$ with `H-PDE-PRT` / `H-PDE-MPT` family weights.
-2. **Phase 2 — Causal Walk-Forward Eligibility & `STOP-HUNTER` Exclusion ([portfolio-backtest.py](../toolchain/portfolio-backtest.py), [trading.py](../toolchain/trading.py)):**
-   - Track rolling exponentially decayed $R$-multiple PF and `whipsaw_pct` strictly causally per symbol; gate out probation/`STOP-HUNTER` symbols dynamically.
-3. **Phase 3 — Volatility-Parity Sizing & Macro Regime Throttle ([portfolio-backtest.py](../toolchain/portfolio-backtest.py), [place-order.py](../toolchain/place-order.py)):**
-   - Add `Q_vol` ($\sigma_{\text{target}} = 12\%$), `SPY` 20-day vol throttle $L_{\text{regime}}(t)$, and `SMA_200(SPY)` bear-tape `LONG REVERSAL` gate.
-4. **Phase 4 — Rolling `SPY` Beta Hedge, Sector Caps & Drawdown Circuit Breaker ([portfolio-backtest.py](../toolchain/portfolio-backtest.py), [place-order.py](../toolchain/place-order.py)):**
-   - Integrate trailing 60-day `SPY` beta tracking, the `0.10`-deadband `SPY` hedge leg, `25%` gross / `15%` net GICS sector caps, and the `8%` / `12%` portfolio drawdown de-escalation rules.
+1. **Phase 1 — Liquidity, Cooldown & Daily Ranking ([select-portfolio.py](../toolchain/select-portfolio.py), [portfolio-backtest.py](../toolchain/portfolio-backtest.py)) — Implemented:**
+   - Layer 1 Finviz liquid universe hygiene (`select-portfolio.py`) + causal `--min-price 10.0`, `--max-daily-entries 4`, `--max-concurrent 25`, `--max-portfolio-heat 0.15`, `--reentry-cooldown 5`, and the Layer-3 composite conviction score $S_i(t)$ with `H-PDE-PRT` / `H-PDE-MPT` family weights.
+2. **Phase 2 — Causal Walk-Forward Eligibility & `STOP-HUNTER` Exclusion ([ensemble.py](../toolchain/ensemble.py), [trading.py](../toolchain/trading.py), [portfolio-backtest.py](../toolchain/portfolio-backtest.py)) — Implemented:**
+   - Tracks rolling exponentially decayed $R$-multiple PF ($\gamma = 0.90$), Empirical Bayes $\hat{E}_{\text{Bayes}}(t)$ ($N_0 = 5, \mu_0 = 0$), and causal `whipsaw_pct` strictly over `baseline` streams while excluding `baseline` transactions from execution; gates out probation/`STOP-HUNTER` symbols dynamically.
+3. **Phase 3 — Volatility-Parity Sizing & Macro Regime Throttle ([portfolio-backtest.py](../toolchain/portfolio-backtest.py)) — Implemented:**
+   - Dual `Q_vol` ($\sigma_{\text{target}} = 12\%, M_{\text{eff}} = 15$) + `Q_stop` + `Q_cap` sizing, causal market-proxy 20-day vol throttle $L_{\text{regime}}(t)$, and `SMA_200` bear-tape `LONG REVERSAL` gate (configurable via `--no-regime-overlay`).
+4. **Phase 4 — Exposure Band, Sector & Correlation Throttling, Drawdown Circuit Breaker ([portfolio-backtest.py](../toolchain/portfolio-backtest.py)) — Implemented (SPY Hedge Pending Live Integration in [place-order.py](../toolchain/place-order.py)):**
+   - Dynamic net-exposure band (`--max-net-exposure`), optional GICS sector gross/net caps (`--sector-csv`), strictly causal 60-day pairwise return correlation cluster throttling (`--corr-threshold 0.65`, `--max-corr-cluster 4`), and the `8%` / `12%` MTM drawdown circuit breaker.
+
+---
+
+## 9. Shared-Capital Portfolio Simulator (`toolchain/portfolio-backtest.py`) ##
+
+[portfolio-backtest.py](../toolchain/portfolio-backtest.py) implements a **single shared-capital daily mark-to-market (MTM) portfolio simulator** combining Layers 2–6 on top of `results/ensemble/` (`Hyperbolic-Only 4` transform filters, with `baseline` used strictly for Layer 2 eligibility state and excluded from trading).
+
+### 9.1 How Each Layer Is Wired ###
+
+- **Layer 2 (`--layer2-mode`):**
+  - `causal` *(default — zero lookahead)*: Simulates each symbol's `baseline` streams once during parallel cache build and evaluates decayed PF, $\hat{E}_{\text{Bayes}}$, and `whipsaw_pct` at every decision date using only baseline trades resolved on or before that date (`exit_date <= t`, `check_end_date <= t`). Enforces Cold-Start PDE confirmation (`0.50x` risk), Active (`1.0x`), High-Conviction (`1.25x`), and Probation exclusion.
+  - `prescreen`: Also applies the full-history baseline eligibility screen (matching the live watchlist in `ensemble.py`/`trading.py`; useful for inspecting the current live cohort, but contains full-sample selection bias on historical backtests).
+  - `off`: Disables Layer 2 gating for A/B comparisons.
+- **Layer 3 (Conviction Ranking & Concurrent Heat Caps):** Ranks bar-$t$ candidates by $S_i(t)$, admits at most `--max-daily-entries` (`4`) new positions/day up to `--max-concurrent` (`25`), and caps aggregate open stop-risk heat at `--max-portfolio-heat` (`15%` of MTM equity, trimming shares if partial heat remains).
+- **Layer 4 (Volatility-Targeted + Stop-Risk + Notional Sizing):** Sizes each entry as $Q^* = \lfloor L_{\text{regime}} \cdot \min(Q_{\text{stop}}, Q_{\text{vol}}, Q_{\text{cap}})\rfloor$ using strictly causal trailing 20-day realized volatility ($\sigma_{\text{target}} = 12\%$, $M_{\text{eff}} = 15$, vol floor `8%`).
+- **Layer 5 (Exposure, Sector, Correlation, Regime & Drawdown Controls):**
+  - **Causal Correlation Cluster Throttling (`--corr-threshold 0.65 --max-corr-cluster 4`):** Rejects any entry if $\ge 4$ currently open positions have signed trailing 60-day return correlation $d_i d_j \rho_{60}(i,j;t) \ge 0.65$ (acts as a dynamic statistical sector cap without external metadata).
+  - **Optional GICS Sector Caps (`--sector-csv path/to/sectors.csv`):** Enforces `--max-sector-gross 0.25` and `--max-sector-net 0.15` when a `symbol,sector` CSV is provided.
+  - **Net-Exposure Band (`--max-net-exposure 0.50`):** Bounds $|\text{GrossLong} - \text{GrossShort}| / E_t$.
+  - **Macro Regime Overlay (`--no-regime-overlay` to disable):** Uses `SPY` if present, otherwise a strictly causal equal-weight market proxy across the universe for 20-day vol scaling and `SMA_200` bear-tape gating.
+  - **MTM Drawdown Circuit Breaker (`--dd-tier1 8.0 --dd-tier2 12.0`):** Halves risk and caps concurrent slots at `12` above `8%` DD; cuts risk to `0.25x` and restricts entries to PDE-confirmed or High-Conviction setups above `12%` DD until MTM equity closes back above its 20-day EMA.
+- **Layer 6 (Execution Realism & MTM Reporting):** Applies Stage 1 `REVERSAL` inflection gating (`tau* / W <= 0.85`), Stage 2 kinematic SL cushion, `t + 1` open-inside-channel / gap-past-stop aborts, `5`-day post-SL same-direction cooldown (`--reentry-cooldown 5`), full Alpaca fees + `5 bps` slippage (`--apply-fees` enabled by default), and daily MTM valuation for true **CAGR, Sharpe, Sortino, Calmar, Realized Vol, Market Beta, Annualized Fee Drag, and Calendar-Year Returns**.
+
+### 9.2 CLI Usage Examples ###
+
+First run builds a fast cache (`results/ensemble/.signal_sum_cache_v3_l2_l5_continuous_h4.pkl`); subsequent runs complete in ~10–15 seconds.
+
+```bash
+# 1. Recommended strictly causal shared-capital backtest (highest Sharpe: 0.773, PF 1.817, Max DD 8.20%)
+pydevs/bin/python3 toolchain/portfolio-backtest.py \
+  --layer2-mode causal \
+  --direction-mode long-only \
+  --require-filter hyperbolic-pde-prime-ratio \
+  --max-net-exposure 0 \
+  --no-regime-overlay \
+  --max-position-pct 0.10 \
+  --risk-pct 0.02 \
+  --vol-m-eff 8 \
+  --max-portfolio-heat 0.25 \
+  --leverage-cap 1.5 \
+  --output-csv documents/portfolio-backtest.csv \
+  --output-trades documents/portfolio-trades.csv \
+  --output-equity documents/portfolio-equity.csv
+
+# 2. Two-way strictly causal backtest with bear-regime shorts (7/9 = 77.8% positive active years, Sharpe 0.728)
+pydevs/bin/python3 toolchain/portfolio-backtest.py \
+  --layer2-mode causal \
+  --direction-mode both \
+  --short-regime bear-sma50 \
+  --require-filter hyperbolic-pde-prime-ratio \
+  --max-net-exposure 0 \
+  --no-regime-overlay \
+  --max-position-pct 0.10 \
+  --risk-pct 0.02 \
+  --vol-m-eff 8 \
+  --max-portfolio-heat 0.25 \
+  --leverage-cap 1.5
+
+# 3. With external GICS sector mapping CSV (columns: symbol,sector)
+pydevs/bin/python3 toolchain/portfolio-backtest.py \
+  --layer2-mode causal \
+  --direction-mode long-only \
+  --require-filter hyperbolic-pde-prime-ratio \
+  --max-net-exposure 0 \
+  --no-regime-overlay \
+  --sector-csv documents/sectors.csv \
+  --max-sector-gross 0.25 \
+  --max-sector-net 0.15
+
+# 4. Run production robustness stress test (walk-forward splits, 0-25 bps slippage, parameter plateau)
+pydevs/bin/python3 toolchain/portfolio-backtest.py --stress-test --stress-csv documents/portfolio-stress-test.csv
+
+# 5. Emit daily ranked Core-session order blotter (respecting live open positions, DD tier, heat, sectors & correlation)
+pydevs/bin/python3 toolchain/portfolio-backtest.py \
+  --emit-today-orders \
+  --capital 15000 \
+  --peak-equity 15000 \
+  --positions-csv documents/positions.csv \
+  --sector-csv documents/sectors.csv \
+  --orders-csv documents/today-orders.csv
+
+# 6. Refresh Layer 1 universe + export GICS sectors (symbol,sector,industry -> documents/sectors.csv)
+toolchain/select-portfolio --tier core --sectors-csv documents/sectors.csv
+
+# 7. Force cache rebuild after regenerating results/ensemble/
+pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache
+```
+
+### 9.3 Key CLI Flags Reference ###
+
+| Flag | Default | Layer | Purpose |
+| :--- | :---: | :---: | :--- |
+| `--capital` | `15000.0` | All | Initial shared capital in USD (`$15k` minimal viable whole-share floor) |
+| `--layer2-mode` | `causal` | L2 | `causal` (zero hindsight), `prescreen` (full-history baseline screen + causal), or `off` |
+| `--directional-layer2` | `False` | L2 | Evaluate Layer 2 baseline eligibility separately for LONG vs SHORT (A/B testable) |
+| `--no-cold-start` | `False` | L2 | Block Cold-Start entries (`N < 4` baseline trades) until Layer 2 has `>= 4` resolved trades |
+| `--require-filter` | `None` | L3 | Comma-separated filter(s) required to confirm entry (e.g. `hyperbolic-pde-prime-ratio`) |
+| `--reason-mode` | `all` | L3 | `all`, `reversal-only`, or `continuation-only` |
+| `--max-concurrent` | `25` | L3 | Maximum concurrent open positions |
+| `--max-daily-entries` | `4` | L3 | Maximum new entries admitted per trading day (`0` disables) |
+| `--max-portfolio-heat` | `0.15` | L3 | Maximum aggregate open stop-risk heat as fraction of MTM equity (`0` disables) |
+| `--max-position-pct` | `0.05` | L4 | Maximum notional cap per position (`5%` default; `10%` recommended with `H-PDE-PRT` gate) |
+| `--risk-pct` | `0.01` | L4 | Base stop-loss equity risk per trade (`1%` default; `2%` recommended with `H-PDE-PRT` gate) |
+| `--target-vol` / `--vol-m-eff` | `0.12` / `15` | L4 | Volatility-parity sizing target (`--no-vol-target` disables) |
+| `--max-net-exposure` | `0.50` | L5 | Cap on `|GrossLong - GrossShort| / equity` (`0` disables) |
+| `--short-regime` | `all` | L5 | Macro gate for `SHORT` entries: `all`, `bear-sma200`, or `bear-sma50` (`Mkt < SMA50 & ret20 < 0`) |
+| `--sector-csv` | `None` | L5 | Optional `symbol,sector` CSV for `--max-sector-gross` (`0.25`) and `--max-sector-net` (`0.15`) |
+| `--corr-threshold` / `--max-corr-cluster` | `0.65` / `4` | L5 | Causal 60-day signed correlation cluster cap (`--no-corr-throttle` disables) |
+| `--no-regime-overlay` | `False` | L5 | Disables macro 20-day vol throttle and `SMA_200` bear-tape gate |
+| `--dd-tier1` / `--dd-tier2` | `8.0` / `12.0` | L5 | MTM drawdown circuit-breaker thresholds in `%` (`--no-dd-breaker` disables) |
+| `--direction-mode` | `both` | L6 | `both` (long & short) or `long-only` |
+| `--timeout` | `None` | L6 | Optional time-stop horizon (`w`, `2w`, `3w`, `4w`; keep `None` to preserve right-tail winners) |
+| `--reentry-cooldown` | `5` | L6 | Trading-day cooldown after an `SL` exit in the same direction |
+| `--apply-fees` / `--no-fees` | `True` | L6 | Includes full Alpaca brokerage fees and `5 bps` per-leg slippage |
+| `--output-csv` / `--output-trades` / `--output-equity` | `documents/portfolio-*.csv` | L6 | Summary metrics, trade log, and daily MTM equity curve CSVs |
+
+### 9.4 Empirical Shared-Capital Verification (`2017-03-10` to `2026-12-07`, `9.74` yrs, `1,223` Layer 1 Symbols, `\$15,000`, Full Fees) ###
+
+| Configuration (All Strictly Causal Unless Noted) | Trades | Win Rate | PF | Total Ret | CAGR | Ann Vol | Sharpe | MTM Max DD | Calmar | Beta | Pos Active Yrs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1. Layer 1 Only** (`L2–L6 OFF`, Both, `\$100k`) | 2,580 | 34.7% | 1.039 | +16.07% | +1.54% | 8.82% | +0.218 | 17.41% | +0.089 | +0.15 | 50.0% |
+| **2. L2 Causal + L3–L6** (Long-Only, All 4 Filters, `5%/1%`) | 521 | 34.4% | 1.242 | +15.52% | +1.49% | 4.16% | +0.378 | 7.94% | +0.188 | +0.12 | 55.6% (`5/9`) |
+| **3. + `--require-filter hyperbolic-pde-prime-ratio`** (Long, `5%/1%`) | 248 | 40.7% | 1.800 | +22.84% | +2.13% | 2.96% | +0.729 | **4.57%** | +0.467 | +0.09 | 66.7% (`6/9`) |
+| **4. Long + `H-PDE-PRT` Scaled** (`10%` pos, `2%` risk, `M_eff=8`) | **250** | **41.2%** | **1.817** | **+47.33%** | **+4.06%** | **5.34%** | **+0.773** | **8.20%** | **+0.494** | **+0.15** | **66.7% (`6/9`)** |
+| **5. Both + `--short-regime bear-sma50` + `H-PDE-PRT` Scaled** (`10%/2%`) | **316** | **40.5%** | **1.567** | **+44.39%** | **+3.84%** | **5.39%** | **+0.728** | **9.10%** | **+0.422** | **+0.13** | **77.8% (`7/9`)** |
+
+**Empirical A/B Findings (What Helped vs. What Hurt):**
+
+1. **Requiring `hyperbolic-pde-prime-ratio` Confirmation Was the #1 Sharpe Lever:** Strictly causal Sharpe jumped from **`+0.378` → `+0.773`** (**+104%**), Profit Factor jumped from **`1.242` → `1.817`**, Win Rate jumped from **`34.4%` → `41.2%`**, and total return tripled from **`+15.52%` → `+47.33%`** (`+4.06%` CAGR at only `5.34%` vol and `8.20%` MTM max DD).
+2. **Bear-Regime-Gated Shorts (`--short-regime bear-sma50`) Fixed the Short Leg:** Restricting shorts to `Mkt < SMA50 & ret20 < 0` lifted positive active calendar years to **`7/9` (`77.8%`, exceeding the `>= 75%` institutional target)** while keeping `PF = 1.567`, `Sharpe = +0.728`, `Beta = +0.133`, and `Max DD = 9.10%`.
+3. **What A/B Testing Rejected (Keep Disabled by Default):**
+   - **Time-stops (`--timeout 2w`/`3w`):** Collapsed PF from `1.253` → `1.007` (`Sharpe 0.029`) by prematurely cutting right-tail winners before TP.
+   - **Splitting Layer 2 by direction (`--directional-layer2`):** Collapsed PF from `1.253` → `1.004` by halving baseline sample counts per symbol; combined-direction Layer 2 better measures whether a stock's microstructure respects NIG barriers.
+   - **Macro vol throttling (`--no-regime-overlay` beats default):** Scaling down during high-vol dislocations cut sizing during the strategy's strongest alpha regime (`2020`: `+21.94%` long-only, `+24.77%` with bear-sma50 shorts).

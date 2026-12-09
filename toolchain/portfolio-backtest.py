@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
 """
-ALPACA DAILY ENSEMBLE PORTFOLIO BACKTESTER (CAUSAL)
+ALPACA DAILY ENSEMBLE INSTITUTIONAL PORTFOLIO BACKTESTER (CAUSAL)
 
-Retains only the two dominant filters:
-  - FILTER_SET_A = ('hyperbolic-general',)
-  - FILTER_SET_B = ('gaussian',)
-
-Supports:
-  - 'intersection': requires agreement between 'hyperbolic-general' and 'gaussian' per generator
-  - 'all': sums signals across ('gaussian', 'hyperbolic-general') x generators
-  - 'hyperbolic-general' or 'gaussian': single-filter ensemble across generators
-Allocates no more than 5% of capital per position (MAX_POSITION_PCT = 0.05).
+Shared-capital portfolio simulator implementing Layers 2-6 of documents/PortfolioContruction.md
+on top of the Hyperbolic-Only 4 signal engine:
+  - Layer 2: Strictly causal walk-forward baseline eligibility (decayed PF, Empirical Bayes E(R),
+             whipsaw rate, Cold-Start PDE confirmation, Active/High-Conviction/Probation tiers)
+             with baseline transactions strictly excluded from portfolio execution.
+  - Layer 3: Cross-sectional Composite Conviction Score S_i(t), filter-family priors,
+             daily admission cap (K_max), concurrent position cap (M_max), and concurrent
+             stop-risk portfolio heat ceiling.
+  - Layer 4: Dual Volatility-Parity (sigma_target = 12%, M_eff = 15) + Stop-Risk + Notional
+             position sizing scaled by macro regime volatility.
+  - Layer 5: Dynamic net-exposure band, optional GICS sector gross/net caps, strictly causal
+             60-day pairwise return correlation cluster throttling, macro volatility & SMA_200
+             bear-tape REVERSAL gate, and 8% / 12% MTM drawdown circuit breaker.
+  - Layer 6: Open-inside-channel / gap-past-stop guard, stop-out re-entry cooldown, full Alpaca
+             brokerage fees + slippage, and daily mark-to-market institutional reporting (CAGR,
+             Sharpe, Sortino, Calmar, Max DD, Beta, Annualized Fee Drag, Calendar-Year Table).
 """
 
 import argparse
+import csv
+import datetime
 import math
 import os
 import pickle
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from multiprocessing import Pool, cpu_count
 from pathlib import Path
 
@@ -37,8 +46,30 @@ from ensemble import (
     MIN_RECORDS,
     MIN_RR_RATIO,
     MIN_TP_PCT,
+    SLIPPAGE_BPS,
     GENERATOR_NAMES,
     FILTER_NAMES,
+    PLAY_BASELINE_FILTER,
+    PLAY_HYPERBOLIC_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+    LAYER2_DECAY_GAMMA,
+    LAYER2_BAYES_PRIOR_N0,
+    LAYER2_BAYES_PRIOR_MU0,
+    LAYER2_MIN_RESOLVED,
+    LAYER2_MIN_PF,
+    LAYER2_HIGH_CONV_PF,
+    LAYER2_MAX_WHIPSAW_PCT,
+    LAYER2_COLD_START_RISK,
+    LAYER2_HIGH_CONV_RISK,
+    PDE_CONFIRM_FILTERS,
+    REVERSAL_MAX_TURNAROUND_RATIO,
+    REVERSAL_MAX_OVERSHOOT_SL_RATIO,
+    REVERSAL_SL_CUSHION_FRAC,
+    CONTINUOUS_TAIL_RISK_SL_SCALE,
+    CONTINUOUS_HIGH_FREQ_NU,
+    compute_weighted_velocity_series,
     is_split_discontinuity,
     compute_optimal_leverage,
     compute_alpaca_fees_and_costs,
@@ -46,60 +77,405 @@ from ensemble import (
     score_signal_candidate,
 )
 
-DEFAULT_MAX_POSITION_PCT = 0.05  # Max 5% of capital per trade
-DEFAULT_MIN_R2 = 0.50            # Minimum mean QR coherence R^2 in continuous transform mode
-DEFAULT_MAX_COEFF_DRIFT = 6.0    # Maximum structural-break coefficient drift in continuous mode
-DEFAULT_MIN_PRED_Z = -0.50       # Veto trades when forward Fourier synthesis opposes direction by > 0.5 sigma
-DEFAULT_MIN_PRICE = 10.0         # Causal minimum decision close price ($) to exclude penny/micro-cap drag
+# ==============================================================================
+# PORTFOLIO CONSTRUCTION DEFAULTS (PortfolioContruction.md Layers 2-6)
+# ==============================================================================
+
+DEFAULT_MAX_POSITION_PCT = 0.10       # Layer 4: Max 10% notional per trade (A/B optimal w/ H-PDE-PRT)
+DEFAULT_RISK_PCT = 0.02               # Layer 4: Base 2.0% stop-risk per trade (A/B optimal w/ H-PDE-PRT)
+DEFAULT_MAX_CONCURRENT = 25           # Layer 3: Max concurrent open positions
+DEFAULT_MAX_DAILY_ENTRIES = 4         # Layer 3: Max new admissions per trading day
+DEFAULT_MAX_PORTFOLIO_HEAT = 0.25     # Layer 3: Max aggregate open stop-risk heat (25% of equity)
+DEFAULT_LEVERAGE_CAP = 1.5            # Layer 3: Max gross portfolio notional / equity (1.5x)
+DEFAULT_TARGET_VOL = 0.12             # Layer 4: 12% annualized portfolio vol target
+DEFAULT_VOL_M_EFF = 8.0               # Layer 4: Target effective independent positions (A/B optimal)
+DEFAULT_VOL_FLOOR = 0.08              # Layer 4: Annualized single-stock vol floor (8%)
+DEFAULT_MAX_NET_EXPOSURE = 0.0        # Layer 5: 0 disables net cap (default for long-only; pass 0.50 for both)
+DEFAULT_MAX_SECTOR_GROSS = 0.25       # Layer 5: <= 25% gross notional per sector
+DEFAULT_MAX_SECTOR_NET = 0.15         # Layer 5: <= 15% net notional per sector
+DEFAULT_CORR_WINDOW = 60              # Layer 5: Trailing 60-day causal correlation window
+DEFAULT_CORR_THRESHOLD = 0.65         # Layer 5: Same-direction correlation cluster threshold
+DEFAULT_MAX_CORR_CLUSTER = 4          # Layer 5: Max open positions correlated >= threshold
+DEFAULT_ENABLE_REGIME_OVERLAY = False # Layer 5: Off by default (A/B proved vol throttling hurts dislocation alpha)
+DEFAULT_DIRECTION_MODE = "long-only"  # Layer 6: A/B optimal direction (use --direction-mode both --short-regime bear-sma50)
+DEFAULT_REQUIRE_FILTER = PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER  # Layer 3: A/B optimal confirmation filter (pass 'any' to disable)
+DEFAULT_DD_TIER1_PCT = 8.0            # Layer 5: DD >= 8% halves risk & caps concurrent to 12
+DEFAULT_DD_TIER2_PCT = 12.0           # Layer 5: DD >= 12% throttles risk to 0.25x & requires PDE/High-Conviction
+DEFAULT_REENTRY_COOLDOWN = 5          # Layer 6: 5-day cooldown after SL in same direction
+
+DEFAULT_MIN_R2 = 0.50                 # Minimum mean QR coherence R^2 in continuous transform mode
+DEFAULT_MAX_COEFF_DRIFT = 6.0         # Maximum structural-break coefficient drift
+DEFAULT_MIN_PRED_Z = -0.50            # Veto trades when forward Fourier synthesis opposes direction
+DEFAULT_MIN_PRICE = 10.0              # Layer 1: Causal minimum decision close price ($)
 
 TRANSFORM_FILTER_NAMES = (
     # "gaussian-general",
-    "hyperbolic-general",
+    PLAY_HYPERBOLIC_GENERAL_FILTER,
     # "gaussian-matrix-product",
     # "hyperbolic-matrix-product",
     # "gaussian-prime-ratio",
-    "hyperbolic-prime-ratio",
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
     # "gaussian-pde-matrix-product",
-    "hyperbolic-pde-matrix-product",
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
     # "gaussian-pde-prime-ratio",
-    "hyperbolic-pde-prime-ratio",
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
 )
 
-TRANSFORM_FAMILY_PAIRS = (
-    # ("gaussian-general", "hyperbolic-general"),
-    # ("gaussian-matrix-product", "hyperbolic-matrix-product"),
-    # ("gaussian-prime-ratio", "hyperbolic-prime-ratio"),
-    # ("gaussian-pde-matrix-product", "hyperbolic-pde-matrix-product"),
-    # ("gaussian-pde-prime-ratio", "hyperbolic-pde-prime-ratio"),
-)
+TRANSFORM_FAMILY_PAIRS = ()
 
-FILTER_SET_A = (
-    "hyperbolic-general",
-)
+FILTER_FAMILY_WEIGHTS = {
+    PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER: 1.25,
+    PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER: 1.20,
+    PLAY_HYPERBOLIC_PRIME_RATIO_FILTER: 1.05,
+    PLAY_HYPERBOLIC_GENERAL_FILTER: 0.90,
+}
 
-FILTER_SET_B = (
-    "gaussian-general",
-)
+FILTER_SET_A = (PLAY_HYPERBOLIC_GENERAL_FILTER,)
+FILTER_SET_B = ("gaussian-general",)
+
+CACHE_SCHEMA_VERSION = "v3_l2_l5"
+
+
+# ==============================================================================
+# LAYER 2 — CAUSAL WALK-FORWARD BASELINE ELIGIBILITY HELPERS
+# ==============================================================================
+
+
+def compute_layer2_state_by_date(
+    events,
+    up_to_date: str = None,
+    direction_filter: int = None,
+    allow_cold_start: bool = True,
+) -> dict:
+    """
+    Compute Layer 2 causal walk-forward eligibility metrics strictly prior to/on up_to_date.
+    Each event tuple is (exit_date_str, check_end_date_str, r_mult, hit_sl, is_whipsaw[, direction]).
+    When direction_filter in {1, -1} is provided and events contain direction (6-tuples),
+    evaluates eligibility strictly over baseline trades in that same direction.
+    """
+    if direction_filter in (1, -1):
+        ev_src = [ev for ev in events if (len(ev) < 6 or ev[5] == direction_filter)]
+    else:
+        ev_src = events
+
+    if up_to_date is None:
+        r_vals = [float(ev[2]) for ev in ev_src]
+        sl_events = [ev for ev in ev_src if ev[3]]
+    else:
+        r_vals = [float(ev[2]) for ev in ev_src if ev[0] <= up_to_date]
+        sl_events = [ev for ev in ev_src if ev[3] and ev[1] <= up_to_date]
+
+    n_trades = len(r_vals)
+    sl_total = len(sl_events)
+    sl_whipsaw = sum(1 for ev in sl_events if ev[4])
+    whipsaw_pct = (sl_whipsaw / sl_total) * 100.0 if sl_total > 0 else 0.0
+
+    pos_w = 0.0
+    neg_w = 0.0
+    for idx_r, r_val in enumerate(r_vals):
+        w = LAYER2_DECAY_GAMMA ** (n_trades - 1 - idx_r)
+        if r_val > 0.0:
+            pos_w += w * r_val
+        elif r_val < 0.0:
+            neg_w += w * (-r_val)
+    pf = (pos_w / (neg_w + 1e-9)) if pos_w > 0.0 else 0.0
+    e_bayes = (sum(r_vals) + LAYER2_BAYES_PRIOR_N0 * LAYER2_BAYES_PRIOR_MU0) / (
+        n_trades + LAYER2_BAYES_PRIOR_N0
+    )
+
+    if n_trades < LAYER2_MIN_RESOLVED:
+        if allow_cold_start:
+            eligible = True
+            tier = "COLD_START"
+            require_pde = True
+            risk_mult = LAYER2_COLD_START_RISK
+        else:
+            eligible = False
+            tier = "COLD_START_BLOCKED"
+            require_pde = True
+            risk_mult = 0.0
+    elif (
+        pf >= LAYER2_MIN_PF
+        and e_bayes > 0.0
+        and whipsaw_pct < LAYER2_MAX_WHIPSAW_PCT
+    ):
+        eligible = True
+        tier = "HIGH_CONVICTION" if pf >= LAYER2_HIGH_CONV_PF else "ACTIVE"
+        require_pde = False
+        risk_mult = LAYER2_HIGH_CONV_RISK if pf >= LAYER2_HIGH_CONV_PF else 1.0
+    else:
+        eligible = False
+        tier = "PROBATION"
+        require_pde = False
+        risk_mult = 0.0
+
+    return {
+        "eligible": eligible,
+        "tier": tier,
+        "require_pde": require_pde,
+        "risk_mult": risk_mult,
+        "n_trades": n_trades,
+        "pf": pf,
+        "e_bayes": e_bayes,
+        "whipsaw_pct": whipsaw_pct,
+    }
+
+
+def simulate_baseline_events_from_arrays(
+    timestamps: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    baseline_by_bar: dict,
+    drift_barriers: bool = True,
+    min_price: float = DEFAULT_MIN_PRICE,
+) -> list:
+    """
+    Simulate non-overlapping baseline trades across all baseline generator streams to build
+    each symbol's chronological Layer 2 eligibility history:
+      [(exit_date, check_end_date, r_mult, hit_sl, is_whipsaw), ...]
+    Baseline transactions are NEVER traded in the portfolio; they feed Layer 2 state only.
+    """
+    n = len(timestamps)
+    if n < MIN_RECORDS or not baseline_by_bar:
+        return []
+
+    capital = float(INITIAL_CAPITAL)
+    active_until = -1
+    events = []
+
+    for t in sorted(baseline_by_bar.keys()):
+        if t <= active_until or t + 1 >= n:
+            continue
+        if capital <= 0.0:
+            break
+
+        dec_price = float(closes[t])
+        if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
+            continue
+
+        cands = baseline_by_bar[t]
+        dir_counts = Counter(c[0] for c in cands)
+        total_cands = max(len(cands), 1)
+        best = None
+        best_score = -1.0
+
+        for direction, w, x_min_val, x_max_val, delta, mu, sigma, r_val in cands:
+            tp_price, sl_price = compute_barriers(
+                direction,
+                dec_price,
+                x_min_val,
+                x_max_val,
+                delta,
+                mu=mu,
+                window_size=w,
+                apply_drift_shift=drift_barriers,
+            )
+            if tp_price is None or sl_price is None:
+                continue
+            tp_dist = direction * (tp_price - dec_price)
+            sl_dist = direction * (dec_price - sl_price)
+            if (
+                sl_dist <= 0.0
+                or tp_dist <= 0.0
+                or (tp_dist / sl_dist) < MIN_RR_RATIO
+                or (tp_dist / dec_price) < MIN_TP_PCT
+            ):
+                continue
+
+            r_sq = r_val * r_val
+            lev = compute_optimal_leverage(
+                direction=direction,
+                entry_price=dec_price,
+                sl_price=sl_price,
+                tp_price=tp_price,
+                x_min=x_min_val,
+                x_max=x_max_val,
+                delta=delta,
+                mu=mu,
+                sigma=sigma,
+                r_sq=r_sq,
+                max_leverage=MAX_LEVERAGE,
+            )
+            shares = float(math.floor(min(
+                (capital * RISK_PCT * lev) / sl_dist,
+                (capital * 0.25 * lev) / dec_price,
+            )))
+            if shares < 1.0:
+                continue
+
+            unit_fee = compute_alpaca_fees_and_costs(1.0, dec_price, tp_price, direction)
+            pos_fee = compute_alpaca_fees_and_costs(shares, dec_price, tp_price, direction)
+            if delta < max(unit_fee["per_share_cost"], pos_fee["per_share_cost"]):
+                continue
+
+            sc = score_signal_candidate(
+                direction=direction,
+                entry_price=dec_price,
+                tp_price=tp_price,
+                sl_price=sl_price,
+                x_min=x_min_val,
+                x_max=x_max_val,
+                delta=delta,
+                mu=mu,
+                sigma=sigma,
+                r_sq=r_sq,
+                window_size=w,
+                consensus_ratio=dir_counts[direction] / total_cands,
+                filter_agreement_ratio=1.0,
+                selectivity=0.5,
+            )
+            if sc > best_score:
+                best_score = sc
+                best = (direction, w, tp_price, sl_price, shares)
+
+        if best is None:
+            continue
+
+        direction, w, tp_price, sl_price, shares = best
+        entry_price = float(opens[t + 1])
+        if not np.isfinite(entry_price) or entry_price <= 0.0:
+            continue
+        if is_split_discontinuity(dec_price, entry_price, float(highs[t + 1]), float(lows[t + 1])):
+            continue
+        # Open-inside-channel / gap-past-stop guard
+        if direction * (tp_price - entry_price) <= 0.0 or direction * (entry_price - sl_price) <= 0.0:
+            continue
+
+        exit_idx = n - 1
+        exit_price = float(closes[n - 1])
+        exit_reason = "TIMEOUT"
+
+        for idx in range(t + 1, n):
+            bo = float(opens[idx])
+            bh = float(highs[idx])
+            bl = float(lows[idx])
+            bc = float(closes[idx])
+            if idx > (t + 1) and is_split_discontinuity(float(closes[idx - 1]), bo, bh, bl):
+                exit_idx = idx - 1
+                exit_price = float(closes[idx - 1])
+                exit_reason = "TIMEOUT"
+                break
+            if direction == 1:
+                if bo <= sl_price:
+                    exit_idx, exit_price, exit_reason = idx, bo, "SL"; break
+                if bo >= tp_price:
+                    exit_idx, exit_price, exit_reason = idx, bo, "TP"; break
+                if bl <= sl_price:
+                    exit_idx, exit_price, exit_reason = idx, sl_price, "SL"; break
+                if bh >= tp_price:
+                    exit_idx, exit_price, exit_reason = idx, tp_price, "TP"; break
+            else:
+                if bo >= sl_price:
+                    exit_idx, exit_price, exit_reason = idx, bo, "SL"; break
+                if bo <= tp_price:
+                    exit_idx, exit_price, exit_reason = idx, bo, "TP"; break
+                if bh >= sl_price:
+                    exit_idx, exit_price, exit_reason = idx, sl_price, "SL"; break
+                if bl <= tp_price:
+                    exit_idx, exit_price, exit_reason = idx, tp_price, "TP"; break
+            if idx == n - 1:
+                exit_idx, exit_price, exit_reason = idx, bc, "TIMEOUT"; break
+
+        fees = compute_alpaca_fees_and_costs(shares, entry_price, exit_price, direction)["total_cost"]
+        net_pnl = shares * (exit_price - entry_price) * direction - fees
+        risk_dollars = max(shares * abs(entry_price - sl_price), 1e-6)
+        r_mult = net_pnl / risk_dollars
+
+        hit_sl = (exit_reason == "SL")
+        is_whipsaw = False
+        check_end_idx = exit_idx
+        if hit_sl:
+            check_end_idx = min(max(t + int(w), exit_idx), n - 1)
+            for k_w in range(exit_idx + 1, check_end_idx + 1):
+                if (direction == 1 and highs[k_w] >= tp_price) or (direction == -1 and lows[k_w] <= tp_price):
+                    is_whipsaw = True
+                    break
+
+        events.append((
+            str(timestamps[exit_idx]),
+            str(timestamps[check_end_idx]),
+            float(r_mult),
+            bool(hit_sl),
+            bool(is_whipsaw),
+            int(direction),
+        ))
+        capital += net_pnl
+        active_until = exit_idx
+
+    return events
+
+
+def compute_causal_vol20_and_returns(closes: np.ndarray):
+    """
+    Strictly causal daily simple returns (split-clipped at +-25%) and trailing 20-day
+    annualized realized volatility (using closes up to and including bar t).
+    """
+    n = len(closes)
+    ret1 = np.zeros(n, dtype=np.float32)
+    vol20 = np.full(n, 0.25, dtype=np.float32)
+    if n < 2:
+        return ret1, vol20
+
+    prev = closes[:-1]
+    curr = closes[1:]
+    valid = (prev > 0.0) & (curr > 0.0) & np.isfinite(prev) & np.isfinite(curr)
+    raw_r = np.zeros(n - 1, dtype=np.float64)
+    raw_r[valid] = (curr[valid] - prev[valid]) / prev[valid]
+    # Mask split jumps > 300% or drops > 75%
+    ratio = np.ones(n - 1, dtype=np.float64)
+    ratio[valid] = np.maximum(curr[valid] / prev[valid], prev[valid] / curr[valid])
+    raw_r[ratio >= 4.0] = 0.0
+    ret1[1:] = np.clip(raw_r, -0.25, 0.25).astype(np.float32)
+
+    # Vectorized rolling 20-day std via cumsum
+    r64 = ret1.astype(np.float64)
+    cs = np.concatenate(([0.0], np.cumsum(r64)))
+    cs2 = np.concatenate(([0.0], np.cumsum(r64 * r64)))
+    win = 20
+    if n > win:
+        idx = np.arange(win, n)
+        sum_r = cs[idx + 1] - cs[idx + 1 - win]
+        sum_r2 = cs2[idx + 1] - cs2[idx + 1 - win]
+        var = np.maximum((sum_r2 - (sum_r * sum_r) / win) / (win - 1), 1e-10)
+        vol20[idx] = np.clip(np.sqrt(var) * math.sqrt(252.0), 0.05, 2.50).astype(np.float32)
+    return ret1, vol20
+
+
+# ==============================================================================
+# DATA DISCOVERY & PARALLEL SYMBOL LOADING
+# ==============================================================================
 
 
 def fast_discover_symbol_files(
     input_dir: Path,
-    filter_mode: str = "intersection",
+    filter_mode: str = "all",
     transform_mode: str = "continuous",
+    include_baseline: bool = True,
 ) -> dict:
     """Fast directory scan using os.listdir to avoid per-file stat() overhead on external volumes."""
     symbol_map = defaultdict(list)
     if transform_mode == "continuous":
-        active_filters = FILTER_NAMES  # needs baseline + all 10 transform filters
+        active_filters = FILTER_NAMES  # baseline + active transform filters
     elif filter_mode == "all":
-        active_filters = TRANSFORM_FILTER_NAMES
+        active_filters = FILTER_NAMES if include_baseline else TRANSFORM_FILTER_NAMES
     elif filter_mode == "intersection":
-        active_filters = tuple(dict.fromkeys(list(FILTER_SET_A) + list(FILTER_SET_B)))
+        base_set = list(FILTER_SET_A) + list(FILTER_SET_B)
+        if include_baseline:
+            base_set.append(PLAY_BASELINE_FILTER)
+        active_filters = tuple(dict.fromkeys(base_set))
     elif "+" in filter_mode or "," in filter_mode:
         sep = "+" if "+" in filter_mode else ","
-        active_filters = tuple(f.strip() for f in filter_mode.split(sep) if f.strip() in FILTER_NAMES)
+        parts = [f.strip() for f in filter_mode.split(sep) if f.strip() in FILTER_NAMES]
+        if include_baseline and PLAY_BASELINE_FILTER not in parts:
+            parts.append(PLAY_BASELINE_FILTER)
+        active_filters = tuple(parts)
     else:
-        active_filters = (filter_mode,) if filter_mode in FILTER_NAMES else TRANSFORM_FILTER_NAMES
+        parts = [filter_mode] if filter_mode in FILTER_NAMES else list(TRANSFORM_FILTER_NAMES)
+        if include_baseline and PLAY_BASELINE_FILTER not in parts:
+            parts.append(PLAY_BASELINE_FILTER)
+        active_filters = tuple(parts)
 
     for gen_name in GENERATOR_NAMES:
         gen_dir = input_dir / gen_name
@@ -119,8 +495,7 @@ def fast_discover_symbol_files(
 
 def _parse_active_signals_from_csv(csv_path: str, ts_to_idx: dict, candidate_bars: set = None) -> dict:
     """
-    Returns {t_idx: (direction, w, x_min, x_max, delta, mu, sigma, r_sq)} for active signal rows.
-    If candidate_bars is provided, only retains bars in candidate_bars.
+    Returns {t_idx: (direction, w, x_min, x_max, delta, mu, sigma, r_sq, reason)} for active signal rows.
     """
     out = {}
     try:
@@ -135,6 +510,7 @@ def _parse_active_signals_from_csv(csv_path: str, ts_to_idx: dict, candidate_bar
             i_sigma = col_idx.get("σ", -1)
             i_delta = col_idx.get("δ", -1)
             i_sig = col_idx["signal"]
+            i_reason = col_idx.get("reason", -1)
             i_win = col_idx["window_size"]
             i_r = col_idx.get("r", -1)
             i_r2 = col_idx.get("r_squared", -1)
@@ -163,6 +539,11 @@ def _parse_active_signals_from_csv(csv_path: str, ts_to_idx: dict, candidate_bar
                     r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
                     r2_raw = float(parts[i_r2]) if i_r2 >= 0 and len(parts) > i_r2 and parts[i_r2] else 0.0
                     r_sq_val = float(np.clip(r2_raw, 0.0, 1.0)) if (np.isfinite(r2_raw) and r2_raw > 0.0) else (r_val * r_val)
+                    reason_str = (
+                        parts[i_reason].strip().upper()
+                        if i_reason >= 0 and len(parts) > i_reason and parts[i_reason].strip().upper() in ("REVERSAL", "CONTINUATION")
+                        else "CONTINUATION"
+                    )
                     out[t_idx] = (
                         int(float(sig_str)),
                         w,
@@ -172,229 +553,60 @@ def _parse_active_signals_from_csv(csv_path: str, ts_to_idx: dict, candidate_bar
                         float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
                         float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
                         r_sq_val,
+                        reason_str,
                     )
     except Exception:
         return {}
     return out
 
 
-def scan_intersection_signals_task(task_tuple):
-    """
-    Computes the strict intersection across all filters in A and all filters in B
-    for each generator on each bar t, then sums the surviving generator directions.
-    Uses short-circuit evaluation starting from the most selective filters in A
-    ('hyperbolic-general', 'gaussian') before checking B.
-    """
-    sym, symbol_entries, ts_to_idx = task_tuple
-    # Group paths by generator -> filter -> csv_path
-    by_gen = defaultdict(dict)
-    for gen_name, fil_name, csv_path in symbol_entries:
-        by_gen[gen_name][fil_name] = csv_path
-
-    required_a = list(FILTER_SET_A)
-    required_b = list(FILTER_SET_B)
-    ordered_a = required_a
-    ordered_b = required_b
-
-    active_by_bar = defaultdict(list)
-
-    for gen_name, fil_map in by_gen.items():
-        if not all(f in fil_map for f in required_a) or not all(f in fil_map for f in required_b):
-            continue
-
-        # 1. Intersect all filters in Set A
-        surviving_a = None
-        for f_name in ordered_a:
-            f_sigs = _parse_active_signals_from_csv(
-                fil_map[f_name],
-                ts_to_idx,
-                candidate_bars=set(surviving_a.keys()) if surviving_a is not None else None,
-            )
-            if surviving_a is None:
-                surviving_a = f_sigs
-            else:
-                # Must match both bar index and exact non-zero signal direction
-                surviving_a = {
-                    t_idx: info
-                    for t_idx, info in surviving_a.items()
-                    if t_idx in f_sigs and f_sigs[t_idx][0] == info[0]
-                }
-            if not surviving_a:
-                break
-
-        if not surviving_a:
-            continue
-
-        # 2. Intersect all filters in Set B and require sign(A) == sign(B) != 0
-        surviving_ab = surviving_a
-        for f_name in ordered_b:
-            f_sigs = _parse_active_signals_from_csv(
-                fil_map[f_name],
-                ts_to_idx,
-                candidate_bars=set(surviving_ab.keys()),
-            )
-            surviving_ab = {
-                t_idx: info
-                for t_idx, info in surviving_ab.items()
-                if t_idx in f_sigs and f_sigs[t_idx][0] == info[0]
-            }
-            if not surviving_ab:
-                break
-
-        if not surviving_ab:
-            continue
-
-        for t_idx, info in surviving_ab.items():
-            active_by_bar[t_idx].append((*info, gen_name, "A_cap_B"))
-
-    if not active_by_bar:
-        return sym, None
-
-    total_models = len(GENERATOR_NAMES)
-    aggregated_signals = {}
-    for t_idx, model_list in active_by_bar.items():
-        sig_sum = sum(m[0] for m in model_list)
-        if sig_sum == 0:
-            continue
-        direction = 1 if sig_sum > 0 else -1
-        agreeing = [m for m in model_list if m[0] == direction]
-        if not agreeing:
-            continue
-
-        w_mean = int(round(float(np.mean([m[1] for m in agreeing]))))
-        x_min_mean = float(np.mean([m[2] for m in agreeing]))
-        x_max_mean = float(np.mean([m[3] for m in agreeing]))
-        delta_mean = float(np.mean([m[4] for m in agreeing]))
-        mu_mean = float(np.mean([m[5] for m in agreeing]))
-        sigma_mean = float(np.mean([m[6] for m in agreeing]))
-        r_sq_mean = float(np.mean([m[7] for m in agreeing]))
-        gens_agreeing = len(set(m[8] for m in agreeing))
-
-        aggregated_signals[t_idx] = {
-            "direction": direction,
-            "signal_sum": sig_sum,
-            "abs_sum": abs(sig_sum),
-            "agreeing_models": len(agreeing),
-            "total_models": total_models,
-            "gens_agreeing": gens_agreeing,
-            "window_size": max(w_mean, 1),
-            "x_min": x_min_mean,
-            "x_max": x_max_mean,
-            "delta": delta_mean,
-            "mu": mu_mean,
-            "sigma": sigma_mean,
-            "r_sq": r_sq_mean,
-        }
-
-    if not aggregated_signals:
-        return sym, None
-
-    return sym, aggregated_signals
-
-
-def scan_active_signals_only_task(task_tuple):
-    """
-    Fast scan of only active signal rows (signal in {1, -1}) across a subset of
-    filter CSVs when base OHLC arrays are already cached.
-    """
-    sym, symbol_entries, ts_to_idx = task_tuple
-    total_models = len(symbol_entries)
-    active_by_bar = defaultdict(list)
-
-    for gen_name, fil_name, csv_path in symbol_entries:
-        f_sigs = _parse_active_signals_from_csv(csv_path, ts_to_idx)
-        for t_idx, info in f_sigs.items():
-            active_by_bar[t_idx].append((*info, gen_name, fil_name))
-
-    if not active_by_bar:
-        return sym, None
-
-    aggregated_signals = {}
-    for t_idx, model_list in active_by_bar.items():
-        sig_sum = sum(m[0] for m in model_list)
-        if sig_sum == 0:
-            continue
-        direction = 1 if sig_sum > 0 else -1
-        agreeing = [m for m in model_list if m[0] == direction]
-        if not agreeing:
-            continue
-
-        w_mean = int(round(float(np.mean([m[1] for m in agreeing]))))
-        x_min_mean = float(np.mean([m[2] for m in agreeing]))
-        x_max_mean = float(np.mean([m[3] for m in agreeing]))
-        delta_mean = float(np.mean([m[4] for m in agreeing]))
-        mu_mean = float(np.mean([m[5] for m in agreeing]))
-        sigma_mean = float(np.mean([m[6] for m in agreeing]))
-        r_sq_mean = float(np.mean([m[7] for m in agreeing]))
-        gens_agreeing = len(set(m[8] for m in agreeing))
-
-        aggregated_signals[t_idx] = {
-            "direction": direction,
-            "signal_sum": sig_sum,
-            "abs_sum": abs(sig_sum),
-            "agreeing_models": len(agreeing),
-            "total_models": total_models,
-            "gens_agreeing": gens_agreeing,
-            "window_size": max(w_mean, 1),
-            "x_min": x_min_mean,
-            "x_max": x_max_mean,
-            "delta": delta_mean,
-            "mu": mu_mean,
-            "sigma": sigma_mean,
-            "r_sq": r_sq_mean,
-        }
-
-    if not aggregated_signals:
-        return sym, None
-
-    return sym, aggregated_signals
-
-
 def load_symbol_ensemble_sum_task(task_tuple):
     """
-    Loads all (generator, filter) CSVs for a single symbol using fast line parsing,
-    sums the daily signal directions (-1, 0, 1) across models at each bar t, and
-    extracts the barrier/moment parameters from the models agreeing with sign(sum).
+    Binary-mode parallel loader: loads OHLC, builds Layer 2 baseline events strictly from
+    'baseline' CSVs, and aggregates tradable binary signals ONLY from non-baseline transform filters.
     """
     sym, symbol_entries = task_tuple
     if not symbol_entries:
         return None
 
     timestamps = None
-    opens = None
-    highs = None
-    lows = None
-    closes = None
+    opens = highs = lows = closes = None
     ts_to_idx = None
     n = 0
-    total_models = len(symbol_entries)
 
+    baseline_by_bar = defaultdict(list)
     active_by_bar = defaultdict(list)
+    non_baseline_entries = [(g, f, p) for (g, f, p) in symbol_entries if f != PLAY_BASELINE_FILTER]
+    total_models = max(len(non_baseline_entries), 1)
 
-    for gen_name, fil_name, csv_path in symbol_entries:
+    # Order baseline first so base OHLC is initialized cleanly
+    ordered_entries = sorted(symbol_entries, key=lambda x: (0 if x[1] == PLAY_BASELINE_FILTER else 1, x[0], x[1]))
+
+    for gen_name, fil_name, csv_path in ordered_entries:
         try:
             with open(csv_path, "r", encoding="utf-8") as f:
                 header_line = f.readline()
                 if not header_line:
                     continue
-                if timestamps is None:
-                    cols = [c.strip().lower() for c in header_line.split(",")]
-                    col_idx = {c: i for i, c in enumerate(cols)}
-                    i_ts = col_idx["timestamp"]
-                    i_open = col_idx["open"]
-                    i_high = col_idx["high"]
-                    i_low = col_idx["low"]
-                    i_close = col_idx["close"]
-                    i_mu = col_idx.get("μ", -1)
-                    i_sigma = col_idx.get("σ", -1)
-                    i_delta = col_idx.get("δ", -1)
-                    i_sig = col_idx["signal"]
-                    i_win = col_idx["window_size"]
-                    i_r = col_idx.get("r", -1)
-                    i_r2 = col_idx.get("r_squared", -1)
-                    i_xmin = col_idx["x_min"]
-                    i_xmax = col_idx["x_max"]
+                cols = [c.strip().lower() for c in header_line.split(",")]
+                col_idx = {c: i for i, c in enumerate(cols)}
+                i_ts = col_idx["timestamp"]
+                i_open = col_idx["open"]
+                i_high = col_idx["high"]
+                i_low = col_idx["low"]
+                i_close = col_idx["close"]
+                i_mu = col_idx.get("μ", -1)
+                i_sigma = col_idx.get("σ", -1)
+                i_delta = col_idx.get("δ", -1)
+                i_sig = col_idx["signal"]
+                i_reason = col_idx.get("reason", -1)
+                i_win = col_idx["window_size"]
+                i_r = col_idx.get("r", -1)
+                i_r2 = col_idx.get("r_squared", -1)
+                i_xmin = col_idx["x_min"]
+                i_xmax = col_idx["x_max"]
 
+                if timestamps is None:
                     rows = []
                     for line in f:
                         parts = line.rstrip("\r\n").split(",")
@@ -410,61 +622,58 @@ def load_symbol_ensemble_sum_task(task_tuple):
                     lows = np.array([float(r[i_low]) for r in rows], dtype=np.float64)
                     closes = np.array([float(r[i_close]) for r in rows], dtype=np.float64)
                     ts_to_idx = {timestamps[idx]: idx for idx in range(n)}
-
-                    for idx, parts in enumerate(rows):
-                        sig_str = parts[i_sig]
-                        if sig_str in ("1", "-1", "1.0", "-1.0"):
-                            w = int(float(parts[i_win]))
-                            if w < 1:
-                                continue
-                            r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
-                            r2_raw = float(parts[i_r2]) if i_r2 >= 0 and len(parts) > i_r2 and parts[i_r2] else 0.0
-                            r_sq_val = float(np.clip(r2_raw, 0.0, 1.0)) if (np.isfinite(r2_raw) and r2_raw > 0.0) else (r_val * r_val)
-                            active_by_bar[idx].append((
-                                int(float(sig_str)),
-                                w,
-                                float(parts[i_xmin]),
-                                float(parts[i_xmax]),
-                                float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0,
-                                float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
-                                float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
-                                r_sq_val,
-                                gen_name,
-                                fil_name,
-                            ))
+                    row_iter = enumerate(rows)
                 else:
-                    for line in f:
-                        parts = line.rstrip("\r\n").split(",")
-                        if len(parts) <= i_xmax:
-                            continue
-                        sig_str = parts[i_sig]
-                        if sig_str in ("1", "-1", "1.0", "-1.0"):
+                    def _iter_rows(fh):
+                        for line in fh:
+                            if ",0," in line:
+                                parts = line.rstrip("\r\n").split(",")
+                                if len(parts) <= i_xmax or parts[i_sig] == "0":
+                                    continue
+                            else:
+                                parts = line.rstrip("\r\n").split(",")
+                                if len(parts) <= i_xmax:
+                                    continue
                             t_idx = ts_to_idx.get(parts[i_ts][:10])
-                            if t_idx is None:
-                                continue
-                            w = int(float(parts[i_win]))
-                            if w < 1:
-                                continue
-                            r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
-                            r2_raw = float(parts[i_r2]) if i_r2 >= 0 and len(parts) > i_r2 and parts[i_r2] else 0.0
-                            r_sq_val = float(np.clip(r2_raw, 0.0, 1.0)) if (np.isfinite(r2_raw) and r2_raw > 0.0) else (r_val * r_val)
-                            active_by_bar[t_idx].append((
-                                int(float(sig_str)),
-                                w,
-                                float(parts[i_xmin]),
-                                float(parts[i_xmax]),
-                                float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0,
-                                float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
-                                float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
-                                r_sq_val,
-                                gen_name,
-                                fil_name,
-                            ))
+                            if t_idx is not None:
+                                yield t_idx, parts
+                    row_iter = _iter_rows(f)
+
+                for idx, parts in row_iter:
+                    sig_str = parts[i_sig]
+                    if sig_str not in ("1", "-1", "1.0", "-1.0"):
+                        continue
+                    w = int(float(parts[i_win]))
+                    if w < 1:
+                        continue
+                    d_val = int(float(sig_str))
+                    x_min_v = float(parts[i_xmin])
+                    x_max_v = float(parts[i_xmax])
+                    delta_v = float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0
+                    mu_v = float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0
+                    sigma_v = float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01
+                    r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
+                    r2_raw = float(parts[i_r2]) if i_r2 >= 0 and len(parts) > i_r2 and parts[i_r2] else 0.0
+                    r_sq_val = float(np.clip(r2_raw, 0.0, 1.0)) if (np.isfinite(r2_raw) and r2_raw > 0.0) else (r_val * r_val)
+                    reason_str = (
+                        parts[i_reason].strip().upper()
+                        if i_reason >= 0 and len(parts) > i_reason and parts[i_reason].strip().upper() in ("REVERSAL", "CONTINUATION")
+                        else "CONTINUATION"
+                    )
+                    if fil_name == PLAY_BASELINE_FILTER:
+                        baseline_by_bar[idx].append((d_val, w, x_min_v, x_max_v, delta_v, mu_v, sigma_v, r_val))
+                    else:
+                        active_by_bar[idx].append((d_val, w, x_min_v, x_max_v, delta_v, mu_v, sigma_v, r_sq_val, gen_name, fil_name, reason_str))
         except Exception:
             continue
 
     if timestamps is None or not active_by_bar:
         return None
+
+    ret1, vol20 = compute_causal_vol20_and_returns(closes)
+    baseline_events = simulate_baseline_events_from_arrays(
+        timestamps, opens, highs, lows, closes, baseline_by_bar
+    )
 
     aggregated_signals = {}
     for t_idx, model_list in active_by_bar.items():
@@ -476,29 +685,32 @@ def load_symbol_ensemble_sum_task(task_tuple):
         if not agreeing:
             continue
 
-        w_mean = int(round(float(np.mean([m[1] for m in agreeing]))))
-        x_min_mean = float(np.mean([m[2] for m in agreeing]))
-        x_max_mean = float(np.mean([m[3] for m in agreeing]))
-        delta_mean = float(np.mean([m[4] for m in agreeing]))
-        mu_mean = float(np.mean([m[5] for m in agreeing]))
-        sigma_mean = float(np.mean([m[6] for m in agreeing]))
-        r_sq_mean = float(np.mean([m[7] for m in agreeing]))
-        gens_agreeing = len(set(m[8] for m in agreeing))
+        best_fil = max(
+            (m[9] for m in agreeing),
+            key=lambda fn: FILTER_FAMILY_WEIGHTS.get(fn, 1.0),
+        )
+        pde_confirmed = any(m[9] in PDE_CONFIRM_FILTERS for m in agreeing)
+        reasons = Counter(m[10] for m in agreeing)
+        dom_reason = reasons.most_common(1)[0][0] if reasons else "CONTINUATION"
 
         aggregated_signals[t_idx] = {
             "direction": direction,
+            "reason": dom_reason,
+            "best_filter": best_fil,
+            "pde_confirmed": pde_confirmed,
             "signal_sum": sig_sum,
             "abs_sum": abs(sig_sum),
             "agreeing_models": len(agreeing),
             "total_models": total_models,
-            "gens_agreeing": gens_agreeing,
-            "window_size": max(w_mean, 1),
-            "x_min": x_min_mean,
-            "x_max": x_max_mean,
-            "delta": delta_mean,
-            "mu": mu_mean,
-            "sigma": sigma_mean,
-            "r_sq": r_sq_mean,
+            "gens_agreeing": len(set(m[8] for m in agreeing)),
+            "window_size": max(int(round(float(np.mean([m[1] for m in agreeing])))), 1),
+            "x_min": float(np.mean([m[2] for m in agreeing])),
+            "x_max": float(np.mean([m[3] for m in agreeing])),
+            "delta": float(np.mean([m[4] for m in agreeing])),
+            "mu": float(np.mean([m[5] for m in agreeing])),
+            "sigma": float(np.mean([m[6] for m in agreeing])),
+            "r_sq": float(np.mean([m[7] for m in agreeing])),
+            "has_transform_state": False,
         }
 
     if not aggregated_signals:
@@ -512,16 +724,22 @@ def load_symbol_ensemble_sum_task(task_tuple):
         "highs": highs,
         "lows": lows,
         "closes": closes,
+        "ret1": ret1,
+        "vol20": vol20,
         "ts_to_idx": ts_to_idx,
+        "baseline_events": baseline_events,
         "signals_by_bar": aggregated_signals,
     }
 
 
 def load_symbol_continuous_transform_task(task_tuple):
     """
-    Loads base OHLC + raw generator signals from 'baseline' and joins the full continuous
-    transform state (p, r_squared, predicted_return, weyl_bias, spectral_centroid, coeff_drift)
-    from all 10 transform filters (*-general, *-matrix-product, *-prime-ratio, *-pde-matrix-product, *-pde-prime-ratio) on every active bar.
+    Continuous-mode parallel loader:
+      1. Loads base OHLC + raw generator signals from 'baseline' CSVs (used strictly to anchor
+         timestamps, compute Layer 2 causal baseline_events, and locate active bars).
+      2. Joins the continuous transform state across active non-baseline transform filters
+         (Hyperbolic-Only 4), tracking best confirming filter & Formulation C PDE confirmation.
+      3. Precomputes causal 20-day annualized volatility and daily return series.
     """
     sym, symbol_entries = task_tuple
     if not symbol_entries:
@@ -532,19 +750,17 @@ def load_symbol_continuous_transform_task(task_tuple):
         by_gen[gen_name][fil_name] = csv_path
 
     timestamps = None
-    opens = None
-    highs = None
-    lows = None
-    closes = None
+    opens = highs = lows = closes = None
     ts_to_idx = None
+    vel_arr = None
     n = 0
 
-    # (gen_name, t_idx) -> (direction, w, x_min, x_max, delta, mu, sigma, r_val)
-    gen_active = {}
+    gen_active = {}          # (gen_name, t_idx) -> (direction, w, x_min, x_max, delta, mu, sigma, r_val, reason)
+    baseline_by_bar = defaultdict(list)
     bars_by_gen = defaultdict(set)
 
     for gen_name, fil_map in by_gen.items():
-        base_path = fil_map.get("baseline")
+        base_path = fil_map.get(PLAY_BASELINE_FILTER)
         if base_path is None:
             continue
         try:
@@ -563,6 +779,8 @@ def load_symbol_continuous_transform_task(task_tuple):
                 i_sigma = col_idx.get("σ", -1)
                 i_delta = col_idx.get("δ", -1)
                 i_sig = col_idx["signal"]
+                i_reason = col_idx.get("reason", -1)
+                i_acc = col_idx.get("acceleration", -1)
                 i_win = col_idx["window_size"]
                 i_r = col_idx.get("r", -1)
                 i_xmin = col_idx["x_min"]
@@ -584,63 +802,64 @@ def load_symbol_continuous_transform_task(task_tuple):
                     lows = np.array([float(r[i_low]) for r in rows], dtype=np.float64)
                     closes = np.array([float(r[i_close]) for r in rows], dtype=np.float64)
                     ts_to_idx = {timestamps[idx]: idx for idx in range(n)}
-
-                    for idx, parts in enumerate(rows):
-                        sig_str = parts[i_sig]
-                        if sig_str in ("1", "-1", "1.0", "-1.0"):
-                            w = int(float(parts[i_win]))
-                            if w < 1:
-                                continue
-                            r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
-                            gen_active[(gen_name, idx)] = (
-                                int(float(sig_str)),
-                                w,
-                                float(parts[i_xmin]),
-                                float(parts[i_xmax]),
-                                float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0,
-                                float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
-                                float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
-                                r_val,
-                            )
-                            bars_by_gen[gen_name].add(idx)
+                    vel_arr = compute_weighted_velocity_series(closes)
+                    row_iter = enumerate(rows)
                 else:
-                    for line in f:
-                        if ",0," in line:
-                            parts = line.rstrip("\r\n").split(",")
-                            if len(parts) <= i_xmax or parts[i_sig] == "0":
-                                continue
-                        else:
-                            parts = line.rstrip("\r\n").split(",")
-                            if len(parts) <= i_xmax:
-                                continue
-                        sig_str = parts[i_sig]
-                        if sig_str in ("1", "-1", "1.0", "-1.0"):
+                    def _iter_base(fh):
+                        for line in fh:
+                            if ",0," in line:
+                                parts = line.rstrip("\r\n").split(",")
+                                if len(parts) <= i_xmax or parts[i_sig] == "0":
+                                    continue
+                            else:
+                                parts = line.rstrip("\r\n").split(",")
+                                if len(parts) <= i_xmax:
+                                    continue
                             t_idx = ts_to_idx.get(parts[i_ts][:10])
-                            if t_idx is None:
-                                continue
-                            w = int(float(parts[i_win]))
-                            if w < 1:
-                                continue
-                            r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
-                            gen_active[(gen_name, t_idx)] = (
-                                int(float(sig_str)),
-                                w,
-                                float(parts[i_xmin]),
-                                float(parts[i_xmax]),
-                                float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0,
-                                float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
-                                float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
-                                r_val,
-                            )
-                            bars_by_gen[gen_name].add(t_idx)
+                            if t_idx is not None:
+                                yield t_idx, parts
+                    row_iter = _iter_base(f)
+
+                for idx, parts in row_iter:
+                    sig_str = parts[i_sig]
+                    if sig_str not in ("1", "-1", "1.0", "-1.0"):
+                        continue
+                    w = int(float(parts[i_win]))
+                    if w < 1:
+                        continue
+                    d_val = int(float(sig_str))
+                    x_min_v = float(parts[i_xmin])
+                    x_max_v = float(parts[i_xmax])
+                    delta_v = float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0
+                    mu_v = float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0
+                    sigma_v = float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01
+                    r_val = float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0
+                    raw_reason = parts[i_reason].strip().upper() if i_reason >= 0 and len(parts) > i_reason else ""
+                    if raw_reason in ("REVERSAL", "CONTINUATION"):
+                        reason_str = raw_reason
+                    else:
+                        v_val = float(vel_arr[idx]) if vel_arr is not None and np.isfinite(vel_arr[idx]) else 0.0
+                        a_val = float(parts[i_acc]) if i_acc >= 0 and len(parts) > i_acc and parts[i_acc] else 0.0
+                        reason_str = "REVERSAL" if (d_val * v_val < 0.0 and d_val * a_val > 0.0) else "CONTINUATION"
+
+                    gen_active[(gen_name, idx)] = (
+                        d_val, w, x_min_v, x_max_v, delta_v, mu_v, sigma_v, r_val, reason_str
+                    )
+                    baseline_by_bar[idx].append((d_val, w, x_min_v, x_max_v, delta_v, mu_v, sigma_v, r_val))
+                    bars_by_gen[gen_name].add(idx)
         except Exception:
             continue
 
     if timestamps is None or not gen_active:
         return None
 
-    # Parse continuous transform diagnostics from all transform filters on active bars
-    tstate_by_gen_bar = defaultdict(dict)  # (gen_name, t_idx) -> {fil_name: tuple}
+    ret1, vol20 = compute_causal_vol20_and_returns(closes)
+    baseline_events = simulate_baseline_events_from_arrays(
+        timestamps, opens, highs, lows, closes, baseline_by_bar
+    )
+
+    # Parse continuous transform diagnostics from active non-baseline transform filters
+    tstate_by_gen_bar = defaultdict(dict)
     for gen_name, target_bars in bars_by_gen.items():
         fil_map = by_gen[gen_name]
         for fil_name in TRANSFORM_FILTER_NAMES:
@@ -694,7 +913,6 @@ def load_symbol_continuous_transform_task(task_tuple):
             except Exception:
                 continue
 
-    # Group by bar index across agreeing generators
     active_by_bar = defaultdict(list)
     for (gen_name, t_idx), info in gen_active.items():
         f_map = tstate_by_gen_bar.get((gen_name, t_idx))
@@ -723,18 +941,24 @@ def load_symbol_continuous_transform_task(task_tuple):
         delta_mean = float(np.mean([e[1][4] for e in agreeing]))
         mu_mean = float(np.mean([e[1][5] for e in agreeing]))
         sigma_mean = float(np.mean([e[1][6] for e in agreeing]))
+        reasons = Counter(e[1][8] for e in agreeing)
+        dom_reason = reasons.most_common(1)[0][0] if reasons else "CONTINUATION"
         gens_agreeing = len(agreeing)
 
         all_states = []
         r2_tail_diffs = []
         p_tail_diffs = []
         bin_confirms = 0
+        confirmed_filters = set()
+        present_filters = set()
 
         for _, _, f_map in agreeing:
             for fil_name, st in f_map.items():
                 all_states.append(st)
+                present_filters.add(fil_name)
                 if st[6] == direction:
                     bin_confirms += 1
+                    confirmed_filters.add(fil_name)
             for g_fil, h_fil in TRANSFORM_FAMILY_PAIRS:
                 if g_fil in f_map and h_fil in f_map:
                     r2_tail_diffs.append(f_map[h_fil][0] - f_map[g_fil][0])
@@ -751,6 +975,7 @@ def load_symbol_continuous_transform_task(task_tuple):
         drift_arr = np.array([st[5] for st in all_states], dtype=np.float64)
 
         mean_r2 = float(np.mean(r2_arr))
+        max_r2 = float(np.max(r2_arr))
         w_sum = float(np.sum(r2_arr))
         if w_sum > 1e-9:
             w_norm = r2_arr / w_sum
@@ -769,8 +994,16 @@ def load_symbol_continuous_transform_task(task_tuple):
         delta_p_tail = float(np.mean(p_tail_diffs)) if p_tail_diffs else 0.0
         tail_risk_index = max(0.0, delta_r2_tail) + 0.5 * delta_p_tail
 
+        candidate_fils = confirmed_filters if confirmed_filters else present_filters
+        best_filter = max(candidate_fils, key=lambda fn: FILTER_FAMILY_WEIGHTS.get(fn, 1.0))
+        pde_confirmed = any(fn in PDE_CONFIRM_FILTERS for fn in confirmed_filters)
+
         aggregated_signals[t_idx] = {
             "direction": direction,
+            "reason": dom_reason,
+            "best_filter": best_filter,
+            "confirmed_filters": tuple(sorted(confirmed_filters)),
+            "pde_confirmed": pde_confirmed,
             "signal_sum": sig_sum,
             "abs_sum": abs(sig_sum),
             "agreeing_models": len(all_states),
@@ -783,6 +1016,7 @@ def load_symbol_continuous_transform_task(task_tuple):
             "mu": mu_mean,
             "sigma": sigma_mean,
             "r_sq": mean_r2,
+            "max_r_sq": max_r2,
             "mean_p": mean_p,
             "pred_return": pred_return,
             "weyl_bias": weyl_bias,
@@ -804,9 +1038,38 @@ def load_symbol_continuous_transform_task(task_tuple):
         "highs": highs,
         "lows": lows,
         "closes": closes,
+        "ret1": ret1,
+        "vol20": vol20,
         "ts_to_idx": ts_to_idx,
+        "baseline_events": baseline_events,
         "signals_by_bar": aggregated_signals,
     }
+
+
+def load_sector_map(sector_csv: str) -> dict:
+    """Load optional symbol -> sector mapping from CSV (columns: symbol, sector)."""
+    if not sector_csv:
+        return {}
+    path = Path(sector_csv)
+    if not path.is_file():
+        print(f"[WARN] Sector CSV not found: {sector_csv}; skipping GICS sector caps.")
+        return {}
+    mapping = {}
+    with open(path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return {}
+        fmap = {c.strip().lower(): c for c in reader.fieldnames}
+        sym_col = fmap.get("symbol") or fmap.get("ticker")
+        sec_col = fmap.get("sector") or fmap.get("gics_sector")
+        if not sym_col or not sec_col:
+            return {}
+        for row in reader:
+            sym = str(row.get(sym_col, "")).strip().upper()
+            sec = str(row.get(sec_col, "")).strip()
+            if sym and sec:
+                mapping[sym] = sec
+    return mapping
 
 
 def simulate_trade_path(sym_data: dict, t: int, direction: int, tp_price: float, sl_price: float, timeout_bars: int = None):
@@ -832,28 +1095,18 @@ def simulate_trade_path(sym_data: dict, t: int, direction: int, tp_price: float,
                 return idx, b_open, "SL", (idx - (t + 1)) + 1
             if b_open >= tp_price:
                 return idx, b_open, "TP", (idx - (t + 1)) + 1
-
-            hit_sl = b_low <= sl_price
-            hit_tp = b_high >= tp_price
-            if hit_sl and hit_tp:
+            if b_low <= sl_price:
                 return idx, sl_price, "SL", (idx - (t + 1)) + 1
-            elif hit_sl:
-                return idx, sl_price, "SL", (idx - (t + 1)) + 1
-            elif hit_tp:
+            if b_high >= tp_price:
                 return idx, tp_price, "TP", (idx - (t + 1)) + 1
         else:
             if b_open >= sl_price:
                 return idx, b_open, "SL", (idx - (t + 1)) + 1
             if b_open <= tp_price:
                 return idx, b_open, "TP", (idx - (t + 1)) + 1
-
-            hit_sl = b_high >= sl_price
-            hit_tp = b_low <= tp_price
-            if hit_sl and hit_tp:
+            if b_high >= sl_price:
                 return idx, sl_price, "SL", (idx - (t + 1)) + 1
-            elif hit_sl:
-                return idx, sl_price, "SL", (idx - (t + 1)) + 1
-            elif hit_tp:
+            if b_low <= tp_price:
                 return idx, tp_price, "TP", (idx - (t + 1)) + 1
 
         if idx == max_idx - 1:
@@ -862,14 +1115,253 @@ def simulate_trade_path(sym_data: dict, t: int, direction: int, tp_price: float,
     return max_idx - 1, closes[max_idx - 1], "TIMEOUT", (max_idx - 1 - (t + 1)) + 1
 
 
+# ==============================================================================
+# SHARED-CAPITAL INSTITUTIONAL PORTFOLIO ENGINE (LAYERS 2-6)
+# ==============================================================================
+
+
+def build_aligned_market_matrices(symbols_dict: dict, sorted_dates: list):
+    """
+    Build dense date-aligned close and daily-return matrices (float32, ~15-30 MB for 1,200 symbols)
+    plus a strictly causal equal-weight market proxy index (returns, 20d annualized vol, 200d SMA).
+    """
+    n_syms = len(symbols_dict)
+    n_dates = len(sorted_dates)
+    date_to_gidx = {d: i for i, d in enumerate(sorted_dates)}
+    sym_list = sorted(symbols_dict.keys())
+    sym_to_row = {s: i for i, s in enumerate(sym_list)}
+
+    close_mat = np.full((n_syms, n_dates), np.nan, dtype=np.float64)
+    ret_mat = np.full((n_syms, n_dates), np.nan, dtype=np.float32)
+
+    for row_i, sym in enumerate(sym_list):
+        sdata = symbols_dict[sym]
+        ts_arr = sdata["timestamps"]
+        closes = sdata["closes"]
+        ret1 = sdata["ret1"]
+        g_indices = np.fromiter((date_to_gidx[str(d)] for d in ts_arr), dtype=np.int32, count=len(ts_arr))
+        close_mat[row_i, g_indices] = closes
+        ret_mat[row_i, g_indices] = ret1
+        # Forward-fill missing holiday/halt close prices causally for MTM valuation
+        valid_mask = np.isfinite(close_mat[row_i])
+        if valid_mask.any():
+            first_v = int(np.argmax(valid_mask))
+            last_val = close_mat[row_i, first_v]
+            for j in range(first_v + 1, n_dates):
+                v = close_mat[row_i, j]
+                if np.isfinite(v):
+                    last_val = v
+                else:
+                    close_mat[row_i, j] = last_val
+
+    # Strictly causal market proxy: use SPY if loaded, else equal-weight universe mean daily return
+    if "SPY" in sym_to_row:
+        mkt_ret = np.nan_to_num(ret_mat[sym_to_row["SPY"]].astype(np.float64), nan=0.0)
+    else:
+        with np.errstate(all="ignore"):
+            mkt_ret = np.nanmean(ret_mat.astype(np.float64), axis=0)
+        mkt_ret = np.nan_to_num(mkt_ret, nan=0.0)
+        mkt_ret = np.clip(mkt_ret, -0.15, 0.15)
+
+    mkt_index = np.cumprod(1.0 + mkt_ret) * 100.0
+    mkt_vol20 = np.full(n_dates, 0.15, dtype=np.float64)
+    mkt_sma50 = np.copy(mkt_index)
+    mkt_sma200 = np.copy(mkt_index)
+    mkt_ret20 = np.zeros(n_dates, dtype=np.float64)
+
+    for j in range(20, n_dates):
+        seg = mkt_ret[j - 19 : j + 1]
+        mkt_vol20[j] = max(float(np.std(seg, ddof=1)) * math.sqrt(252.0), 0.05)
+        if mkt_index[j - 20] > 0.0:
+            mkt_ret20[j] = (mkt_index[j] / mkt_index[j - 20]) - 1.0
+    for j in range(1, n_dates):
+        s50 = max(0, j - 49)
+        mkt_sma50[j] = float(np.mean(mkt_index[s50 : j + 1]))
+        s200 = max(0, j - 199)
+        mkt_sma200[j] = float(np.mean(mkt_index[s200 : j + 1]))
+
+    return (
+        sym_to_row,
+        date_to_gidx,
+        close_mat,
+        ret_mat,
+        mkt_ret,
+        mkt_index,
+        mkt_vol20,
+        mkt_sma50,
+        mkt_sma200,
+        mkt_ret20,
+    )
+
+
+def count_correlated_open_positions(
+    cand_row: int,
+    cand_dir: int,
+    open_positions: list,
+    sym_to_row: dict,
+    ret_mat: np.ndarray,
+    g_idx: int,
+    corr_window: int,
+    corr_threshold: float,
+) -> int:
+    """
+    Count currently open positions whose strictly causal trailing return correlation
+    (signed by relative trade direction d_i * d_j * rho) >= corr_threshold.
+    """
+    if not open_positions or g_idx < 15:
+        return 0
+    s0 = max(0, g_idx - corr_window + 1)
+    a = ret_mat[cand_row, s0 : g_idx + 1]
+    a_fin = np.isfinite(a)
+    if int(np.sum(a_fin)) < 15:
+        return 0
+
+    open_rows = [sym_to_row[p["sym"]] for p in open_positions]
+    open_dirs = [p["direction"] for p in open_positions]
+    B = ret_mat[open_rows, s0 : g_idx + 1]
+
+    count = 0
+    for k in range(len(open_rows)):
+        b = B[k]
+        mask = a_fin & np.isfinite(b)
+        if int(np.sum(mask)) < 15:
+            continue
+        av = a[mask].astype(np.float64)
+        bv = b[mask].astype(np.float64)
+        ac = av - av.mean()
+        bc = bv - bv.mean()
+        denom = math.sqrt(float(np.dot(ac, ac) * np.dot(bc, bc)))
+        if denom <= 1e-12:
+            continue
+        rho = float(np.dot(ac, bc)) / denom
+        signed_rho = (cand_dir * open_dirs[k]) * rho
+        if signed_rho >= corr_threshold:
+            count += 1
+    return count
+
+
+def compute_institutional_metrics(equity_curve: list, mkt_ret: np.ndarray, date_to_gidx: dict,
+                                  closed_trades: list, initial_capital: float) -> dict:
+    """Compute true daily MTM institutional metrics: CAGR, Sharpe, Sortino, Calmar, Beta, Fee Drag, Yearly Table."""
+    if len(equity_curve) < 2:
+        return {}
+
+    dates = [row[0] for row in equity_curve]
+    mtm_eq = np.array([row[1] for row in equity_curve], dtype=np.float64)
+    open_cnts = np.array([row[3] for row in equity_curve], dtype=np.float64)
+    gross_pcts = np.array([row[4] for row in equity_curve], dtype=np.float64)
+    net_pcts = np.array([row[5] for row in equity_curve], dtype=np.float64)
+    heat_pcts = np.array([row[6] for row in equity_curve], dtype=np.float64)
+
+    d0 = datetime.date.fromisoformat(dates[0])
+    d1 = datetime.date.fromisoformat(dates[-1])
+    years = max((d1 - d0).days / 365.25, 1.0 / 252.0)
+
+    final_eq = float(mtm_eq[-1])
+    total_ret = (final_eq / initial_capital) - 1.0
+    cagr = ((max(final_eq, 1.0) / initial_capital) ** (1.0 / years) - 1.0) * 100.0 if final_eq > 0 else -100.0
+
+    # Daily MTM simple returns
+    prev_eq = np.maximum(mtm_eq[:-1], 1e-6)
+    daily_rets = (mtm_eq[1:] - mtm_eq[:-1]) / prev_eq
+    daily_std = float(np.std(daily_rets, ddof=1)) if len(daily_rets) > 1 else 0.0
+    ann_vol = daily_std * math.sqrt(252.0) * 100.0
+    sharpe = (float(np.mean(daily_rets)) / daily_std) * math.sqrt(252.0) if daily_std > 1e-12 else 0.0
+
+    downside = daily_rets[daily_rets < 0.0]
+    down_std = float(np.sqrt(np.mean(downside * downside))) if len(downside) > 0 else 0.0
+    sortino = (float(np.mean(daily_rets)) / down_std) * math.sqrt(252.0) if down_std > 1e-12 else 0.0
+
+    running_peak = np.maximum.accumulate(mtm_eq)
+    dd_series = np.where(running_peak > 0.0, (running_peak - mtm_eq) / running_peak * 100.0, 0.0)
+    mtm_max_dd = float(np.max(dd_series))
+    calmar = (cagr / mtm_max_dd) if mtm_max_dd > 1e-6 else 0.0
+
+    # Realized portfolio beta vs causal market proxy
+    g_idxs = np.array([date_to_gidx[d] for d in dates[1:]], dtype=np.int32)
+    m_rets = mkt_ret[g_idxs]
+    m_var = float(np.var(m_rets, ddof=1)) if len(m_rets) > 1 else 0.0
+    if m_var > 1e-12:
+        cov = float(np.cov(daily_rets, m_rets, ddof=1)[0, 1])
+        realized_beta = cov / m_var
+    else:
+        realized_beta = 0.0
+
+    total_fees = sum(t["fees"] for t in closed_trades)
+    avg_eq = float(np.mean(mtm_eq))
+    ann_fee_drag = ((total_fees / max(avg_eq, 1.0)) / years) * 100.0
+
+    # Calendar-year breakdown
+    trades_by_year = defaultdict(list)
+    for tr in closed_trades:
+        trades_by_year[str(tr["exit_date"])[:4]].append(tr)
+
+    yearly_rows = []
+    years_unique = sorted({d[:4] for d in dates})
+    pos_years = 0
+    for yr in years_unique:
+        idxs = [i for i, d in enumerate(dates) if d[:4] == yr]
+        if not idxs:
+            continue
+        start_i = max(0, idxs[0] - 1)
+        end_i = idxs[-1]
+        eq_start = mtm_eq[start_i]
+        eq_end = mtm_eq[end_i]
+        yr_ret = ((eq_end / max(eq_start, 1e-6)) - 1.0) * 100.0
+        yr_slice = mtm_eq[idxs[0] : end_i + 1]
+        yr_peak = np.maximum.accumulate(yr_slice)
+        yr_dd = float(np.max(np.where(yr_peak > 0.0, (yr_peak - yr_slice) / yr_peak * 100.0, 0.0)))
+        yr_trades = trades_by_year.get(yr, [])
+        yr_wins = sum(1 for tr in yr_trades if tr["net_pnl"] > 0.0)
+        yr_wr = (yr_wins / len(yr_trades) * 100.0) if yr_trades else 0.0
+        if yr_ret > 0.0:
+            pos_years += 1
+        yearly_rows.append({
+            "Year": yr,
+            "Return (%)": round(yr_ret, 2),
+            "Max DD (%)": round(yr_dd, 2),
+            "Trades": len(yr_trades),
+            "Win Rate (%)": round(yr_wr, 1),
+            "End Equity ($)": round(float(eq_end), 2),
+        })
+
+    pos_year_pct = (pos_years / max(len(yearly_rows), 1)) * 100.0
+
+    return {
+        "start_date": dates[0],
+        "end_date": dates[-1],
+        "years": years,
+        "cagr_pct": cagr,
+        "ann_vol_pct": ann_vol,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "mtm_max_dd": mtm_max_dd,
+        "calmar": calmar,
+        "realized_beta": realized_beta,
+        "ann_fee_drag_pct": ann_fee_drag,
+        "avg_open": float(np.mean(open_cnts)),
+        "max_open": int(np.max(open_cnts)),
+        "avg_gross_pct": float(np.mean(gross_pcts)),
+        "avg_net_pct": float(np.mean(net_pcts)),
+        "avg_heat_pct": float(np.mean(heat_pcts)),
+        "max_heat_pct": float(np.max(heat_pcts)),
+        "pos_year_pct": pos_year_pct,
+        "yearly_rows": yearly_rows,
+        "final_mtm_equity": final_eq,
+        "total_mtm_ret_pct": total_ret * 100.0,
+    }
+
+
 def run_portfolio_backtest(
     symbols_dict: dict,
     max_position_pct: float = DEFAULT_MAX_POSITION_PCT,
-    max_concurrent: int = 20,
-    portfolio_leverage_cap: float = 1.0,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_daily_entries: int = DEFAULT_MAX_DAILY_ENTRIES,
+    max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
+    portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
     min_abs_sum: int = 1,
     compound: bool = True,
-    apply_fees: bool = False,
+    apply_fees: bool = True,
     timeout_horizon: str = None,
     initial_capital: float = INITIAL_CAPITAL,
     transform_mode: str = "continuous",
@@ -879,14 +1371,74 @@ def run_portfolio_backtest(
     require_binary_confirm: bool = True,
     drift_barriers: bool = True,
     min_price: float = DEFAULT_MIN_PRICE,
+    layer2_mode: str = "causal",
+    enable_vol_target: bool = True,
+    target_vol: float = DEFAULT_TARGET_VOL,
+    vol_m_eff: float = DEFAULT_VOL_M_EFF,
+    risk_pct: float = DEFAULT_RISK_PCT,
+    max_net_exposure: float = DEFAULT_MAX_NET_EXPOSURE,
+    sector_map: dict = None,
+    max_sector_gross: float = DEFAULT_MAX_SECTOR_GROSS,
+    max_sector_net: float = DEFAULT_MAX_SECTOR_NET,
+    enable_corr_throttle: bool = True,
+    corr_window: int = DEFAULT_CORR_WINDOW,
+    corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+    max_corr_cluster: int = DEFAULT_MAX_CORR_CLUSTER,
+    enable_regime_overlay: bool = DEFAULT_ENABLE_REGIME_OVERLAY,
+    enable_dd_breaker: bool = True,
+    dd_tier1_pct: float = DEFAULT_DD_TIER1_PCT,
+    dd_tier2_pct: float = DEFAULT_DD_TIER2_PCT,
+    reentry_cooldown: int = DEFAULT_REENTRY_COOLDOWN,
+    enable_reversal_kinematics: bool = True,
+    direction_mode: str = DEFAULT_DIRECTION_MODE,
+    reason_mode: str = "all",
+    require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
+    short_regime: str = "all",
+    directional_layer2: bool = False,
+    allow_cold_start: bool = True,
+    slippage_bps: float = SLIPPAGE_BPS,
+    start_date: str = None,
+    end_date: str = None,
+    market_cache: tuple = None,
 ):
+    if sector_map is None:
+        sector_map = {}
+
+    # Optional Layer 2 full-history baseline pre-screen ('prescreen' mode only; default 'causal' has ZERO lookahead)
+    active_symbols_dict = symbols_dict
+    l2_prescreen_excluded = 0
+    if layer2_mode == "prescreen":
+        filtered = {}
+        for sym, sdata in symbols_dict.items():
+            ov = compute_layer2_state_by_date(sdata.get("baseline_events", []), up_to_date=None)
+            if (
+                ov["n_trades"] >= LAYER2_MIN_RESOLVED
+                and ov["pf"] >= LAYER2_MIN_PF
+                and ov["e_bayes"] > 0.0
+                and ov["whipsaw_pct"] < LAYER2_MAX_WHIPSAW_PCT
+            ):
+                filtered[sym] = sdata
+            else:
+                l2_prescreen_excluded += 1
+        active_symbols_dict = filtered
+
+    # Precompute causal velocity & acceleration series per active symbol for Stage 1/2 REVERSAL kinematics
+    kinematics_map = {}
+    if enable_reversal_kinematics:
+        for sym, sdata in active_symbols_dict.items():
+            vel = compute_weighted_velocity_series(sdata["closes"])
+            acc = np.zeros_like(vel)
+            if len(vel) >= 2:
+                acc[1:] = vel[1:] - vel[:-1]
+            kinematics_map[sym] = (vel, acc)
+
     all_dates_set = set()
     date_to_signals = defaultdict(list)
 
-    # Compute strictly causal per-symbol centered Weyl bias (uses only bars < t)
+    # Strictly causal per-symbol centered Weyl bias (uses only bars < t)
     weyl_centered_map = {}
     if transform_mode == "continuous":
-        for sym, sdata in symbols_dict.items():
+        for sym, sdata in active_symbols_dict.items():
             running_sum = 0.0
             running_cnt = 0
             for t in sorted(sdata["signals_by_bar"].keys()):
@@ -896,28 +1448,69 @@ def run_portfolio_backtest(
                 running_sum += wb
                 running_cnt += 1
 
-    for sym, sdata in symbols_dict.items():
-        all_dates_set.update(sdata["timestamps"])
+    for sym, sdata in active_symbols_dict.items():
+        all_dates_set.update(str(d) for d in sdata["timestamps"])
         for t, sig_info in sdata["signals_by_bar"].items():
             if t + 1 >= sdata["n"]:
                 continue
             if sig_info["abs_sum"] < min_abs_sum:
                 continue
-            date_to_signals[sdata["timestamps"][t]].append((sym, t, sig_info))
+            date_to_signals[str(sdata["timestamps"][t])].append((sym, t, sig_info))
 
     sorted_dates = sorted(all_dates_set)
+    if not sorted_dates:
+        return {"trades": 0, "equity_curve": [], "trades_list": []}
 
-    capital = float(initial_capital)
-    sizing_capital = float(initial_capital)
-    peak_capital = capital
-    max_dd = 0.0
+    # Build aligned close/return matrices over ALL symbols for accurate market proxy + MTM + correlation
+    if market_cache is not None:
+        (
+            sym_to_row,
+            date_to_gidx,
+            close_mat,
+            ret_mat,
+            mkt_ret,
+            mkt_index,
+            mkt_vol20,
+            mkt_sma50,
+            mkt_sma200,
+            mkt_ret20,
+            sorted_dates,
+        ) = market_cache
+    else:
+        (
+            sym_to_row,
+            date_to_gidx,
+            close_mat,
+            ret_mat,
+            mkt_ret,
+            mkt_index,
+            mkt_vol20,
+            mkt_sma50,
+            mkt_sma200,
+            mkt_ret20,
+        ) = build_aligned_market_matrices(symbols_dict, sorted_dates)
+
+    realized_capital = float(initial_capital)
+    peak_mtm = float(initial_capital)
+    ema20_mtm = float(initial_capital)
+    ema_alpha = 2.0 / (20.0 + 1.0)
+    dd_freeze_reversals = False
 
     open_positions = []
     closed_trades = []
     equity_curve = []
+    # (sym, direction) -> last SL exit global date index (Layer 6 cooldown)
+    last_sl_gidx = {}
+    skip_stats = Counter()
+    last_active_g_idx = 0
 
-    for current_date in sorted_dates:
-        # 1. Process exits on or before current_date
+    for g_idx, current_date in enumerate(sorted_dates):
+        if start_date and current_date < start_date:
+            continue
+        if end_date and current_date > end_date:
+            break
+        last_active_g_idx = g_idx
+        # 1. Process exits scheduled on or before current_date
         remaining_open = []
         for pos in open_positions:
             if current_date >= pos["exit_date"]:
@@ -927,43 +1520,105 @@ def run_portfolio_backtest(
                 entry_price = pos["entry_price"]
 
                 if apply_fees:
-                    fees = compute_alpaca_fees_and_costs(
-                        shares=shares, entry_price=entry_price, exit_price=exit_price, direction=direction
-                    )
-                    fee_cost = fees["total_cost"]
+                    fee_cost = compute_alpaca_fees_and_costs(
+                        shares=shares,
+                        entry_price=entry_price,
+                        exit_price=exit_price,
+                        direction=direction,
+                        slippage_bps=slippage_bps,
+                    )["total_cost"]
                 else:
                     fee_cost = 0.0
 
                 gross_pnl = shares * (exit_price - entry_price) * direction
                 net_pnl = gross_pnl - fee_cost
-
-                capital += net_pnl
-                if compound:
-                    sizing_capital = max(capital, 1000.0)
+                realized_capital += net_pnl
 
                 pos["net_pnl"] = net_pnl
                 pos["gross_pnl"] = gross_pnl
                 pos["fees"] = fee_cost
                 closed_trades.append(pos)
 
-                if capital > peak_capital:
-                    peak_capital = capital
-                elif peak_capital > 0.0:
-                    dd = ((peak_capital - capital) / peak_capital) * 100.0
-                    if dd > max_dd:
-                        max_dd = dd
+                if pos["exit_reason"] == "SL" and reentry_cooldown > 0:
+                    last_sl_gidx[(pos["sym"], direction)] = g_idx
             else:
                 remaining_open.append(pos)
         open_positions = remaining_open
 
-        if capital <= 0.0:
+        # 2. Compute daily Mark-to-Market equity, exposure, heat, and drawdown state
+        unrealized_pnl = 0.0
+        gross_long_val = 0.0
+        gross_short_val = 0.0
+        open_heat_dollars = 0.0
+        sector_gross = defaultdict(float)
+        sector_net = defaultdict(float)
+
+        for pos in open_positions:
+            row_i = sym_to_row[pos["sym"]]
+            cur_px = close_mat[row_i, g_idx]
+            if not np.isfinite(cur_px) or cur_px <= 0.0:
+                cur_px = pos["entry_price"]
+            sh = pos["shares"]
+            d = pos["direction"]
+            notional = sh * cur_px
+            unrealized_pnl += sh * (cur_px - pos["entry_price"]) * d
+            if d == 1:
+                gross_long_val += notional
+            else:
+                gross_short_val += notional
+            open_heat_dollars += pos["risk_dollars"]
+            sec = sector_map.get(pos["sym"])
+            if sec:
+                sector_gross[sec] += notional
+                sector_net[sec] += d * notional
+
+        mtm_equity = realized_capital + unrealized_pnl
+        if mtm_equity <= 0.0:
+            equity_curve.append((current_date, 0.0, realized_capital, len(open_positions), 0.0, 0.0, 0.0, 100.0, 0.35))
             break
 
-        if len(open_positions) >= max_concurrent or current_date not in date_to_signals:
-            equity_curve.append((current_date, capital, len(open_positions)))
+        if mtm_equity > peak_mtm:
+            peak_mtm = mtm_equity
+        cur_dd_pct = ((peak_mtm - mtm_equity) / peak_mtm) * 100.0 if peak_mtm > 0.0 else 0.0
+        ema20_mtm = (ema_alpha * mtm_equity) + ((1.0 - ema_alpha) * ema20_mtm)
+
+        # Layer 5: Drawdown Circuit Breaker state
+        dd_risk_mult = 1.0
+        eff_max_concurrent = max_concurrent
+        if enable_dd_breaker:
+            if cur_dd_pct >= dd_tier2_pct:
+                dd_freeze_reversals = True
+            elif dd_freeze_reversals and mtm_equity > ema20_mtm:
+                dd_freeze_reversals = False
+
+            if dd_freeze_reversals:
+                dd_risk_mult = 0.25
+                eff_max_concurrent = min(max_concurrent, 10)
+            elif cur_dd_pct >= dd_tier1_pct:
+                dd_risk_mult = 0.50
+                eff_max_concurrent = min(max_concurrent, 12)
+
+        # Layer 5: Macro Regime Volatility Throttle & Bear-Tape Flags (always computed causally)
+        mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
+        mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
+        if enable_regime_overlay:
+            l_regime = float(np.clip(0.15 / max(mkt_vol20[g_idx], 0.05), 0.35, 1.00))
+            bear_tape = mkt_below_sma200
+        else:
+            l_regime = 1.0
+            bear_tape = False
+
+        sizing_capital = max(mtm_equity, 0.10 * float(initial_capital)) if compound else float(initial_capital)
+        total_open_val = gross_long_val + gross_short_val
+        gross_pct = (total_open_val / max(mtm_equity, 1.0)) * 100.0
+        net_pct = ((gross_long_val - gross_short_val) / max(mtm_equity, 1.0)) * 100.0
+        heat_pct = (open_heat_dollars / max(mtm_equity, 1.0)) * 100.0
+
+        if len(open_positions) >= eff_max_concurrent or current_date not in date_to_signals:
+            equity_curve.append((current_date, mtm_equity, realized_capital, len(open_positions), gross_pct, net_pct, heat_pct, cur_dd_pct, l_regime))
             continue
 
-        # 2. Evaluate all qualifying signals on current_date (strictly causal)
+        # 3. Evaluate all bar-t candidates strictly causally
         cands = date_to_signals[current_date]
         evaluated = []
         open_syms = {p["sym"] for p in open_positions}
@@ -972,11 +1627,86 @@ def run_portfolio_backtest(
             if sym in open_syms:
                 continue
 
-            sdata = symbols_dict[sym]
+            sdata = active_symbols_dict[sym]
             direction = sig_info["direction"]
-            dec_price = sdata["closes"][t]
+            if direction_mode == "long-only" and direction != 1:
+                skip_stats["direction_filter"] += 1
+                continue
+
+            # Causal Macro Short Regime Gate (prevents shorting secular bull tapes)
+            if direction == -1:
+                if short_regime == "bear-sma200" and not mkt_below_sma200:
+                    skip_stats["short_regime_gate"] += 1
+                    continue
+                if short_regime == "bear-sma50" and not mkt_below_sma50_neg:
+                    skip_stats["short_regime_gate"] += 1
+                    continue
+
+            reason = sig_info.get("reason", "CONTINUATION")
+            if reason_mode == "reversal-only" and reason != "REVERSAL":
+                skip_stats["reason_filter"] += 1
+                continue
+            if reason_mode == "continuation-only" and reason != "CONTINUATION":
+                skip_stats["reason_filter"] += 1
+                continue
+
+            best_fil = sig_info.get("best_filter", PLAY_HYPERBOLIC_GENERAL_FILTER)
+            confirmed_fils = sig_info.get("confirmed_filters")
+            if require_filters:
+                if confirmed_fils is not None:
+                    if not any(rf in confirmed_fils for rf in require_filters):
+                        skip_stats["require_filter_gate"] += 1
+                        continue
+                elif best_fil not in require_filters:
+                    skip_stats["require_filter_gate"] += 1
+                    continue
+
+            pde_confirmed = bool(sig_info.get("pde_confirmed", False))
+
+            # Layer 6: Stop-out re-entry cooldown
+            if reentry_cooldown > 0:
+                prev_sl = last_sl_gidx.get((sym, direction))
+                if prev_sl is not None and (g_idx - prev_sl) < reentry_cooldown:
+                    skip_stats["cooldown"] += 1
+                    continue
+
+            dec_price = float(sdata["closes"][t])
             if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
                 continue
+
+            # Layer 2: Strictly causal baseline walk-forward eligibility at current_date
+            l2_risk_mult = 1.0
+            l2_e_bayes = 0.0
+            l2_pf = 1.0
+            l2_tier = "OFF"
+            if layer2_mode in ("causal", "prescreen"):
+                l2_st = compute_layer2_state_by_date(
+                    sdata.get("baseline_events", []),
+                    up_to_date=current_date,
+                    direction_filter=(direction if directional_layer2 else None),
+                    allow_cold_start=allow_cold_start,
+                )
+                l2_tier = l2_st["tier"]
+                l2_e_bayes = l2_st["e_bayes"]
+                l2_pf = l2_st["pf"]
+                if not l2_st["eligible"]:
+                    skip_stats["l2_cold_start_blocked" if l2_tier == "COLD_START_BLOCKED" else "l2_probation"] += 1
+                    continue
+                if l2_st["require_pde"] and not pde_confirmed:
+                    skip_stats["l2_cold_start_no_pde"] += 1
+                    continue
+                l2_risk_mult = l2_st["risk_mult"]
+
+            # Layer 5: DD Tier 2 restricts entries to PDE-confirmed or High-Conviction setups until equity > EMA20
+            if dd_freeze_reversals and not pde_confirmed and l2_pf < LAYER2_HIGH_CONV_PF:
+                skip_stats["dd_tier2_quality_gate"] += 1
+                continue
+
+            # Layer 5: Bear-Tape LONG REVERSAL Gate
+            if bear_tape and direction == 1 and reason == "REVERSAL":
+                if not pde_confirmed and l2_pf < LAYER2_HIGH_CONV_PF:
+                    skip_stats["bear_tape_rev_gate"] += 1
+                    continue
 
             x_min_val = sig_info["x_min"]
             x_max_val = sig_info["x_max"]
@@ -989,14 +1719,15 @@ def run_portfolio_backtest(
             has_tstate = (transform_mode == "continuous") and bool(sig_info.get("has_transform_state", False))
             stability_mult = 1.0
             tail_throttle = 1.0
-            tstate_mult = 1.0
+            coeff_drift = 0.0
+            z_pred = 0.0
+            weyl_c = 0.0
             bin_confirms = int(sig_info.get("binary_confirmations", 0))
 
             if has_tstate:
                 coeff_drift = float(sig_info.get("coeff_drift", 0.0))
                 tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
                 pred_ret = float(sig_info.get("pred_return", 0.0))
-                mean_p = float(sig_info.get("mean_p", 0.5))
                 weyl_c = float(weyl_centered_map.get((sym, t), 0.0))
                 z_pred = (direction * pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
 
@@ -1009,13 +1740,8 @@ def run_portfolio_backtest(
 
                 stability_mult = 1.0 / (1.0 + 0.15 * min(coeff_drift, 10.0))
                 tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
-                pred_term = 1.0 + 0.25 * math.tanh(z_pred)
-                p_dir = mean_p if direction == 1 else (1.0 - mean_p)
-                cdf_term = 0.85 + 0.30 * float(np.clip(p_dir, 0.0, 1.0))
-                weyl_term = 1.0 + 0.10 * math.tanh(direction * weyl_c)
-                tstate_mult = (0.5 + 0.5 * r_sq) * stability_mult * pred_term * cdf_term * weyl_term
 
-            tp_price, sl_price = compute_barriers(
+            tp_price, sl_raw = compute_barriers(
                 direction,
                 dec_price,
                 x_min_val,
@@ -1025,202 +1751,328 @@ def run_portfolio_backtest(
                 window_size=window_size,
                 apply_drift_shift=drift_barriers,
             )
-            if tp_price is None or sl_price is None:
+            if tp_price is None or sl_raw is None:
                 continue
 
-            tp_dist = abs(tp_price - dec_price)
-            sl_dist = abs(dec_price - sl_price)
-            if sl_dist <= 0.0 or (tp_dist / sl_dist) < MIN_RR_RATIO or (tp_dist / dec_price) < MIN_TP_PCT:
+            # Stage 1 (Inflection Gate) & Stage 2 (Bounded Kinematic SL Cushion) for REVERSAL setups
+            sl_price = sl_raw
+            if enable_reversal_kinematics and reason == "REVERSAL":
+                vel_arr, acc_arr = kinematics_map[sym]
+                v_val = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
+                a_val = float(acc_arr[t]) if np.isfinite(acc_arr[t]) else 0.0
+                base_sl_dist = abs(dec_price - sl_raw)
+                overshoot_c = 0.0
+                if (direction * v_val < 0.0) and (direction * a_val > 0.0) and abs(a_val) > 1e-12:
+                    tau_star = abs(v_val) / abs(a_val)
+                    if (tau_star / max(float(window_size), 1.0)) > REVERSAL_MAX_TURNAROUND_RATIO:
+                        skip_stats["rev_inflection_gate"] += 1
+                        continue
+                    overshoot_c = min(
+                        (v_val * v_val) / (2.0 * abs(a_val)),
+                        REVERSAL_MAX_OVERSHOOT_SL_RATIO * base_sl_dist,
+                    )
+                beta_sl_eff = REVERSAL_SL_CUSHION_FRAC
+                if has_tstate:
+                    beta_sl_eff += min(0.15, CONTINUOUS_TAIL_RISK_SL_SCALE * float(sig_info.get("tail_risk_index", 0.0)))
+                    if float(sig_info.get("spectral_centroid", 0.0)) > CONTINUOUS_HIGH_FREQ_NU:
+                        beta_sl_eff = min(0.75, beta_sl_eff + 0.05)
+                sl_price = sl_raw - direction * (beta_sl_eff * overshoot_c)
+                if not np.isfinite(sl_price) or sl_price <= 0.0:
+                    continue
+
+            tp_dist = direction * (tp_price - dec_price)
+            sl_dist = direction * (dec_price - sl_price)
+            if sl_dist <= 0.0 or tp_dist <= 0.0 or (tp_dist / sl_dist) < MIN_RR_RATIO or (tp_dist / dec_price) < MIN_TP_PCT:
                 continue
 
-            entry_price = sdata["opens"][t + 1]
+            entry_price = float(sdata["opens"][t + 1])
             if not np.isfinite(entry_price) or entry_price <= 0.0:
                 continue
-            if is_split_discontinuity(dec_price, entry_price, sdata["highs"][t + 1], sdata["lows"][t + 1]):
+            if is_split_discontinuity(dec_price, entry_price, float(sdata["highs"][t + 1]), float(sdata["lows"][t + 1])):
                 continue
 
-            raw_leverage = compute_optimal_leverage(
-                direction=direction,
-                entry_price=dec_price,
-                sl_price=sl_price,
-                tp_price=tp_price,
-                x_min=x_min_val,
-                x_max=x_max_val,
-                delta=delta,
-                mu=mu,
-                sigma=sigma,
-                r_sq=r_sq,
-                max_leverage=MAX_LEVERAGE,
-            )
-            if has_tstate:
-                lev_scale = min(1.0, (0.80 + 0.20 * stability_mult) * tail_throttle)
-                leverage = max(1, int(math.floor(raw_leverage * lev_scale + 0.5)))
-            else:
-                leverage = raw_leverage
+            # Layer 6 / Sec 3 Rules 1-2: Open-Inside-Channel & Gap-Past-Stop Abort
+            open_tp_dist = direction * (tp_price - entry_price)
+            open_sl_dist = direction * (entry_price - sl_price)
+            if open_sl_dist <= 0.0 or open_tp_dist <= 0.0:
+                skip_stats["gap_past_barrier"] += 1
+                continue
 
-            # Position sizing: strictly capped at max_position_pct (5%) of capital
-            risk_budget = sizing_capital * (RISK_PCT * (tail_throttle if has_tstate else 1.0)) * leverage
-            desired_shares = risk_budget / sl_dist
-            max_shares_by_cap = (sizing_capital * max_position_pct) / max(dec_price, entry_price)
-            shares = float(math.floor(min(desired_shares, max_shares_by_cap)))
+            # Layer 4: Dual Volatility-Parity + Stop-Risk + Notional Position Sizing
+            eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0)
+            q_stop = (sizing_capital * eff_risk_pct) / max(sl_dist, open_sl_dist)
+
+            if enable_vol_target:
+                sym_vol20 = max(float(sdata["vol20"][t]), DEFAULT_VOL_FLOOR)
+                vol_weight = (target_vol / math.sqrt(max(vol_m_eff, 1.0))) / sym_vol20
+                q_vol = (vol_weight * sizing_capital) / max(dec_price, entry_price)
+            else:
+                q_vol = float("inf")
+
+            q_cap = (sizing_capital * max_position_pct) / max(dec_price, entry_price)
+            shares = float(math.floor(l_regime * min(q_stop, q_vol, q_cap)))
             if shares < 1.0:
+                skip_stats["size_below_1_share"] += 1
                 continue
 
             if apply_fees:
-                pos_fee = compute_alpaca_fees_and_costs(shares, dec_price, tp_price, direction)
-                unit_fee = compute_alpaca_fees_and_costs(1.0, dec_price, tp_price, direction)
+                pos_fee = compute_alpaca_fees_and_costs(
+                    shares, dec_price, tp_price, direction, slippage_bps=slippage_bps
+                )
+                unit_fee = compute_alpaca_fees_and_costs(
+                    1.0, dec_price, tp_price, direction, slippage_bps=slippage_bps
+                )
                 if delta < max(unit_fee["per_share_cost"], pos_fee["per_share_cost"]):
+                    skip_stats["delta_lt_fees"] += 1
                     continue
 
-            rr_ratio = tp_dist / sl_dist
-            consensus_ratio = (bin_confirms / max(sig_info["total_models"], 1)) if has_tstate else (sig_info["abs_sum"] / max(sig_info["total_models"], 1))
-            filter_agreement_ratio = sig_info["gens_agreeing"] / max(len(GENERATOR_NAMES), 1)
-
-            score = score_signal_candidate(
-                direction=direction,
-                entry_price=dec_price,
-                tp_price=tp_price,
-                sl_price=sl_price,
-                x_min=x_min_val,
-                x_max=x_max_val,
-                delta=delta,
-                mu=mu,
-                sigma=sigma,
-                r_sq=r_sq,
-                window_size=window_size,
-                consensus_ratio=consensus_ratio,
-                filter_agreement_ratio=filter_agreement_ratio,
-                selectivity=0.5,
+            # Layer 3: Cross-Sectional Composite Conviction Score S_i(t) (PortfolioContruction.md Sec 4)
+            w_fil = FILTER_FAMILY_WEIGHTS.get(best_fil, 1.0)
+            r2_ref = float(sig_info.get("max_r_sq", r_sq))
+            z_r2 = float(np.clip((r2_ref - 0.95) / 0.05, 0.0, 1.0)) if r2_ref >= 0.95 else float(np.clip(r2_ref * 0.5, 0.0, 0.5))
+            z_pred_norm = float(np.clip(z_pred, -0.5, 2.0)) / 2.0
+            z_stab = 1.0 / (1.0 + coeff_drift)
+            z_wf = float(np.clip(l2_e_bayes / 0.30, 0.0, 1.0)) if layer2_mode != "off" else 0.5
+            z_weyl = float(np.clip(direction * weyl_c, -1.0, 1.0))
+            composite_score = w_fil * (
+                0.30 * z_r2 + 0.25 * z_pred_norm + 0.20 * z_stab + 0.15 * z_wf + 0.10 * z_weyl
             )
-            edge_score = score * tstate_mult
-            rank_key = (bin_confirms, edge_score, rr_ratio) if has_tstate else (sig_info["abs_sum"], score, rr_ratio)
 
+            rr_ratio = open_tp_dist / open_sl_dist
             evaluated.append({
                 "sym": sym,
                 "t": t,
                 "direction": direction,
+                "reason": reason,
+                "best_filter": best_fil,
+                "pde_confirmed": pde_confirmed,
+                "l2_tier": l2_tier,
                 "signal_sum": sig_info["signal_sum"],
-                "abs_sum": bin_confirms if has_tstate else sig_info["abs_sum"],
                 "entry_price": entry_price,
                 "tp_price": tp_price,
                 "sl_price": sl_price,
                 "shares": shares,
-                "leverage": leverage,
+                "risk_dollars": shares * open_sl_dist,
+                "open_sl_dist": open_sl_dist,
                 "window_size": window_size,
                 "rr_ratio": rr_ratio,
-                "score": edge_score,
+                "score": composite_score,
                 "r_sq": r_sq,
-                "pred_return": float(sig_info.get("pred_return", 0.0)) if has_tstate else 0.0,
-                "weyl_bias": float(sig_info.get("weyl_bias", 0.0)) if has_tstate else 0.0,
-                "spectral_centroid": float(sig_info.get("spectral_centroid", 0.0)) if has_tstate else 0.0,
-                "coeff_drift": float(sig_info.get("coeff_drift", 0.0)) if has_tstate else 0.0,
-                "rank_key": rank_key,
+                "coeff_drift": coeff_drift,
+                "vol20": float(sdata["vol20"][t]),
+                "rank_key": (composite_score, bin_confirms, rr_ratio),
             })
 
         if not evaluated:
-            equity_curve.append((current_date, capital, len(open_positions)))
+            equity_curve.append((current_date, mtm_equity, realized_capital, len(open_positions), gross_pct, net_pct, heat_pct, cur_dd_pct, l_regime))
             continue
 
+        # Rank cross-sectionally by Composite Conviction Score S_i(t)
         evaluated.sort(key=lambda x: x["rank_key"], reverse=True)
 
-        total_open_val = sum(p["shares"] * p["entry_price"] for p in open_positions)
         max_portfolio_notional = sizing_capital * portfolio_leverage_cap
+        max_heat_dollars = sizing_capital * max_portfolio_heat if max_portfolio_heat > 0 else float("inf")
+        max_net_dollars = sizing_capital * max_net_exposure if max_net_exposure > 0 else float("inf")
+        admitted_today = 0
 
         for cand in evaluated:
-            if len(open_positions) >= max_concurrent:
+            if len(open_positions) >= eff_max_concurrent:
+                skip_stats["max_concurrent"] += 1
                 break
-            if cand["sym"] in open_syms:
-                continue
-
-            pos_cost = cand["shares"] * cand["entry_price"]
-            if total_open_val + pos_cost > max_portfolio_notional:
-                continue
+            if max_daily_entries > 0 and admitted_today >= max_daily_entries:
+                skip_stats["daily_entry_cap"] += 1
+                break
 
             sym = cand["sym"]
+            if sym in open_syms:
+                continue
+
+            d = cand["direction"]
+            shares = cand["shares"]
+            entry_price = cand["entry_price"]
+            pos_cost = shares * entry_price
+
+            # Portfolio gross leverage cap
+            if total_open_val + pos_cost > max_portfolio_notional:
+                skip_stats["leverage_cap"] += 1
+                continue
+
+            # Layer 3: Concurrent stop-risk heat ceiling (trim shares if partial room remains)
+            cand_risk = cand["risk_dollars"]
+            if open_heat_dollars + cand_risk > max_heat_dollars:
+                rem_heat = max_heat_dollars - open_heat_dollars
+                trimmed_sh = float(math.floor(rem_heat / max(cand["open_sl_dist"], 1e-6)))
+                if trimmed_sh < 1.0 or (trimmed_sh / shares) < 0.25:
+                    skip_stats["heat_cap"] += 1
+                    continue
+                shares = trimmed_sh
+                pos_cost = shares * entry_price
+                cand_risk = shares * cand["open_sl_dist"]
+
+            # Layer 5: Dynamic net-exposure band |GrossLong - GrossShort| <= max_net_exposure * E_t
+            cur_net = gross_long_val - gross_short_val
+            new_net = cur_net + (d * pos_cost)
+            if abs(new_net) > max_net_dollars and abs(new_net) > abs(cur_net):
+                skip_stats["net_exposure_cap"] += 1
+                continue
+
+            # Layer 5: Optional GICS Sector Gross & Net Concentration Caps
+            sec = sector_map.get(sym)
+            if sec:
+                if max_sector_gross > 0 and (sector_gross[sec] + pos_cost) > (sizing_capital * max_sector_gross):
+                    skip_stats["sector_gross_cap"] += 1
+                    continue
+                new_sec_net = sector_net[sec] + d * pos_cost
+                if max_sector_net > 0 and abs(new_sec_net) > (sizing_capital * max_sector_net) and abs(new_sec_net) > abs(sector_net[sec]):
+                    skip_stats["sector_net_cap"] += 1
+                    continue
+
+            # Layer 5: Strictly Causal 60-Day Pairwise Return Correlation Cluster Throttling
+            if enable_corr_throttle and max_corr_cluster > 0 and open_positions:
+                corr_cnt = count_correlated_open_positions(
+                    cand_row=sym_to_row[sym],
+                    cand_dir=d,
+                    open_positions=open_positions,
+                    sym_to_row=sym_to_row,
+                    ret_mat=ret_mat,
+                    g_idx=g_idx,
+                    corr_window=corr_window,
+                    corr_threshold=corr_threshold,
+                )
+                if corr_cnt >= max_corr_cluster:
+                    skip_stats["corr_cluster_cap"] += 1
+                    continue
+
             t = cand["t"]
-            sdata = symbols_dict[sym]
+            sdata = active_symbols_dict[sym]
             timeout_bars = (
                 cand["window_size"]
                 if timeout_horizon == "w"
-                else (2 * cand["window_size"] if timeout_horizon == "2w" else None)
+                else (
+                    2 * cand["window_size"]
+                    if timeout_horizon == "2w"
+                    else (
+                        3 * cand["window_size"]
+                        if timeout_horizon == "3w"
+                        else (4 * cand["window_size"] if timeout_horizon == "4w" else None)
+                    )
+                )
             )
             exit_idx, exit_price, exit_reason, hold_bars = simulate_trade_path(
-                sdata, t, cand["direction"], cand["tp_price"], cand["sl_price"], timeout_bars=timeout_bars
+                sdata, t, d, cand["tp_price"], cand["sl_price"], timeout_bars=timeout_bars
             )
 
             open_positions.append({
                 "sym": sym,
-                "entry_date": sdata["timestamps"][t + 1],
+                "entry_date": str(sdata["timestamps"][t + 1]),
                 "t_entry": t + 1,
                 "exit_idx": exit_idx,
-                "exit_date": sdata["timestamps"][exit_idx],
-                "direction": cand["direction"],
+                "exit_date": str(sdata["timestamps"][exit_idx]),
+                "direction": d,
+                "reason": cand["reason"],
+                "best_filter": cand["best_filter"],
+                "l2_tier": cand["l2_tier"],
                 "signal_sum": cand["signal_sum"],
-                "entry_price": cand["entry_price"],
+                "entry_price": entry_price,
                 "tp_price": cand["tp_price"],
                 "sl_price": cand["sl_price"],
-                "shares": cand["shares"],
-                "leverage": cand["leverage"],
+                "shares": shares,
+                "risk_dollars": cand_risk,
                 "exit_price": exit_price,
                 "exit_reason": exit_reason,
                 "hold_bars": hold_bars,
                 "rr_ratio": cand["rr_ratio"],
                 "score": cand["score"],
                 "r_sq": cand["r_sq"],
-                "pred_return": cand["pred_return"],
-                "weyl_bias": cand["weyl_bias"],
-                "spectral_centroid": cand["spectral_centroid"],
                 "coeff_drift": cand["coeff_drift"],
+                "vol20": cand["vol20"],
+                "regime_mult": l_regime,
             })
             open_syms.add(sym)
             total_open_val += pos_cost
+            if d == 1:
+                gross_long_val += pos_cost
+            else:
+                gross_short_val += pos_cost
+            open_heat_dollars += cand_risk
+            if sec:
+                sector_gross[sec] += pos_cost
+                sector_net[sec] += d * pos_cost
+            admitted_today += 1
 
-        equity_curve.append((current_date, capital, len(open_positions)))
+        gross_pct = (total_open_val / max(mtm_equity, 1.0)) * 100.0
+        net_pct = ((gross_long_val - gross_short_val) / max(mtm_equity, 1.0)) * 100.0
+        heat_pct = (open_heat_dollars / max(mtm_equity, 1.0)) * 100.0
+        equity_curve.append((current_date, mtm_equity, realized_capital, len(open_positions), gross_pct, net_pct, heat_pct, cur_dd_pct, l_regime))
 
-    # Close any remaining open positions at end of backtest
+    # Close any remaining open positions strictly at the last active period date (zero future leakage)
+    last_active_date = sorted_dates[last_active_g_idx]
     for pos in open_positions:
-        exit_price = pos["exit_price"]
+        if pos["exit_date"] > last_active_date:
+            row_i = sym_to_row[pos["sym"]]
+            cur_px = close_mat[row_i, last_active_g_idx]
+            exit_price = float(cur_px) if (np.isfinite(cur_px) and cur_px > 0.0) else pos["entry_price"]
+            pos["exit_price"] = exit_price
+            pos["exit_date"] = last_active_date
+            pos["exit_reason"] = "END_OF_PERIOD"
+        else:
+            exit_price = pos["exit_price"]
         shares = pos["shares"]
         direction = pos["direction"]
         entry_price = pos["entry_price"]
         if apply_fees:
-            fees = compute_alpaca_fees_and_costs(
-                shares=shares, entry_price=entry_price, exit_price=exit_price, direction=direction
-            )
-            fee_cost = fees["total_cost"]
+            fee_cost = compute_alpaca_fees_and_costs(
+                shares=shares,
+                entry_price=entry_price,
+                exit_price=exit_price,
+                direction=direction,
+                slippage_bps=slippage_bps,
+            )["total_cost"]
         else:
             fee_cost = 0.0
         gross_pnl = shares * (exit_price - entry_price) * direction
         net_pnl = gross_pnl - fee_cost
-        capital += net_pnl
+        realized_capital += net_pnl
         pos["net_pnl"] = net_pnl
         pos["gross_pnl"] = gross_pnl
         pos["fees"] = fee_cost
         closed_trades.append(pos)
 
     n_trades = len(closed_trades)
-    wins = [t for t in closed_trades if t["net_pnl"] > 0]
-    losses = [t for t in closed_trades if t["net_pnl"] <= 0]
-    tp_hits = [t for t in closed_trades if t["exit_reason"] == "TP"]
-    sl_hits = [t for t in closed_trades if t["exit_reason"] == "SL"]
-    timeouts = [t for t in closed_trades if "TIMEOUT" in t["exit_reason"]]
+    wins = [tr for tr in closed_trades if tr["net_pnl"] > 0]
+    losses = [tr for tr in closed_trades if tr["net_pnl"] <= 0]
+    tp_hits = [tr for tr in closed_trades if tr["exit_reason"] == "TP"]
+    sl_hits = [tr for tr in closed_trades if tr["exit_reason"] == "SL"]
+    timeouts = [tr for tr in closed_trades if "TIMEOUT" in tr["exit_reason"]]
 
-    gross_profit = sum(t["net_pnl"] for t in wins)
-    gross_loss = sum(abs(t["net_pnl"]) for t in losses)
-    total_fees = sum(t["fees"] for t in closed_trades)
-    net_pnl = capital - initial_capital
+    gross_profit = sum(tr["net_pnl"] for tr in wins)
+    gross_loss = sum(abs(tr["net_pnl"]) for tr in losses)
+    total_fees = sum(tr["fees"] for tr in closed_trades)
+    net_pnl = realized_capital - initial_capital
     ret_pct = (net_pnl / initial_capital) * 100.0
     profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else np.inf
     win_rate = (len(wins) / n_trades) * 100.0 if n_trades > 0 else 0.0
     tp_rate = (len(tp_hits) / n_trades) * 100.0 if n_trades > 0 else 0.0
     sl_rate = (len(sl_hits) / n_trades) * 100.0 if n_trades > 0 else 0.0
-    avg_hold = float(np.mean([t["hold_bars"] for t in closed_trades])) if closed_trades else 0.0
+    avg_hold = float(np.mean([tr["hold_bars"] for tr in closed_trades])) if closed_trades else 0.0
+
+    inst = compute_institutional_metrics(
+        equity_curve=equity_curve,
+        mkt_ret=mkt_ret,
+        date_to_gidx=date_to_gidx,
+        closed_trades=closed_trades,
+        initial_capital=initial_capital,
+    )
 
     return {
+        "layer2_mode": layer2_mode,
+        "l2_prescreen_excluded": l2_prescreen_excluded,
+        "symbols_active": len(active_symbols_dict),
         "max_position_pct": max_position_pct,
         "max_concurrent": max_concurrent,
+        "max_daily_entries": max_daily_entries,
+        "max_portfolio_heat": max_portfolio_heat,
         "portfolio_leverage_cap": portfolio_leverage_cap,
-        "min_abs_sum": min_abs_sum,
         "compound": compound,
         "apply_fees": apply_fees,
         "timeout_horizon": str(timeout_horizon),
@@ -1233,130 +2085,993 @@ def run_portfolio_backtest(
         "tp_rate": tp_rate,
         "sl_rate": sl_rate,
         "profit_factor": profit_factor,
-        "max_dd": max_dd,
+        "max_dd": inst.get("mtm_max_dd", 0.0),
         "net_pnl": net_pnl,
         "return_pct": ret_pct,
-        "final_capital": capital,
+        "final_capital": realized_capital,
         "total_fees": total_fees,
         "avg_hold": avg_hold,
+        "inst": inst,
+        "skip_stats": dict(skip_stats),
         "trades_list": closed_trades,
         "equity_curve": equity_curve,
     }
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Alpaca Daily Ensemble Signal-Sum Portfolio Backtester (Causal)")
+    parser = argparse.ArgumentParser(
+        description="Alpaca Daily Ensemble Shared-Capital Institutional Portfolio Backtester (Layers 2-6)"
+    )
     parser.add_argument("--ensemble-dir", default="results/ensemble", help="Directory of ensemble CSVs.")
     parser.add_argument(
         "--filter-mode",
         default="all",
-        help="Filter mode (used in binary mode): 'all' (all 10 transform filters), 'intersection' (All A & All B), or a single filter like 'hyperbolic-general'.",
+        help="Filter mode (used in binary mode): 'all' (Hyperbolic-Only 4), 'intersection', or a single filter.",
     )
     parser.add_argument(
         "--transform-mode",
         choices=("continuous", "binary"),
         default="continuous",
-        help="Transform consumption mode: 'continuous' (full continuous transform state across all 10 transform filters) or 'binary' (strict binary mask). Default: continuous.",
+        help="Transform consumption mode: 'continuous' (default) or 'binary'.",
+    )
+    parser.add_argument(
+        "--layer2-mode",
+        choices=("causal", "prescreen", "off"),
+        default="causal",
+        help=(
+            "Layer 2 baseline walk-forward eligibility mode: 'causal' (default, 100%% zero-hindsight bar-by-bar gating), "
+            "'prescreen' (full-history baseline pre-screen + causal gate), or 'off'."
+        ),
     )
     parser.add_argument("--min-r2", type=float, default=DEFAULT_MIN_R2, help="Minimum mean R^2 in continuous mode (default: 0.50).")
-    parser.add_argument("--max-coeff-drift", type=float, default=DEFAULT_MAX_COEFF_DRIFT, help="Max coefficient drift in continuous mode (default: 6.0).")
-    parser.add_argument("--min-pred-z", type=float, default=DEFAULT_MIN_PRED_Z, help="Minimum aligned forward Fourier z-score in continuous mode (default: -0.50).")
-    parser.add_argument("--no-require-binary-confirm", dest="require_binary_confirm", action="store_false", default=True, help="Allow continuous-mode trades even when 0 transforms pass the strict R^2>0.95 & tail-p gate.")
-    parser.add_argument("--no-drift-barriers", dest="drift_barriers", action="store_false", default=True, help="Disable GBM expected-return drift shift exp(clip(mu * W, -0.20, +0.20)) on TP/SL barriers.")
-    parser.add_argument("--min-price", type=float, default=DEFAULT_MIN_PRICE, help="Minimum causal decision close price in USD to enter a trade (default: 10.0; pass 0 to disable).")
-    parser.add_argument("--max-position-pct", type=float, default=DEFAULT_MAX_POSITION_PCT, help="Max fraction of capital per trade (default: 0.05 = 5%%).")
-    parser.add_argument("--max-concurrent", type=int, default=20, help="Max concurrent open positions (default: 20).")
-    parser.add_argument("--leverage-cap", type=float, default=1.0, help="Max total portfolio notional / capital (default: 1.0).")
+    parser.add_argument("--max-coeff-drift", type=float, default=DEFAULT_MAX_COEFF_DRIFT, help="Max coefficient drift (default: 6.0).")
+    parser.add_argument("--min-pred-z", type=float, default=DEFAULT_MIN_PRED_Z, help="Minimum aligned forward Fourier z-score (default: -0.50).")
+    parser.add_argument("--no-require-binary-confirm", dest="require_binary_confirm", action="store_false", default=True, help="Allow continuous-mode trades with 0 strict binary confirmations.")
+    parser.add_argument("--no-drift-barriers", dest="drift_barriers", action="store_false", default=True, help="Disable GBM drift shift on TP/SL barriers.")
+    parser.add_argument("--min-price", type=float, default=DEFAULT_MIN_PRICE, help="Layer 1 causal minimum decision close price in USD (default: 10.0).")
+
+    # Layer 3: Heat & Admission Controls
+    parser.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT, help="Layer 3 max concurrent open positions (default: 25).")
+    parser.add_argument("--max-daily-entries", type=int, default=DEFAULT_MAX_DAILY_ENTRIES, help="Layer 3 max new admissions per trading day (default: 4; 0 disables).")
+    parser.add_argument("--max-portfolio-heat", type=float, default=DEFAULT_MAX_PORTFOLIO_HEAT, help="Layer 3 max concurrent stop-risk heat fraction of equity (default: 0.25 = 25%%; 0 disables).")
+    parser.add_argument("--leverage-cap", type=float, default=DEFAULT_LEVERAGE_CAP, help="Max total gross portfolio notional / equity (default: 1.5).")
     parser.add_argument("--min-abs-sum", type=int, default=1, help="Minimum |sum(signal)| required to trade (default: 1).")
-    parser.add_argument("--compound", action="store_true", default=True, help="Compound sizing capital (default: True).")
+    parser.add_argument("--directional-layer2", action="store_true", default=False, help="Evaluate Layer 2 eligibility separately for LONG vs SHORT baseline history.")
+    parser.add_argument("--no-cold-start", dest="allow_cold_start", action="store_false", default=True, help="Block Cold-Start entries (N < 4 baseline trades) until Layer 2 has >= 4 resolved trades.")
+    parser.add_argument("--reason-mode", choices=("all", "reversal-only", "continuation-only"), default="all", help="Filter entries by signal reason: 'all' (default), 'reversal-only', or 'continuation-only'.")
+    parser.add_argument("--require-filter", default=DEFAULT_REQUIRE_FILTER, help="Comma-separated filter name(s) required to confirm entry (default: 'hyperbolic-pde-prime-ratio'; pass 'any' or '' to allow all).")
+
+    # Layer 4: Volatility-Targeted & Stop-Risk Sizing
+    parser.add_argument("--max-position-pct", type=float, default=DEFAULT_MAX_POSITION_PCT, help="Layer 4 max notional fraction per trade (default: 0.10 = 10%%).")
+    parser.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Layer 4 base stop-risk fraction of equity per trade (default: 0.02 = 2%%).")
+    parser.add_argument("--target-vol", type=float, default=DEFAULT_TARGET_VOL, help="Layer 4 annualized portfolio volatility target (default: 0.12 = 12%%).")
+    parser.add_argument("--vol-m-eff", type=float, default=DEFAULT_VOL_M_EFF, help="Layer 4 target effective independent positions M_eff (default: 8).")
+    parser.add_argument("--no-vol-target", dest="enable_vol_target", action="store_false", default=True, help="Disable Layer 4 volatility-parity sizing ceiling.")
+
+    # Layer 5: Exposure, Sector, Correlation, Regime & Drawdown Controls
+    parser.add_argument("--max-net-exposure", type=float, default=DEFAULT_MAX_NET_EXPOSURE, help="Layer 5 max |GrossLong - GrossShort| / equity (default: 0.0 = disabled; pass 0.50 for balanced both-direction runs).")
+    parser.add_argument("--sector-csv", default=None, help="Optional CSV (columns: symbol,sector) for Layer 5 GICS sector caps.")
+    parser.add_argument("--max-sector-gross", type=float, default=DEFAULT_MAX_SECTOR_GROSS, help="Layer 5 max gross notional per sector (default: 0.25).")
+    parser.add_argument("--max-sector-net", type=float, default=DEFAULT_MAX_SECTOR_NET, help="Layer 5 max net notional per sector (default: 0.15).")
+    parser.add_argument("--corr-window", type=int, default=DEFAULT_CORR_WINDOW, help="Layer 5 causal correlation lookback bars (default: 60).")
+    parser.add_argument("--corr-threshold", type=float, default=DEFAULT_CORR_THRESHOLD, help="Layer 5 signed pairwise correlation threshold (default: 0.65).")
+    parser.add_argument("--max-corr-cluster", type=int, default=DEFAULT_MAX_CORR_CLUSTER, help="Layer 5 max open positions correlated >= threshold (default: 4; 0 disables).")
+    parser.add_argument("--no-corr-throttle", dest="enable_corr_throttle", action="store_false", default=True, help="Disable Layer 5 causal correlation cluster throttling.")
+    parser.add_argument("--enable-regime-overlay", dest="enable_regime_overlay", action="store_true", default=DEFAULT_ENABLE_REGIME_OVERLAY, help="Enable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default: disabled).")
+    parser.add_argument("--no-regime-overlay", dest="enable_regime_overlay", action="store_false", help="Disable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default).")
+    parser.add_argument("--short-regime", choices=("all", "bear-sma200", "bear-sma50"), default="all", help="Macro regime gate for SHORT entries: 'all' (default), 'bear-sma200' (Mkt < SMA200), or 'bear-sma50' (Mkt < SMA50 & ret20 < 0).")
+    parser.add_argument("--no-dd-breaker", dest="enable_dd_breaker", action="store_false", default=True, help="Disable Layer 5 8%%/12%% drawdown circuit breaker.")
+    parser.add_argument("--dd-tier1", type=float, default=DEFAULT_DD_TIER1_PCT, help="Layer 5 Tier-1 drawdown threshold %% (default: 8.0).")
+    parser.add_argument("--dd-tier2", type=float, default=DEFAULT_DD_TIER2_PCT, help="Layer 5 Tier-2 drawdown threshold %% (default: 12.0).")
+
+    # Layer 6: Execution, Costs & Output
+    parser.add_argument("--reentry-cooldown", type=int, default=DEFAULT_REENTRY_COOLDOWN, help="Layer 6 trading-day cooldown after SL in same direction (default: 5; 0 disables).")
+    parser.add_argument("--no-reversal-kinematics", dest="enable_reversal_kinematics", action="store_false", default=True, help="Disable Stage 1 REVERSAL inflection gate and Stage 2 kinematic SL cushion.")
+    parser.add_argument("--direction-mode", choices=("both", "long-only"), default=DEFAULT_DIRECTION_MODE, help="Allowed trade directions: 'long-only' (default, A/B optimal) or 'both'.")
+    parser.add_argument("--compound", action="store_true", default=True, help="Compound sizing capital on MTM equity (default: True).")
     parser.add_argument("--no-compound", dest="compound", action="store_false", help="Fixed initial capital sizing.")
-    parser.add_argument("--apply-fees", action="store_true", default=False, help="Subtract Alpaca fees and slippage (default: False).")
-    parser.add_argument("--no-fees", dest="apply_fees", action="store_false", help="Do not subtract fees (default).")
-    parser.add_argument("--refresh-cache", action="store_true", default=False, help="Force rebuild of aggregated signal cache.")
-    parser.add_argument("--timeout", default=None, choices=[None, "w", "2w"], help="Optional timeout horizon.")
-    parser.add_argument("--capital", type=float, default=INITIAL_CAPITAL, help="Initial capital in USD (default: 10000.0).")
-    parser.add_argument("--output-csv", default="documents/daily-best-backtest.csv", help="Output summary CSV.")
-    parser.add_argument("--output-trades", default="documents/daily-best-trades.csv", help="Output trade log CSV.")
+    parser.add_argument("--apply-fees", action="store_true", default=True, help="Subtract Alpaca fees and slippage (default: True).")
+    parser.add_argument("--no-fees", dest="apply_fees", action="store_false", help="Disable brokerage fees and slippage.")
+    parser.add_argument("--slippage-bps", type=float, default=SLIPPAGE_BPS, help="Execution slippage in bps per leg (default: 5.0).")
+    parser.add_argument("--start-date", default=None, help="Optional inclusive backtest start date (YYYY-MM-DD); prior baseline history remains visible causally.")
+    parser.add_argument("--end-date", default=None, help="Optional inclusive backtest end date (YYYY-MM-DD).")
+    parser.add_argument("--refresh-cache", action="store_true", default=False, help="Force rebuild of signal & baseline cache.")
+    parser.add_argument("--timeout", default=None, choices=[None, "w", "2w", "3w", "4w"], help="Optional timeout horizon (w, 2w, 3w, 4w).")
+    parser.add_argument("--capital", type=float, default=INITIAL_CAPITAL, help="Initial shared capital in USD (default: 15000.0).")
+    parser.add_argument("--output-csv", default="documents/portfolio-backtest.csv", help="Output summary CSV.")
+    parser.add_argument("--output-trades", default="documents/portfolio-trades.csv", help="Output trade log CSV.")
+    parser.add_argument("--output-equity", default=None, help="Optional daily MTM equity curve CSV.")
+
+    # Production Validation & Live Daily Order Emitter
+    parser.add_argument("--stress-test", action="store_true", default=False, help="Run walk-forward split validation, slippage sensitivity (0-25 bps), and parameter stability plateau checks.")
+    parser.add_argument("--stress-csv", default="documents/portfolio-stress-test.csv", help="Output CSV for --stress-test results.")
+    parser.add_argument("--emit-today-orders", action="store_true", default=False, help="Emit the ranked Layers 2-6 daily order blotter for --as-of-date (default: latest bar in universe) respecting live open positions.")
+    parser.add_argument("--as-of-date", default=None, help="Decision close date (YYYY-MM-DD) for --emit-today-orders (default: latest date present across loaded symbols).")
+    parser.add_argument("--positions-csv", default=None, help="Optional live positions CSV (from fetch-positions.py) for --emit-today-orders heat/sector/correlation accounting.")
+    parser.add_argument("--peak-equity", type=float, default=None, help="Optional live account high-water-mark equity ($) for --emit-today-orders drawdown circuit breaker (default: --capital).")
+    parser.add_argument("--orders-csv", default="documents/today-orders.csv", help="Output CSV for --emit-today-orders daily order blotter.")
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    print("=" * 115)
-    print("  ALPACA DAILY ENSEMBLE PORTFOLIO BACKTEST (CAUSAL)")
-    print(f"  Initial Capital: ${args.capital:,.2f} | Max Position: {args.max_position_pct * 100:.1f}% | Transform Mode: {args.transform_mode} | Filter Mode: {args.filter_mode}")
-    if args.transform_mode == "binary" and args.filter_mode == "intersection":
-        print(f"  Set A (ALL): {list(FILTER_SET_A)} | Set B (ALL): {list(FILTER_SET_B)}")
-    elif args.transform_mode == "continuous":
-        print(f"  Continuous State Gates: require_bin={args.require_binary_confirm} | min_r2={args.min_r2:.2f} | max_coeff_drift={args.max_coeff_drift:.2f} | min_pred_z={args.min_pred_z:.2f}")
-    print(f"  Max Concurrent: {args.max_concurrent} | Leverage Cap: {args.leverage_cap}x | Min |Sum|: {args.min_abs_sum} | Compound: {args.compound} | Fees: {args.apply_fees}")
-    print("=" * 115)
+# ==============================================================================
+# PRODUCTION TOOLS: WALK-FORWARD / SLIPPAGE STRESS TEST & LIVE ORDER EMITTER
+# ==============================================================================
 
-    ensemble_path = Path(args.ensemble_dir)
-    if args.transform_mode == "continuous":
-        cache_tag = f"continuous_all{len(TRANSFORM_FILTER_NAMES)}"
-    elif args.filter_mode == "intersection":
-        cache_tag = "binary_intersect_" + "_".join(list(FILTER_SET_A) + list(FILTER_SET_B))
-    elif args.filter_mode == "all":
-        cache_tag = f"binary_all{len(TRANSFORM_FILTER_NAMES)}"
+
+def load_live_open_positions(positions_csv: str) -> list:
+    """
+    Parse open positions from a CSV produced by toolchain/fetch-positions.py
+    (or any CSV with columns: symbol, side, quantity, entry_price[, status, current_price, sl_price]).
+    """
+    if not positions_csv:
+        return []
+    path = Path(positions_csv)
+    if not path.is_file():
+        print(f"[WARN] Positions CSV not found: {positions_csv}; assuming flat live book.")
+        return []
+
+    positions = []
+    with open(path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return []
+        fmap = {c.strip().lower(): c for c in reader.fieldnames}
+        c_status = fmap.get("status")
+        c_sym = fmap.get("symbol") or fmap.get("ticker")
+        c_side = fmap.get("side")
+        c_qty = fmap.get("quantity") or fmap.get("qty") or fmap.get("shares")
+        c_entry = fmap.get("entry_price") or fmap.get("avg_entry_price")
+        c_cur = fmap.get("current_price") or fmap.get("price")
+        c_sl = fmap.get("sl_price") or fmap.get("sl ($)") or fmap.get("stop_loss")
+        if not c_sym or not c_qty:
+            return []
+
+        for row in reader:
+            if c_status and str(row.get(c_status, "")).strip().lower() != "open":
+                continue
+            sym = str(row.get(c_sym, "")).strip().upper()
+            if not sym:
+                continue
+            try:
+                qty = abs(float(row.get(c_qty, 0.0)))
+            except Exception:
+                continue
+            if qty <= 0.0:
+                continue
+            side_raw = str(row.get(c_side, "long")).strip().lower() if c_side else "long"
+            direction = -1 if side_raw in ("short", "sell", "-1") else 1
+            try:
+                entry_px = float(row.get(c_entry, 0.0)) if c_entry and row.get(c_entry) else 0.0
+            except Exception:
+                entry_px = 0.0
+            try:
+                cur_px = float(row.get(c_cur, entry_px)) if c_cur and row.get(c_cur) else entry_px
+            except Exception:
+                cur_px = entry_px
+            if entry_px <= 0.0:
+                entry_px = cur_px
+            try:
+                sl_px = float(row.get(c_sl, 0.0)) if c_sl and row.get(c_sl) else 0.0
+            except Exception:
+                sl_px = 0.0
+            risk_dollars = (
+                qty * abs(entry_px - sl_px)
+                if (sl_px > 0.0 and entry_px > 0.0)
+                else qty * max(cur_px, entry_px, 0.0) * 0.05
+            )
+            positions.append({
+                "sym": sym,
+                "direction": direction,
+                "shares": qty,
+                "entry_price": entry_px,
+                "current_price": cur_px if cur_px > 0.0 else entry_px,
+                "risk_dollars": risk_dollars,
+            })
+    return positions
+
+
+def emit_today_orders(
+    symbols_dict: dict,
+    as_of_date: str = None,
+    capital: float = INITIAL_CAPITAL,
+    peak_equity: float = None,
+    positions_csv: str = None,
+    sector_map: dict = None,
+    orders_csv: str = "documents/today-orders.csv",
+    max_position_pct: float = DEFAULT_MAX_POSITION_PCT,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_daily_entries: int = DEFAULT_MAX_DAILY_ENTRIES,
+    max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
+    portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
+    min_abs_sum: int = 1,
+    apply_fees: bool = True,
+    slippage_bps: float = SLIPPAGE_BPS,
+    transform_mode: str = "continuous",
+    min_r2: float = DEFAULT_MIN_R2,
+    max_coeff_drift: float = DEFAULT_MAX_COEFF_DRIFT,
+    min_pred_z: float = DEFAULT_MIN_PRED_Z,
+    require_binary_confirm: bool = True,
+    drift_barriers: bool = True,
+    min_price: float = DEFAULT_MIN_PRICE,
+    layer2_mode: str = "causal",
+    enable_vol_target: bool = True,
+    target_vol: float = DEFAULT_TARGET_VOL,
+    vol_m_eff: float = DEFAULT_VOL_M_EFF,
+    risk_pct: float = DEFAULT_RISK_PCT,
+    max_net_exposure: float = DEFAULT_MAX_NET_EXPOSURE,
+    max_sector_gross: float = DEFAULT_MAX_SECTOR_GROSS,
+    max_sector_net: float = DEFAULT_MAX_SECTOR_NET,
+    enable_corr_throttle: bool = True,
+    corr_window: int = DEFAULT_CORR_WINDOW,
+    corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+    max_corr_cluster: int = DEFAULT_MAX_CORR_CLUSTER,
+    enable_regime_overlay: bool = DEFAULT_ENABLE_REGIME_OVERLAY,
+    enable_dd_breaker: bool = True,
+    dd_tier1_pct: float = DEFAULT_DD_TIER1_PCT,
+    dd_tier2_pct: float = DEFAULT_DD_TIER2_PCT,
+    enable_reversal_kinematics: bool = True,
+    direction_mode: str = DEFAULT_DIRECTION_MODE,
+    reason_mode: str = "all",
+    require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
+    short_regime: str = "all",
+    directional_layer2: bool = False,
+    allow_cold_start: bool = True,
+) -> list:
+    """
+    Production single-source-of-truth daily order blotter emitter.
+    Evaluates signals on `as_of_date` (default: latest date in universe) through the exact
+    Layers 2-6 gates used in run_portfolio_backtest, incorporating live open positions for
+    concurrent slot, stop-risk heat, GICS sector, and 60-day pairwise correlation checks.
+    """
+    if sector_map is None:
+        sector_map = {}
+
+    all_dates_set = set()
+    for sdata in symbols_dict.values():
+        all_dates_set.update(str(d) for d in sdata["timestamps"])
+    sorted_dates = sorted(all_dates_set)
+    if not sorted_dates:
+        print("[INFO] No trading dates available to emit orders.")
+        return []
+
+    target_date = as_of_date.strip() if as_of_date else sorted_dates[-1]
+    if target_date not in all_dates_set:
+        prior = [d for d in sorted_dates if d <= target_date]
+        if not prior:
+            print(f"[INFO] No bar data on or before {target_date}.")
+            return []
+        target_date = prior[-1]
+
+    (
+        sym_to_row,
+        date_to_gidx,
+        close_mat,
+        ret_mat,
+        mkt_ret,
+        mkt_index,
+        mkt_vol20,
+        mkt_sma50,
+        mkt_sma200,
+        mkt_ret20,
+    ) = build_aligned_market_matrices(symbols_dict, sorted_dates)
+    g_idx = date_to_gidx[target_date]
+
+    live_open = load_live_open_positions(positions_csv)
+    open_positions = []
+    open_syms = set()
+    gross_long_val = 0.0
+    gross_short_val = 0.0
+    open_heat_dollars = 0.0
+    sector_gross = defaultdict(float)
+    sector_net = defaultdict(float)
+
+    for p in live_open:
+        sym = p["sym"]
+        d = p["direction"]
+        px = p["current_price"]
+        if px <= 0.0 and sym in sym_to_row:
+            cpx = close_mat[sym_to_row[sym], g_idx]
+            px = float(cpx) if np.isfinite(cpx) and cpx > 0.0 else 0.0
+        notional = p["shares"] * px
+        if d == 1:
+            gross_long_val += notional
+        else:
+            gross_short_val += notional
+        open_heat_dollars += p["risk_dollars"]
+        sec = sector_map.get(sym)
+        if sec:
+            sector_gross[sec] += notional
+            sector_net[sec] += d * notional
+        open_syms.add(sym)
+        if sym in sym_to_row:
+            open_positions.append({
+                "sym": sym,
+                "direction": d,
+                "shares": p["shares"],
+                "entry_price": p["entry_price"] if p["entry_price"] > 0.0 else px,
+                "risk_dollars": p["risk_dollars"],
+            })
+
+    total_open_val = gross_long_val + gross_short_val
+    mtm_equity = float(capital)
+    hwm = float(peak_equity) if (peak_equity is not None and peak_equity > 0.0) else mtm_equity
+    cur_dd_pct = max(0.0, ((hwm - mtm_equity) / max(hwm, 1.0)) * 100.0)
+
+    dd_risk_mult = 1.0
+    dd_tier2_active = False
+    eff_max_concurrent = max_concurrent
+    if enable_dd_breaker:
+        if cur_dd_pct >= dd_tier2_pct:
+            dd_tier2_active = True
+            dd_risk_mult = 0.25
+            eff_max_concurrent = min(max_concurrent, 10)
+        elif cur_dd_pct >= dd_tier1_pct:
+            dd_risk_mult = 0.50
+            eff_max_concurrent = min(max_concurrent, 12)
+
+    mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
+    mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
+    if enable_regime_overlay:
+        l_regime = float(np.clip(0.15 / max(mkt_vol20[g_idx], 0.05), 0.35, 1.00))
+        bear_tape = mkt_below_sma200
     else:
-        cache_tag = f"binary_{args.filter_mode}"
+        l_regime = 1.0
+        bear_tape = False
+
+    evaluated = []
+    skip_stats = Counter()
+
+    for sym, sdata in sorted(symbols_dict.items()):
+        if sym in open_syms:
+            continue
+        t = sdata["ts_to_idx"].get(target_date)
+        if t is None:
+            continue
+        sig_info = sdata["signals_by_bar"].get(t)
+        if sig_info is None or sig_info["abs_sum"] < min_abs_sum:
+            continue
+
+        direction = sig_info["direction"]
+        if direction_mode == "long-only" and direction != 1:
+            skip_stats["direction_filter"] += 1
+            continue
+        if direction == -1:
+            if short_regime == "bear-sma200" and not mkt_below_sma200:
+                skip_stats["short_regime_gate"] += 1
+                continue
+            if short_regime == "bear-sma50" and not mkt_below_sma50_neg:
+                skip_stats["short_regime_gate"] += 1
+                continue
+
+        reason = sig_info.get("reason", "CONTINUATION")
+        if reason_mode == "reversal-only" and reason != "REVERSAL":
+            skip_stats["reason_filter"] += 1
+            continue
+        if reason_mode == "continuation-only" and reason != "CONTINUATION":
+            skip_stats["reason_filter"] += 1
+            continue
+
+        best_fil = sig_info.get("best_filter", PLAY_HYPERBOLIC_GENERAL_FILTER)
+        confirmed_fils = sig_info.get("confirmed_filters")
+        if require_filters:
+            if confirmed_fils is not None:
+                if not any(rf in confirmed_fils for rf in require_filters):
+                    skip_stats["require_filter_gate"] += 1
+                    continue
+            elif best_fil not in require_filters:
+                skip_stats["require_filter_gate"] += 1
+                continue
+
+        pde_confirmed = bool(sig_info.get("pde_confirmed", False))
+        dec_price = float(sdata["closes"][t])
+        if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
+            continue
+
+        l2_risk_mult = 1.0
+        l2_e_bayes = 0.0
+        l2_pf = 1.0
+        l2_n = 0
+        l2_tier = "OFF"
+        if layer2_mode in ("causal", "prescreen"):
+            l2_st = compute_layer2_state_by_date(
+                sdata.get("baseline_events", []),
+                up_to_date=target_date,
+                direction_filter=(direction if directional_layer2 else None),
+                allow_cold_start=allow_cold_start,
+            )
+            l2_tier = l2_st["tier"]
+            l2_e_bayes = l2_st["e_bayes"]
+            l2_pf = l2_st["pf"]
+            l2_n = l2_st["n_trades"]
+            if not l2_st["eligible"]:
+                skip_stats["l2_probation"] += 1
+                continue
+            if l2_st["require_pde"] and not pde_confirmed:
+                skip_stats["l2_cold_start_no_pde"] += 1
+                continue
+            l2_risk_mult = l2_st["risk_mult"]
+
+        if dd_tier2_active and not pde_confirmed and l2_pf < LAYER2_HIGH_CONV_PF:
+            skip_stats["dd_tier2_quality_gate"] += 1
+            continue
+        if bear_tape and direction == 1 and reason == "REVERSAL":
+            if not pde_confirmed and l2_pf < LAYER2_HIGH_CONV_PF:
+                skip_stats["bear_tape_rev_gate"] += 1
+                continue
+
+        has_tstate = (transform_mode == "continuous") and bool(sig_info.get("has_transform_state", False))
+        tail_throttle = 1.0
+        coeff_drift = 0.0
+        z_pred = 0.0
+        weyl_c = 0.0
+        bin_confirms = int(sig_info.get("binary_confirmations", 0))
+        sigma = sig_info["sigma"]
+        r_sq = sig_info["r_sq"]
+
+        if has_tstate:
+            coeff_drift = float(sig_info.get("coeff_drift", 0.0))
+            tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
+            pred_ret = float(sig_info.get("pred_return", 0.0))
+            z_pred = (direction * pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
+            if require_binary_confirm and bin_confirms < 1:
+                continue
+            if r_sq < min_r2 or coeff_drift > max_coeff_drift or z_pred < min_pred_z:
+                continue
+            prior_wbs = [
+                float(sdata["signals_by_bar"][bt].get("weyl_bias", 0.0))
+                for bt in sdata["signals_by_bar"].keys()
+                if bt < t
+            ]
+            prior_mean = float(np.mean(prior_wbs)) if len(prior_wbs) >= 5 else -0.34
+            weyl_c = float(sig_info.get("weyl_bias", 0.0)) - prior_mean
+            tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
+
+        window_size = sig_info["window_size"]
+        tp_price, sl_raw = compute_barriers(
+            direction,
+            dec_price,
+            sig_info["x_min"],
+            sig_info["x_max"],
+            sig_info["delta"],
+            mu=sig_info["mu"],
+            window_size=window_size,
+            apply_drift_shift=drift_barriers,
+        )
+        if tp_price is None or sl_raw is None:
+            continue
+
+        sl_price = sl_raw
+        if enable_reversal_kinematics and reason == "REVERSAL":
+            vel_arr = compute_weighted_velocity_series(sdata["closes"])
+            v_val = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
+            a_val = float(vel_arr[t] - vel_arr[t - 1]) if (t >= 1 and np.isfinite(vel_arr[t]) and np.isfinite(vel_arr[t - 1])) else 0.0
+            base_sl_dist = abs(dec_price - sl_raw)
+            overshoot_c = 0.0
+            if (direction * v_val < 0.0) and (direction * a_val > 0.0) and abs(a_val) > 1e-12:
+                tau_star = abs(v_val) / abs(a_val)
+                if (tau_star / max(float(window_size), 1.0)) > REVERSAL_MAX_TURNAROUND_RATIO:
+                    skip_stats["rev_inflection_gate"] += 1
+                    continue
+                overshoot_c = min(
+                    (v_val * v_val) / (2.0 * abs(a_val)),
+                    REVERSAL_MAX_OVERSHOOT_SL_RATIO * base_sl_dist,
+                )
+            beta_sl_eff = REVERSAL_SL_CUSHION_FRAC
+            if has_tstate:
+                beta_sl_eff += min(0.15, CONTINUOUS_TAIL_RISK_SL_SCALE * float(sig_info.get("tail_risk_index", 0.0)))
+                if float(sig_info.get("spectral_centroid", 0.0)) > CONTINUOUS_HIGH_FREQ_NU:
+                    beta_sl_eff = min(0.75, beta_sl_eff + 0.05)
+            sl_price = sl_raw - direction * (beta_sl_eff * overshoot_c)
+            if not np.isfinite(sl_price) or sl_price <= 0.0:
+                continue
+
+        tp_dist = direction * (tp_price - dec_price)
+        sl_dist = direction * (dec_price - sl_price)
+        if sl_dist <= 0.0 or tp_dist <= 0.0 or (tp_dist / sl_dist) < MIN_RR_RATIO or (tp_dist / dec_price) < MIN_TP_PCT:
+            continue
+
+        eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0)
+        q_stop = (mtm_equity * eff_risk_pct) / sl_dist
+        if enable_vol_target:
+            sym_vol20 = max(float(sdata["vol20"][t]), DEFAULT_VOL_FLOOR)
+            q_vol = ((target_vol / math.sqrt(max(vol_m_eff, 1.0))) / sym_vol20) * mtm_equity / dec_price
+        else:
+            sym_vol20 = float(sdata["vol20"][t])
+            q_vol = float("inf")
+        q_cap = (mtm_equity * max_position_pct) / dec_price
+        shares = float(math.floor(l_regime * min(q_stop, q_vol, q_cap)))
+        if shares < 1.0:
+            skip_stats["size_below_1_share"] += 1
+            continue
+
+        if apply_fees:
+            pos_fee = compute_alpaca_fees_and_costs(shares, dec_price, tp_price, direction, slippage_bps=slippage_bps)
+            unit_fee = compute_alpaca_fees_and_costs(1.0, dec_price, tp_price, direction, slippage_bps=slippage_bps)
+            if sig_info["delta"] < max(unit_fee["per_share_cost"], pos_fee["per_share_cost"]):
+                skip_stats["delta_lt_fees"] += 1
+                continue
+
+        w_fil = FILTER_FAMILY_WEIGHTS.get(best_fil, 1.0)
+        r2_ref = float(sig_info.get("max_r_sq", r_sq))
+        z_r2 = float(np.clip((r2_ref - 0.95) / 0.05, 0.0, 1.0)) if r2_ref >= 0.95 else float(np.clip(r2_ref * 0.5, 0.0, 0.5))
+        z_pred_norm = float(np.clip(z_pred, -0.5, 2.0)) / 2.0
+        z_stab = 1.0 / (1.0 + coeff_drift)
+        z_wf = float(np.clip(l2_e_bayes / 0.30, 0.0, 1.0)) if layer2_mode != "off" else 0.5
+        z_weyl = float(np.clip(direction * weyl_c, -1.0, 1.0))
+        composite_score = w_fil * (0.30 * z_r2 + 0.25 * z_pred_norm + 0.20 * z_stab + 0.15 * z_wf + 0.10 * z_weyl)
+        rr_ratio = tp_dist / sl_dist
+
+        evaluated.append({
+            "sym": sym,
+            "direction": direction,
+            "reason": reason,
+            "best_filter": best_fil,
+            "l2_tier": l2_tier,
+            "l2_n": l2_n,
+            "l2_pf": l2_pf,
+            "ref_close": dec_price,
+            "tp_price": tp_price,
+            "sl_price": sl_price,
+            "sl_dist": sl_dist,
+            "rr_ratio": rr_ratio,
+            "shares": shares,
+            "risk_dollars": shares * sl_dist,
+            "score": composite_score,
+            "vol20": sym_vol20,
+            "window_size": window_size,
+            "rank_key": (composite_score, bin_confirms, rr_ratio),
+        })
+
+    evaluated.sort(key=lambda x: x["rank_key"], reverse=True)
+
+    max_portfolio_notional = mtm_equity * portfolio_leverage_cap
+    max_heat_dollars = mtm_equity * max_portfolio_heat if max_portfolio_heat > 0 else float("inf")
+    max_net_dollars = mtm_equity * max_net_exposure if max_net_exposure > 0 else float("inf")
+
+    admitted = []
+    for cand in evaluated:
+        if (len(open_syms)) >= eff_max_concurrent:
+            skip_stats["max_concurrent"] += 1
+            break
+        if max_daily_entries > 0 and len(admitted) >= max_daily_entries:
+            skip_stats["daily_entry_cap"] += 1
+            break
+
+        sym = cand["sym"]
+        d = cand["direction"]
+        shares = cand["shares"]
+        ref_px = cand["ref_close"]
+        pos_cost = shares * ref_px
+
+        if total_open_val + pos_cost > max_portfolio_notional:
+            skip_stats["leverage_cap"] += 1
+            continue
+
+        cand_risk = cand["risk_dollars"]
+        if open_heat_dollars + cand_risk > max_heat_dollars:
+            rem_heat = max_heat_dollars - open_heat_dollars
+            trimmed_sh = float(math.floor(rem_heat / max(cand["sl_dist"], 1e-6)))
+            if trimmed_sh < 1.0 or (trimmed_sh / shares) < 0.25:
+                skip_stats["heat_cap"] += 1
+                continue
+            shares = trimmed_sh
+            pos_cost = shares * ref_px
+            cand_risk = shares * cand["sl_dist"]
+
+        cur_net = gross_long_val - gross_short_val
+        new_net = cur_net + (d * pos_cost)
+        if abs(new_net) > max_net_dollars and abs(new_net) > abs(cur_net):
+            skip_stats["net_exposure_cap"] += 1
+            continue
+
+        sec = sector_map.get(sym, "")
+        if sec:
+            if max_sector_gross > 0 and (sector_gross[sec] + pos_cost) > (mtm_equity * max_sector_gross):
+                skip_stats["sector_gross_cap"] += 1
+                continue
+            new_sec_net = sector_net[sec] + d * pos_cost
+            if max_sector_net > 0 and abs(new_sec_net) > (mtm_equity * max_sector_net) and abs(new_sec_net) > abs(sector_net[sec]):
+                skip_stats["sector_net_cap"] += 1
+                continue
+
+        if enable_corr_throttle and max_corr_cluster > 0 and open_positions:
+            corr_cnt = count_correlated_open_positions(
+                cand_row=sym_to_row[sym],
+                cand_dir=d,
+                open_positions=open_positions,
+                sym_to_row=sym_to_row,
+                ret_mat=ret_mat,
+                g_idx=g_idx,
+                corr_window=corr_window,
+                corr_threshold=corr_threshold,
+            )
+            if corr_cnt >= max_corr_cluster:
+                skip_stats["corr_cluster_cap"] += 1
+                continue
+
+        # Core-session 9:31 AM ET collared limit cap (0.5% beyond ref_close, strictly inside TP)
+        collar_px = (
+            min(ref_px * 1.005, cand["tp_price"] - 0.01)
+            if d == 1
+            else max(ref_px * 0.995, cand["tp_price"] + 0.01)
+        )
+        open_guard = (
+            f"{cand['sl_price']:.2f} < Open < {cand['tp_price']:.2f}"
+            if d == 1
+            else f"{cand['tp_price']:.2f} < Open < {cand['sl_price']:.2f}"
+        )
+
+        admitted.append({
+            "Rank": len(admitted) + 1,
+            "Date": target_date,
+            "Symbol": sym,
+            "Side": "BUY" if d == 1 else "SELL",
+            "Qty": int(shares),
+            "OrderType": "LIMIT_BRACKET_RTH",
+            "LimitCollar ($)": round(collar_px, 2),
+            "RefClose ($)": round(ref_px, 2),
+            "TP ($)": round(cand["tp_price"], 2),
+            "SL ($)": round(cand["sl_price"], 2),
+            "R/R": round(cand["rr_ratio"], 2),
+            "Risk ($)": round(cand_risk, 2),
+            "Notional ($)": round(pos_cost, 2),
+            "Score": round(cand["score"], 4),
+            "BestFilter": cand["best_filter"],
+            "Reason": cand["reason"],
+            "L2Tier": cand["l2_tier"],
+            "L2N": cand["l2_n"],
+            "L2PF": round(min(cand["l2_pf"], 99.99), 2),
+            "Vol20 (%)": round(cand["vol20"] * 100.0, 1),
+            "Sector": sec or "UNMAPPED",
+            "OpenGuard": open_guard,
+        })
+
+        open_syms.add(sym)
+        open_positions.append({
+            "sym": sym,
+            "direction": d,
+            "shares": shares,
+            "entry_price": ref_px,
+            "risk_dollars": cand_risk,
+        })
+        total_open_val += pos_cost
+        if d == 1:
+            gross_long_val += pos_cost
+        else:
+            gross_short_val += pos_cost
+        open_heat_dollars += cand_risk
+        if sec:
+            sector_gross[sec] += pos_cost
+            sector_net[sec] += d * pos_cost
+
+    print("\n" + "=" * 125)
+    print(
+        f"  PRODUCTION DAILY ORDER BLOTTER — Decision Close: {target_date}  "
+        f"(Execute Core Session 9:31 AM ET, extended_hours=False)"
+    )
+    print(
+        f"  Account Equity: ${mtm_equity:,.2f} | Peak: ${hwm:,.2f} (DD: {cur_dd_pct:.2f}%) | "
+        f"Live Open: {len(live_open)} | Market Proxy: {'BEAR (<SMA200)' if mkt_below_sma200 else ('WEAK (<SMA50)' if mkt_below_sma50_neg else 'BULL')}"
+    )
+    print("=" * 125)
+    if admitted:
+        df_ord = pd.DataFrame(admitted)
+        print(df_ord.to_string(index=False))
+        if orders_csv:
+            out_ord = Path(orders_csv)
+            out_ord.parent.mkdir(parents=True, exist_ok=True)
+            df_ord.to_csv(out_ord, index=False)
+            print(f"\n[INFO] Emitted {len(admitted)} order(s) to {orders_csv}.")
+    else:
+        print(f"  [INFO] 0 orders admitted on {target_date} (qualified pre-throttle: {len(evaluated)}).")
+        if orders_csv:
+            out_ord = Path(orders_csv)
+            out_ord.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(columns=[
+                "Rank", "Date", "Symbol", "Side", "Qty", "OrderType", "LimitCollar ($)",
+                "RefClose ($)", "TP ($)", "SL ($)", "R/R", "Risk ($)", "Notional ($)",
+                "Score", "BestFilter", "Reason", "L2Tier", "L2N", "L2PF", "Vol20 (%)",
+                "Sector", "OpenGuard",
+            ]).to_csv(out_ord, index=False)
+            print(f"[INFO] Wrote empty order blotter header to {orders_csv}.")
+    if skip_stats:
+        print(f"  Guardrail Skips: {dict(skip_stats)}")
+    print("=" * 125 + "\n")
+    return admitted
+
+
+def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str = None) -> list:
+    """
+    Production robustness validation suite:
+      1. Walk-Forward Split Validation (In-Sample <= 2021 vs. Out-of-Sample Holdout >= 2022,
+         plus Post-Warmup 2019-2022 vs. 2023-2026) with zero cross-period leakage.
+      2. Slippage & Transaction-Cost Sensitivity (0, 5, 10, 15, 25 bps per leg).
+      3. Parameter Stability Plateau (corr_threshold, vol_m_eff, and sizing pairs).
+    """
+    all_dates_set = set()
+    for sdata in symbols_dict.values():
+        all_dates_set.update(str(d) for d in sdata["timestamps"])
+    sorted_dates = sorted(all_dates_set)
+    aligned = build_aligned_market_matrices(symbols_dict, sorted_dates)
+    market_cache = (*aligned, sorted_dates)
+
+    scenarios = [
+        # 1. Walk-Forward Splits
+        ("WF Split", "Full Sample (All Dates)", dict()),
+        ("WF Split", "In-Sample (<= 2021-12-31)", dict(end_date="2021-12-31")),
+        ("WF Split", "OOS Holdout (>= 2022-01-01)", dict(start_date="2022-01-01")),
+        ("WF Split", "Post-Warmup A (2019-2022)", dict(start_date="2019-01-01", end_date="2022-12-31")),
+        ("WF Split", "Post-Warmup B (2023-2026)", dict(start_date="2023-01-01")),
+        # 2. Slippage Sensitivity
+        ("Slippage", "0 bps / leg (Frictionless)", dict(apply_fees=False, slippage_bps=0.0)),
+        ("Slippage", "5 bps / leg (Base Model)", dict(apply_fees=True, slippage_bps=5.0)),
+        ("Slippage", "10 bps / leg (2x Spread)", dict(apply_fees=True, slippage_bps=10.0)),
+        ("Slippage", "15 bps / leg (3x Spread)", dict(apply_fees=True, slippage_bps=15.0)),
+        ("Slippage", "25 bps / leg (Severe Stress)", dict(apply_fees=True, slippage_bps=25.0)),
+        # 3. Parameter Stability Plateau
+        ("Plateau", "corr_threshold = 0.55", dict(corr_threshold=0.55)),
+        ("Plateau", "corr_threshold = 0.75", dict(corr_threshold=0.75)),
+        ("Plateau", "vol_m_eff = 6", dict(vol_m_eff=6.0)),
+        ("Plateau", "vol_m_eff = 12", dict(vol_m_eff=12.0)),
+        ("Plateau", "Sizing 5% pos / 1% risk", dict(max_position_pct=0.05, risk_pct=0.01)),
+        ("Plateau", "Sizing 12% pos / 2.5% risk", dict(max_position_pct=0.12, risk_pct=0.025)),
+    ]
+
+    rows = []
+    print("\n" + "=" * 125)
+    print("  PRODUCTION ROBUSTNESS STRESS TEST — WALK-FORWARD SPLITS, SLIPPAGE SENSITIVITY & PARAMETER PLATEAU")
+    print("=" * 125)
+    hdr = f"{'Category':<10} | {'Scenario':<30} | {'Trd':>4} | {'WR%':>5} | {'PF':>5} | {'Ret%':>7} | {'CAGR%':>6} | {'Vol%':>5} | {'Sharpe':>6} | {'MaxDD%':>6} | {'Calmar':>6} | {'Fee%':>5}"
+    print(hdr)
+    print("-" * len(hdr))
+
+    for cat, label, overrides in scenarios:
+        kw = dict(base_kwargs)
+        kw.update(overrides)
+        kw["market_cache"] = market_cache
+        r = run_portfolio_backtest(symbols_dict=symbols_dict, **kw)
+        i = r.get("inst", {})
+        rec = {
+            "Category": cat,
+            "Scenario": label,
+            "Start": i.get("start_date", ""),
+            "End": i.get("end_date", ""),
+            "Trades": r["trades"],
+            "Win Rate (%)": round(r["win_rate"], 2),
+            "Profit Factor": round(r["profit_factor"], 3),
+            "Return (%)": round(r["return_pct"], 2),
+            "CAGR (%)": round(i.get("cagr_pct", 0.0), 2),
+            "Ann Vol (%)": round(i.get("ann_vol_pct", 0.0), 2),
+            "Sharpe": round(i.get("sharpe", 0.0), 3),
+            "MTM Max DD (%)": round(i.get("mtm_max_dd", 0.0), 2),
+            "Calmar": round(i.get("calmar", 0.0), 3),
+            "Beta": round(i.get("realized_beta", 0.0), 3),
+            "Ann Fee Drag (%)": round(i.get("ann_fee_drag_pct", 0.0), 2),
+        }
+        rows.append(rec)
+        print(
+            f"{cat:<10} | {label:<30} | {rec['Trades']:>4} | {rec['Win Rate (%)']:>5.1f} | "
+            f"{rec['Profit Factor']:>5.3f} | {rec['Return (%)']:>+7.2f} | {rec['CAGR (%)']:>+6.2f} | "
+            f"{rec['Ann Vol (%)']:>5.2f} | {rec['Sharpe']:>+6.3f} | {rec['MTM Max DD (%)']:>6.2f} | "
+            f"{rec['Calmar']:>+6.3f} | {rec['Ann Fee Drag (%)']:>5.2f}"
+        )
+
+    print("=" * 125)
+    if stress_csv:
+        out_s = Path(stress_csv)
+        out_s.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(out_s, index=False)
+        print(f"[INFO] Stress test report saved to {stress_csv} ({len(rows)} scenarios).\n")
+    return rows
+
+
+def _rebuild_directional_baseline_task(task_tuple):
+    """Fast worker that reads ONLY the 3 baseline CSVs for one symbol to produce 6-tuple directional baseline_events."""
+    sym, base_paths, timestamps, opens, highs, lows, closes, ts_to_idx = task_tuple
+    baseline_by_bar = defaultdict(list)
+    for csv_path in base_paths:
+        try:
+            with open(csv_path, "r", encoding="utf-8") as f:
+                header_line = f.readline()
+                if not header_line:
+                    continue
+                cols = [c.strip().lower() for c in header_line.split(",")]
+                col_idx = {c: i for i, c in enumerate(cols)}
+                i_ts = col_idx["timestamp"]
+                i_mu = col_idx.get("μ", -1)
+                i_sigma = col_idx.get("σ", -1)
+                i_delta = col_idx.get("δ", -1)
+                i_sig = col_idx["signal"]
+                i_win = col_idx["window_size"]
+                i_r = col_idx.get("r", -1)
+                i_xmin = col_idx["x_min"]
+                i_xmax = col_idx["x_max"]
+                for line in f:
+                    if ",0," in line:
+                        parts = line.rstrip("\r\n").split(",")
+                        if len(parts) <= i_xmax or parts[i_sig] == "0":
+                            continue
+                    else:
+                        parts = line.rstrip("\r\n").split(",")
+                        if len(parts) <= i_xmax:
+                            continue
+                    sig_str = parts[i_sig]
+                    if sig_str not in ("1", "-1", "1.0", "-1.0"):
+                        continue
+                    t_idx = ts_to_idx.get(parts[i_ts][:10])
+                    if t_idx is None:
+                        continue
+                    w = int(float(parts[i_win]))
+                    if w < 1:
+                        continue
+                    baseline_by_bar[t_idx].append((
+                        int(float(sig_str)),
+                        w,
+                        float(parts[i_xmin]),
+                        float(parts[i_xmax]),
+                        float(parts[i_delta]) if i_delta >= 0 and parts[i_delta] else 0.0,
+                        float(parts[i_mu]) if i_mu >= 0 and parts[i_mu] else 0.0,
+                        float(parts[i_sigma]) if i_sigma >= 0 and parts[i_sigma] else 0.01,
+                        float(parts[i_r]) if i_r >= 0 and parts[i_r] else 0.0,
+                    ))
+        except Exception:
+            continue
+    events = simulate_baseline_events_from_arrays(
+        timestamps, opens, highs, lows, closes, baseline_by_bar
+    )
+    return sym, events
+
+
+def ensure_directional_baseline_events(symbols_dict: dict, ensemble_path: Path, cache_file: Path):
+    """Upgrade cached 5-tuple baseline_events to 6-tuple directional events by reading only baseline CSVs."""
+    needs_upgrade = False
+    for sdata in symbols_dict.values():
+        evs = sdata.get("baseline_events", [])
+        if evs:
+            if len(evs[0]) < 6:
+                needs_upgrade = True
+            break
+    if not needs_upgrade:
+        return
+
+    base_map = defaultdict(list)
+    for gen_name in GENERATOR_NAMES:
+        bdir = ensemble_path / gen_name / PLAY_BASELINE_FILTER
+        if not bdir.is_dir():
+            continue
+        bdir_str = str(bdir)
+        for fname in os.listdir(bdir_str):
+            if fname.endswith(".csv") and not fname.startswith("._"):
+                sym = fname[:-4]
+                if sym in symbols_dict:
+                    base_map[sym].append(os.path.join(bdir_str, fname))
+
+    tasks = []
+    for sym, paths in sorted(base_map.items()):
+        s = symbols_dict[sym]
+        tasks.append((sym, paths, s["timestamps"], s["opens"], s["highs"], s["lows"], s["closes"], s["ts_to_idx"]))
+
+    print(f"Upgrading Layer 2 baseline events with trade direction across {len(tasks)} symbols (baseline CSVs only)...")
+    with Pool(cpu_count()) as pool:
+        upgraded = pool.map(_rebuild_directional_baseline_task, tasks)
+    for sym, evs in upgraded:
+        symbols_dict[sym]["baseline_events"] = evs
+    try:
+        with open(cache_file, "wb") as f:
+            pickle.dump(symbols_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+        print(f"Updated cache with directional baseline events: {cache_file}.")
+    except Exception as e:
+        print(f"[WARN] Could not save upgraded cache: {e}")
+
+
+def load_or_build_symbols_cache(
+    ensemble_path: Path,
+    filter_mode: str,
+    transform_mode: str,
+    refresh_cache: bool,
+    need_directional_layer2: bool = False,
+):
+    if transform_mode == "continuous":
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{len(TRANSFORM_FILTER_NAMES)}"
+    elif filter_mode == "all":
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{len(TRANSFORM_FILTER_NAMES)}"
+    else:
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_{filter_mode}"
     cache_file = ensemble_path / f".signal_sum_cache_{cache_tag}.pkl"
 
-    symbols_dict = None
-    if cache_file.exists() and not args.refresh_cache:
+    if cache_file.exists() and not refresh_cache:
         try:
             with open(cache_file, "rb") as f:
                 symbols_dict = pickle.load(f)
             print(f"Loaded {len(symbols_dict)} symbols from cache {cache_file}.")
+            if need_directional_layer2:
+                ensure_directional_baseline_events(symbols_dict, ensemble_path, cache_file)
+            return symbols_dict
         except Exception:
-            symbols_dict = None
+            pass
 
-    if symbols_dict is None:
-        symbol_map = fast_discover_symbol_files(ensemble_path, args.filter_mode, args.transform_mode)
-        tasks = [(sym, entries) for sym, entries in sorted(symbol_map.items())]
-        if args.transform_mode == "continuous":
-            print(f"Loading full continuous transform state across {len(tasks)} symbols in {args.ensemble_dir} using {cpu_count()} CPU cores...")
-            with Pool(cpu_count()) as pool:
-                loaded = pool.map(load_symbol_continuous_transform_task, tasks)
-            symbols_dict = {s["symbol"]: s for s in loaded if s is not None}
-            print(f"Loaded {len(symbols_dict)} symbols with continuous transform state.")
-        else:
-            print(f"Aggregating binary signal sums (-1, 0, 1) across {len(tasks)} symbols in {args.ensemble_dir} using {cpu_count()} CPU cores...")
-            if args.filter_mode == "intersection":
-                # First load base OHLC via load_symbol_ensemble_sum_task? Or parse directly
-                # Load base OHLC from first available file per symbol, then intersect
-                with Pool(cpu_count()) as pool:
-                    loaded = pool.map(load_symbol_ensemble_sum_task, tasks)
-                base_map = {s["symbol"]: s for s in loaded if s is not None}
-                scan_tasks = [(sym, entries, base_map[sym]["ts_to_idx"]) for sym, entries in sorted(symbol_map.items()) if sym in base_map]
-                with Pool(cpu_count()) as pool:
-                    scanned = pool.map(scan_intersection_signals_task, scan_tasks)
-                symbols_dict = {}
-                for sym, agg_sigs in scanned:
-                    if agg_sigs is not None:
-                        entry = dict(base_map[sym])
-                        entry["signals_by_bar"] = agg_sigs
-                        symbols_dict[sym] = entry
-            else:
-                with Pool(cpu_count()) as pool:
-                    loaded = pool.map(load_symbol_ensemble_sum_task, tasks)
-                symbols_dict = {s["symbol"]: s for s in loaded if s is not None}
-            print(f"Loaded {len(symbols_dict)} symbols with non-zero binary daily signal sums.")
-        try:
-            with open(cache_file, "wb") as f:
-                pickle.dump(symbols_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception as e:
-            print(f"[WARN] Could not write cache {cache_file}: {e}")
+    symbol_map = fast_discover_symbol_files(ensemble_path, filter_mode, transform_mode, include_baseline=True)
+    tasks = [(sym, entries) for sym, entries in sorted(symbol_map.items())]
+    if transform_mode == "continuous":
+        print(
+            f"Loading continuous transform state + Layer 2 baseline events across {len(tasks)} symbols "
+            f"in {ensemble_path} using {cpu_count()} CPU cores..."
+        )
+        with Pool(cpu_count()) as pool:
+            loaded = pool.map(load_symbol_continuous_transform_task, tasks)
+    else:
+        print(
+            f"Loading binary transform signals + Layer 2 baseline events across {len(tasks)} symbols "
+            f"in {ensemble_path} using {cpu_count()} CPU cores..."
+        )
+        with Pool(cpu_count()) as pool:
+            loaded = pool.map(load_symbol_ensemble_sum_task, tasks)
 
-    res = run_portfolio_backtest(
-        symbols_dict=symbols_dict,
+    symbols_dict = {s["symbol"]: s for s in loaded if s is not None}
+    print(f"Loaded {len(symbols_dict)} symbols with non-baseline transform signals + baseline history.")
+    try:
+        with open(cache_file, "wb") as f:
+            pickle.dump(symbols_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as e:
+        print(f"[WARN] Could not write cache {cache_file}: {e}")
+    return symbols_dict
+
+
+def main():
+    args = parse_args()
+    sector_map = load_sector_map(args.sector_csv)
+
+    raw_rf = (args.require_filter or "").strip()
+    require_filters = (
+        ()
+        if not raw_rf or raw_rf.lower() in ("any", "none", "all")
+        else tuple(f.strip() for f in raw_rf.split(",") if f.strip())
+    )
+
+    print("=" * 115)
+    print("  ALPACA INSTITUTIONAL SHARED-CAPITAL PORTFOLIO BACKTEST (LAYERS 2-6)")
+    print(
+        f"  Capital: ${args.capital:,.2f} | Transform: {args.transform_mode} | Layer 2: {args.layer2_mode} "
+        f"(dir={args.directional_layer2}, cold_start={args.allow_cold_start}) | Compound: {args.compound} | Fees: {args.apply_fees}"
+    )
+    print(
+        f"  Signal Gates: Direction={args.direction_mode} (short_regime={args.short_regime}) | Reason={args.reason_mode} "
+        f"| ReqFilter={list(require_filters) if require_filters else 'ANY'} | Timeout={args.timeout}"
+    )
+    print(
+        f"  Layer 3: MaxConcurrent={args.max_concurrent} | MaxDaily={args.max_daily_entries} "
+        f"| MaxHeat={args.max_portfolio_heat*100:.1f}% | LevCap={args.leverage_cap:.2f}x"
+    )
+    print(
+        f"  Layer 4: VolTarget={args.target_vol*100:.0f}% (on={args.enable_vol_target}, M_eff={args.vol_m_eff:.0f}) "
+        f"| RiskPct={args.risk_pct*100:.2f}% | MaxPos={args.max_position_pct*100:.1f}%"
+    )
+    print(
+        f"  Layer 5/6: MaxNet={args.max_net_exposure*100:.0f}% | CorrThrottle={args.enable_corr_throttle} "
+        f"(rho>={args.corr_threshold:.2f}, max={args.max_corr_cluster}) | Sectors={len(sector_map)} "
+        f"| Regime={args.enable_regime_overlay} | DDBreaker={args.enable_dd_breaker} ({args.dd_tier1:.0f}%/{args.dd_tier2:.0f}%) "
+        f"| Cooldown={args.reentry_cooldown}d"
+    )
+    print("=" * 115)
+
+    symbols_dict = load_or_build_symbols_cache(
+        Path(args.ensemble_dir),
+        args.filter_mode,
+        args.transform_mode,
+        args.refresh_cache,
+        need_directional_layer2=args.directional_layer2,
+    )
+
+    run_kwargs = dict(
         max_position_pct=args.max_position_pct,
         max_concurrent=args.max_concurrent,
+        max_daily_entries=args.max_daily_entries,
+        max_portfolio_heat=args.max_portfolio_heat,
         portfolio_leverage_cap=args.leverage_cap,
         min_abs_sum=args.min_abs_sum,
         compound=args.compound,
         apply_fees=args.apply_fees,
+        slippage_bps=args.slippage_bps,
         timeout_horizon=args.timeout,
         initial_capital=args.capital,
         transform_mode=args.transform_mode,
@@ -1366,59 +3081,170 @@ def main():
         require_binary_confirm=args.require_binary_confirm,
         drift_barriers=args.drift_barriers,
         min_price=args.min_price,
+        layer2_mode=args.layer2_mode,
+        enable_vol_target=args.enable_vol_target,
+        target_vol=args.target_vol,
+        vol_m_eff=args.vol_m_eff,
+        risk_pct=args.risk_pct,
+        max_net_exposure=args.max_net_exposure,
+        sector_map=sector_map,
+        max_sector_gross=args.max_sector_gross,
+        max_sector_net=args.max_sector_net,
+        enable_corr_throttle=args.enable_corr_throttle,
+        corr_window=args.corr_window,
+        corr_threshold=args.corr_threshold,
+        max_corr_cluster=args.max_corr_cluster,
+        enable_regime_overlay=args.enable_regime_overlay,
+        enable_dd_breaker=args.enable_dd_breaker,
+        dd_tier1_pct=args.dd_tier1,
+        dd_tier2_pct=args.dd_tier2,
+        reentry_cooldown=args.reentry_cooldown,
+        enable_reversal_kinematics=args.enable_reversal_kinematics,
+        direction_mode=args.direction_mode,
+        reason_mode=args.reason_mode,
+        require_filters=require_filters,
+        short_regime=args.short_regime,
+        directional_layer2=args.directional_layer2,
+        allow_cold_start=args.allow_cold_start,
+        start_date=args.start_date,
+        end_date=args.end_date,
     )
 
+    if args.emit_today_orders:
+        emit_today_orders(
+            symbols_dict=symbols_dict,
+            as_of_date=args.as_of_date,
+            capital=args.capital,
+            peak_equity=args.peak_equity,
+            positions_csv=args.positions_csv,
+            sector_map=sector_map,
+            orders_csv=args.orders_csv,
+            max_position_pct=args.max_position_pct,
+            max_concurrent=args.max_concurrent,
+            max_daily_entries=args.max_daily_entries,
+            max_portfolio_heat=args.max_portfolio_heat,
+            portfolio_leverage_cap=args.leverage_cap,
+            min_abs_sum=args.min_abs_sum,
+            apply_fees=args.apply_fees,
+            slippage_bps=args.slippage_bps,
+            transform_mode=args.transform_mode,
+            min_r2=args.min_r2,
+            max_coeff_drift=args.max_coeff_drift,
+            min_pred_z=args.min_pred_z,
+            require_binary_confirm=args.require_binary_confirm,
+            drift_barriers=args.drift_barriers,
+            min_price=args.min_price,
+            layer2_mode=args.layer2_mode,
+            enable_vol_target=args.enable_vol_target,
+            target_vol=args.target_vol,
+            vol_m_eff=args.vol_m_eff,
+            risk_pct=args.risk_pct,
+            max_net_exposure=args.max_net_exposure,
+            max_sector_gross=args.max_sector_gross,
+            max_sector_net=args.max_sector_net,
+            enable_corr_throttle=args.enable_corr_throttle,
+            corr_window=args.corr_window,
+            corr_threshold=args.corr_threshold,
+            max_corr_cluster=args.max_corr_cluster,
+            enable_regime_overlay=args.enable_regime_overlay,
+            enable_dd_breaker=args.enable_dd_breaker,
+            dd_tier1_pct=args.dd_tier1,
+            dd_tier2_pct=args.dd_tier2,
+            enable_reversal_kinematics=args.enable_reversal_kinematics,
+            direction_mode=args.direction_mode,
+            reason_mode=args.reason_mode,
+            require_filters=require_filters,
+            short_regime=args.short_regime,
+            directional_layer2=args.directional_layer2,
+            allow_cold_start=args.allow_cold_start,
+        )
+        if not args.stress_test:
+            return
+
+    if args.stress_test:
+        run_stress_test_suite(symbols_dict=symbols_dict, base_kwargs=run_kwargs, stress_csv=args.stress_csv)
+        return
+
+    res = run_portfolio_backtest(symbols_dict=symbols_dict, **run_kwargs)
+
+    inst = res.get("inst", {})
     print("\n" + "=" * 115)
-    print("  CAUSAL BACKTEST EXECUTION RESULTS SUMMARY")
+    print(f"  INSTITUTIONAL PORTFOLIO PERFORMANCE ({inst.get('start_date', 'N/A')} -> {inst.get('end_date', 'N/A')}, {inst.get('years', 0.0):.2f} yrs)")
     print("=" * 115)
-    print(f"  Initial Capital:     ${args.capital:,.2f}")
-    print(f"  Final Capital:       ${res['final_capital']:,.2f}")
-    print(f"  Net Profit:          ${res['net_pnl']:,.2f}")
-    print(f"  Total Return:        {res['return_pct']:,.2f}%")
-    print(f"  Total Trades:        {res['trades']}")
-    print(f"  Winning Trades:      {res['wins']} ({res['win_rate']:.2f}%)")
-    print(f"  TP Hits:             {res['tp_hits']} ({res['tp_rate']:.2f}%)")
-    print(f"  SL Hits:             {res['sl_hits']} ({res['sl_rate']:.2f}%)")
-    print(f"  Timeouts:            {res['timeouts']}")
-    print(f"  Profit Factor:       {res['profit_factor']:.2f}")
-    print(f"  Max Drawdown:        {res['max_dd']:.2f}%")
-    print(f"  Total Fees Paid:     ${res['total_fees']:,.2f}")
-    print(f"  Average Hold Time:   {res['avg_hold']:.1f} trading days")
+    print(f"  Initial Capital:        ${args.capital:,.2f}")
+    print(f"  Final Realized Capital: ${res['final_capital']:,.2f}  (Net Profit: ${res['net_pnl']:+,.2f} | Total Return: {res['return_pct']:+.2f}%)")
+    print(f"  CAGR:                   {inst.get('cagr_pct', 0.0):+.2f}%")
+    print(f"  Annualized Volatility:  {inst.get('ann_vol_pct', 0.0):.2f}%")
+    print(f"  Sharpe Ratio:           {inst.get('sharpe', 0.0):.3f}")
+    print(f"  Sortino Ratio:          {inst.get('sortino', 0.0):.3f}")
+    print(f"  MTM Max Drawdown:       {inst.get('mtm_max_dd', 0.0):.2f}%   (Calmar Ratio: {inst.get('calmar', 0.0):.3f})")
+    print(f"  Realized Market Beta:   {inst.get('realized_beta', 0.0):+.3f}")
+    print(f"  Total Trades:           {res['trades']}  (Wins: {res['wins']} | Win Rate: {res['win_rate']:.2f}% | PF: {res['profit_factor']:.3f})")
+    print(f"  Exits:                  TP {res['tp_hits']} ({res['tp_rate']:.1f}%) | SL {res['sl_hits']} ({res['sl_rate']:.1f}%) | Timeout {res['timeouts']} | Avg Hold: {res['avg_hold']:.1f}d")
+    print(f"  Fees & Slippage:        ${res['total_fees']:,.2f}  (Annualized Fee Drag: {inst.get('ann_fee_drag_pct', 0.0):.2f}%)")
+    print(f"  Book Utilization:       Avg Open {inst.get('avg_open', 0.0):.1f} (Max {inst.get('max_open', 0)}) | Avg Gross {inst.get('avg_gross_pct', 0.0):.1f}% | Avg Net {inst.get('avg_net_pct', 0.0):+.1f}%")
+    print(f"  Portfolio Heat:         Avg {inst.get('avg_heat_pct', 0.0):.2f}% | Max {inst.get('max_heat_pct', 0.0):.2f}%")
+    print(f"  Positive Calendar Yrs:  {inst.get('pos_year_pct', 0.0):.1f}%")
+    if res.get("skip_stats"):
+        print(f"  Guardrail Skips:        {res['skip_stats']}")
     print("=" * 115)
+
+    if inst.get("yearly_rows"):
+        print("\nCalendar-Year Performance:")
+        print(pd.DataFrame(inst["yearly_rows"]).to_string(index=False))
 
     if args.output_trades and res["trades_list"]:
-        df_trades = pd.DataFrame(res["trades_list"])
-        df_trades.to_csv(args.output_trades, index=False)
-        print(f"\n[INFO] Detailed trade log saved to {args.output_trades} ({len(df_trades)} trades).")
+        out_tr = Path(args.output_trades)
+        out_tr.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(res["trades_list"]).to_csv(out_tr, index=False)
+        print(f"\n[INFO] Detailed trade log saved to {args.output_trades} ({len(res['trades_list'])} trades).")
+
+    if args.output_equity and res["equity_curve"]:
+        out_eq = Path(args.output_equity)
+        out_eq.parent.mkdir(parents=True, exist_ok=True)
+        df_eq = pd.DataFrame(
+            res["equity_curve"],
+            columns=[
+                "Date", "MTM Equity ($)", "Realized Capital ($)", "Open Positions",
+                "Gross Exposure (%)", "Net Exposure (%)", "Heat (%)", "Drawdown (%)", "Regime Mult",
+            ],
+        )
+        df_eq.to_csv(out_eq, index=False)
+        print(f"[INFO] Daily MTM equity curve saved to {args.output_equity} ({len(df_eq)} days).")
 
     if args.output_csv:
+        out_sum = Path(args.output_csv)
+        out_sum.parent.mkdir(parents=True, exist_ok=True)
         summary_record = {
+            "Layer 2 Mode": args.layer2_mode,
+            "Start Date": inst.get("start_date", ""),
+            "End Date": inst.get("end_date", ""),
+            "Years": round(inst.get("years", 0.0), 2),
             "Initial Capital ($)": args.capital,
             "Final Capital ($)": round(res["final_capital"], 2),
             "Net Profit ($)": round(res["net_pnl"], 2),
             "Return (%)": round(res["return_pct"], 2),
+            "CAGR (%)": round(inst.get("cagr_pct", 0.0), 2),
+            "Annualized Vol (%)": round(inst.get("ann_vol_pct", 0.0), 2),
+            "Sharpe Ratio": round(inst.get("sharpe", 0.0), 3),
+            "Sortino Ratio": round(inst.get("sortino", 0.0), 3),
+            "Calmar Ratio": round(inst.get("calmar", 0.0), 3),
+            "MTM Max Drawdown (%)": round(inst.get("mtm_max_dd", 0.0), 2),
+            "Realized Beta": round(inst.get("realized_beta", 0.0), 3),
             "Total Trades": res["trades"],
             "Wins": res["wins"],
             "Win Rate (%)": round(res["win_rate"], 2),
-            "TP Hits": res["tp_hits"],
-            "TP Hit Rate (%)": round(res["tp_rate"], 2),
-            "SL Hits": res["sl_hits"],
-            "SL Hit Rate (%)": round(res["sl_rate"], 2),
-            "Timeouts": res["timeouts"],
-            "Profit Factor": round(res["profit_factor"], 2),
-            "Max Drawdown (%)": round(res["max_dd"], 2),
+            "Profit Factor": round(res["profit_factor"], 3),
             "Total Fees ($)": round(res["total_fees"], 2),
+            "Ann Fee Drag (%)": round(inst.get("ann_fee_drag_pct", 0.0), 2),
             "Avg Hold Bars": round(res["avg_hold"], 2),
-            "Max Position (%)": round(args.max_position_pct * 100.0, 2),
-            "Filter Mode": args.filter_mode,
-            "Max Concurrent": args.max_concurrent,
-            "Leverage Cap": args.leverage_cap,
-            "Min Abs Sum": args.min_abs_sum,
-            "Compound": args.compound,
-            "Apply Fees": args.apply_fees,
-            "Timeout Horizon": str(args.timeout),
+            "Avg Open": round(inst.get("avg_open", 0.0), 2),
+            "Avg Gross (%)": round(inst.get("avg_gross_pct", 0.0), 2),
+            "Avg Net (%)": round(inst.get("avg_net_pct", 0.0), 2),
+            "Max Heat (%)": round(inst.get("max_heat_pct", 0.0), 2),
+            "Positive Years (%)": round(inst.get("pos_year_pct", 0.0), 1),
         }
-        pd.DataFrame([summary_record]).to_csv(args.output_csv, index=False)
+        pd.DataFrame([summary_record]).to_csv(out_sum, index=False)
         print(f"[INFO] Summary performance record saved to {args.output_csv}.")
 
 

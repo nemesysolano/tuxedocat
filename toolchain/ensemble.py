@@ -73,7 +73,7 @@ TRANSFORM_FAMILY_PAIRS = (
 # FIXED TRADING & BROKERAGE FEE CONSTANTS (from alpaca-trade.py)
 # ==============================================================================
 
-INITIAL_CAPITAL = 10000.0
+INITIAL_CAPITAL = 15000.0
 RISK_PCT = 0.01             # 1% risk per trade at stop loss
 MAX_POSITION_PCT = 0.25     # Maximum 25% portfolio buying power per position
 MAX_LEVERAGE = 4.0          # Max leverage cap
