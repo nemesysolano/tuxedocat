@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<BCPFORMAT xmlns="http://schemas.microsoft.com/sqlserver/2004/bulkload/format"
+           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <RECORD>
+    <FIELD ID="1" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="20" />
+    <FIELD ID="2" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="30" />
+    <FIELD ID="3" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="4" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="5" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="6" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="7" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="8" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="9" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="10" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="11" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="12" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="12" />
+    <FIELD ID="13" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="30" />
+    <FIELD ID="14" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="12" />
+    <FIELD ID="15" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="16" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="17" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="18" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="19" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="20" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="21" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="22" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="23" xsi:type="CharTerm" TERMINATOR="," MAX_LENGTH="64" />
+    <FIELD ID="24" xsi:type="CharTerm" TERMINATOR="\n" MAX_LENGTH="64" />
+  </RECORD>
+  <ROW>
+    <COLUMN SOURCE="1" NAME="SYMBOL" xsi:type="SQLCHAR" LENGTH="20" />
+    <COLUMN SOURCE="2" NAME="TIMESTAMP" xsi:type="SQLDATETIME2" SCALE="6" />
+    <COLUMN SOURCE="3" NAME="OPEN_PRICE" xsi:type="SQLDECIMAL" PRECISION="24" SCALE="15" />
+    <COLUMN SOURCE="4" NAME="HIGH_PRICE" xsi:type="SQLDECIMAL" PRECISION="24" SCALE="15" />
+    <COLUMN SOURCE="5" NAME="LOW_PRICE" xsi:type="SQLDECIMAL" PRECISION="24" SCALE="15" />
+    <COLUMN SOURCE="6" NAME="CLOSE_PRICE" xsi:type="SQLDECIMAL" PRECISION="24" SCALE="15" />
+    <COLUMN SOURCE="7" NAME="VOLUME" xsi:type="SQLDECIMAL" PRECISION="18" SCALE="4" />
+    <COLUMN SOURCE="8" NAME="μ" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="9" NAME="σ" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="10" NAME="M" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="11" NAME="δ" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="12" NAME="SIGNAL" xsi:type="SQLINT" />
+    <COLUMN SOURCE="13" NAME="REASON" xsi:type="SQLCHAR" LENGTH="30" />
+    <COLUMN SOURCE="14" NAME="WINDOW_SIZE" xsi:type="SQLINT" />
+    <COLUMN SOURCE="15" NAME="R" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="16" NAME="X_MIN" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="17" NAME="X_MAX" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="18" NAME="ACCELERATION" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="19" NAME="P" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="20" NAME="R_SQUARED" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="21" NAME="PREDICTED_RETURN" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="22" NAME="WEYL_BIAS" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="23" NAME="SPECTRAL_CENTROID" xsi:type="SQLFLT8" />
+    <COLUMN SOURCE="24" NAME="COEFF_DRIFT" xsi:type="SQLFLT8" />
+  </ROW>
+</BCPFORMAT>
