@@ -1,2 +1,2 @@
 Layer 2 Mode,Barrier Mode,Vol Blend Alpha,Start Date,End Date,Years,Initial Capital ($),Final Capital ($),Net Profit ($),Return (%),CAGR (%),Annualized Vol (%),Sharpe Ratio,Sortino Ratio,Calmar Ratio,MTM Max Drawdown (%),Realized Beta,Total Trades,Wins,Win Rate (%),Profit Factor,Total Fees ($),Ann Fee Drag (%),Avg Hold Bars,Avg Open,Avg Gross (%),Avg Net (%),Max Heat (%),Positive Years (%)
-causal,m7,1.0,2017-03-10,2026-12-10,9.75,15000.0,34211.11,19211.11,128.07,8.82,10.13,0.887,0.837,0.923,9.56,0.275,216,95,43.98,1.909,421.0,0.21,82.75,7.29,53.69,46.34,21.91,70.0
+causal,m7,1.0,2017-03-10,2026-12-10,9.75,15000.0,31796.64,16796.64,111.98,8.01,10.67,0.777,0.736,0.534,15.0,0.301,935,487,52.09,1.47,820.33,0.42,32.35,12.33,55.98,52.3,21.08,70.0

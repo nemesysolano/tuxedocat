@@ -3468,6 +3468,7 @@ def load_or_build_symbols_cache(
     transform_mode: str,
     refresh_cache: bool,
     need_directional_layer2: bool = False,
+    quiet: bool = False,
 ):
     if transform_mode == "continuous":
         cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{len(TRANSFORM_FILTER_NAMES)}"
@@ -3481,7 +3482,8 @@ def load_or_build_symbols_cache(
         try:
             with open(cache_file, "rb") as f:
                 symbols_dict = pickle.load(f)
-            print(f"Loaded {len(symbols_dict)} symbols from cache {cache_file}.")
+            if not quiet:
+                print(f"Loaded {len(symbols_dict)} symbols from cache {cache_file}.")
             if need_directional_layer2:
                 ensure_directional_baseline_events(symbols_dict, ensemble_path, cache_file)
             return symbols_dict
@@ -3525,6 +3527,77 @@ def main():
         if not raw_rf or raw_rf.lower() in ("any", "none", "all")
         else tuple(f.strip() for f in raw_rf.split(",") if f.strip())
     )
+
+    if args.emit_today_orders:
+        symbols_dict = load_or_build_symbols_cache(
+            Path(args.ensemble_dir),
+            args.filter_mode,
+            args.transform_mode,
+            args.refresh_cache,
+            need_directional_layer2=args.directional_layer2,
+            quiet=True,
+        )
+        emit_today_orders(
+            symbols_dict=symbols_dict,
+            as_of_date=args.as_of_date,
+            capital=args.capital,
+            peak_equity=args.peak_equity,
+            positions_csv=args.positions_csv,
+            sector_map=sector_map,
+            orders_csv=args.orders_csv,
+            max_position_pct=args.max_position_pct,
+            max_concurrent=args.max_concurrent,
+            max_daily_entries=args.max_daily_entries,
+            max_portfolio_heat=args.max_portfolio_heat,
+            portfolio_leverage_cap=args.leverage_cap,
+            min_abs_sum=args.min_abs_sum,
+            min_window_size=args.min_window_size,
+            min_horizon_vol=args.min_horizon_vol,
+            apply_fees=args.apply_fees,
+            slippage_bps=args.slippage_bps,
+            transform_mode=args.transform_mode,
+            min_r2=args.min_r2,
+            max_coeff_drift=args.max_coeff_drift,
+            min_pred_z=args.min_pred_z,
+            require_binary_confirm=args.require_binary_confirm,
+            drift_barriers=args.drift_barriers,
+            barrier_mode=args.barrier_mode,
+            vol_blend_alpha=args.vol_blend_alpha,
+            m7_k_tp=args.m7_k_tp,
+            min_price=args.min_price,
+            layer2_mode=args.layer2_mode,
+            l2_min_pf=args.l2_min_pf,
+            enable_momentum_sleeve=args.enable_momentum_sleeve,
+            mom_alloc=args.mom_alloc,
+            mom_top_k=args.mom_top_k,
+            mom_rebalance_days=args.mom_rebalance_days,
+            mom_mode=args.mom_mode,
+            enable_vol_target=args.enable_vol_target,
+            target_vol=args.target_vol,
+            vol_m_eff=args.vol_m_eff,
+            risk_pct=args.risk_pct,
+            max_net_exposure=args.max_net_exposure,
+            max_sector_gross=args.max_sector_gross,
+            max_sector_net=args.max_sector_net,
+            enable_corr_throttle=args.enable_corr_throttle,
+            corr_window=args.corr_window,
+            corr_threshold=args.corr_threshold,
+            max_corr_cluster=args.max_corr_cluster,
+            enable_regime_overlay=args.enable_regime_overlay,
+            enable_dd_breaker=args.enable_dd_breaker,
+            dd_tier1_pct=args.dd_tier1,
+            dd_tier2_pct=args.dd_tier2,
+            enable_reversal_kinematics=args.enable_reversal_kinematics,
+            direction_mode=args.direction_mode,
+            reason_mode=args.reason_mode,
+            require_filters=require_filters,
+            short_regime=args.short_regime,
+            long_rev_bear_gate=args.long_rev_bear_gate,
+            max_stock_vol=args.max_stock_vol,
+            directional_layer2=args.directional_layer2,
+            allow_cold_start=args.allow_cold_start,
+        )
+        return
 
     print("=" * 115)
     print("  ALPACA INSTITUTIONAL SHARED-CAPITAL PORTFOLIO BACKTEST (LAYERS 2-6)")
@@ -3629,70 +3702,6 @@ def main():
         start_date=args.start_date,
         end_date=args.end_date,
     )
-
-    if args.emit_today_orders:
-        emit_today_orders(
-            symbols_dict=symbols_dict,
-            as_of_date=args.as_of_date,
-            capital=args.capital,
-            peak_equity=args.peak_equity,
-            positions_csv=args.positions_csv,
-            sector_map=sector_map,
-            orders_csv=args.orders_csv,
-            max_position_pct=args.max_position_pct,
-            max_concurrent=args.max_concurrent,
-            max_daily_entries=args.max_daily_entries,
-            max_portfolio_heat=args.max_portfolio_heat,
-            portfolio_leverage_cap=args.leverage_cap,
-            min_abs_sum=args.min_abs_sum,
-            min_window_size=args.min_window_size,
-            min_horizon_vol=args.min_horizon_vol,
-            apply_fees=args.apply_fees,
-            slippage_bps=args.slippage_bps,
-            transform_mode=args.transform_mode,
-            min_r2=args.min_r2,
-            max_coeff_drift=args.max_coeff_drift,
-            min_pred_z=args.min_pred_z,
-            require_binary_confirm=args.require_binary_confirm,
-            drift_barriers=args.drift_barriers,
-            barrier_mode=args.barrier_mode,
-            vol_blend_alpha=args.vol_blend_alpha,
-            m7_k_tp=args.m7_k_tp,
-            min_price=args.min_price,
-            layer2_mode=args.layer2_mode,
-            l2_min_pf=args.l2_min_pf,
-            enable_momentum_sleeve=args.enable_momentum_sleeve,
-            mom_alloc=args.mom_alloc,
-            mom_top_k=args.mom_top_k,
-            mom_rebalance_days=args.mom_rebalance_days,
-            mom_mode=args.mom_mode,
-            enable_vol_target=args.enable_vol_target,
-            target_vol=args.target_vol,
-            vol_m_eff=args.vol_m_eff,
-            risk_pct=args.risk_pct,
-            max_net_exposure=args.max_net_exposure,
-            max_sector_gross=args.max_sector_gross,
-            max_sector_net=args.max_sector_net,
-            enable_corr_throttle=args.enable_corr_throttle,
-            corr_window=args.corr_window,
-            corr_threshold=args.corr_threshold,
-            max_corr_cluster=args.max_corr_cluster,
-            enable_regime_overlay=args.enable_regime_overlay,
-            enable_dd_breaker=args.enable_dd_breaker,
-            dd_tier1_pct=args.dd_tier1,
-            dd_tier2_pct=args.dd_tier2,
-            enable_reversal_kinematics=args.enable_reversal_kinematics,
-            direction_mode=args.direction_mode,
-            reason_mode=args.reason_mode,
-            require_filters=require_filters,
-            short_regime=args.short_regime,
-            long_rev_bear_gate=args.long_rev_bear_gate,
-            max_stock_vol=args.max_stock_vol,
-            directional_layer2=args.directional_layer2,
-            allow_cold_start=args.allow_cold_start,
-        )
-        if not args.stress_test:
-            return
 
     if args.stress_test:
         run_stress_test_suite(symbols_dict=symbols_dict, base_kwargs=run_kwargs, stress_csv=args.stress_csv)
