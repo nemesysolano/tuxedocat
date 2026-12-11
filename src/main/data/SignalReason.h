@@ -16,6 +16,8 @@ namespace data {
             static const SignalReason NONE;
             static const SignalReason CONTINUATION;
             static const SignalReason REVERSAL;
+
+            constexpr bool operator==(const SignalReason & other) const noexcept = default;
             
             explicit constexpr operator const std::string&() const noexcept {
                 switch(value_) {

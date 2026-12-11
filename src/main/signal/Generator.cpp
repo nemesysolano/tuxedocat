@@ -13,6 +13,35 @@ using namespace events;
 using namespace stats;
 
 namespace strategy {
+    bool Generator::has_window_split_discontinuity(span<const Bar> bars_span, double max_ratio) noexcept {
+        if (bars_span.size() < 2 || !isfinite(max_ratio) || max_ratio <= 1.0) {
+            return false;
+        }
+        const double min_ratio = 1.0 / max_ratio;
+        for (size_t i = 1; i < bars_span.size(); ++i) {
+            const double prev_c = bars_span[i - 1].close_price();
+            const double o = bars_span[i].open_price();
+            const double h = bars_span[i].high_price();
+            const double l = bars_span[i].low_price();
+            const double c = bars_span[i].close_price();
+            if (!isfinite(prev_c) || prev_c <= 0.0 || !isfinite(o) || o <= 0.0 || !isfinite(c) || c <= 0.0) {
+                return true;
+            }
+            const double o_ratio = o / prev_c;
+            const double c_ratio = c / prev_c;
+            if (o_ratio >= max_ratio || o_ratio <= min_ratio || c_ratio >= max_ratio || c_ratio <= min_ratio) {
+                return true;
+            }
+            if (isfinite(h) && h > 0.0 && (h / prev_c) >= max_ratio) {
+                return true;
+            }
+            if (isfinite(l) && l > 0.0 && (l / prev_c) <= min_ratio) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void Generator::emit_signal(
         const string & symbol,
         vector<Signal> & signals,
@@ -77,7 +106,9 @@ namespace strategy {
             }
         }
 
-        if (window_size > MIN_WINDOW_SIZE && log_return_result.has_value() && price_moment_result.has_value() && has_dist_moments) {
+        const bool has_split_discontinuity = has_window_split_discontinuity(bars_span);
+
+        if (!has_split_discontinuity && window_size > MIN_WINDOW_SIZE && log_return_result.has_value() && price_moment_result.has_value() && has_dist_moments) {
             const double base_σ = log_return_result->σ;
             const double m1 = (base_σ > 0.0) ? (distributions::normal::standard_cdf(log_return_result->μ / base_σ) - 0.5) : 0.0;
             const double m2 = (δ > 0.0) ? (distributions::normal::standard_cdf((last - M) / δ) - 0.5) : 0.0;
@@ -103,11 +134,39 @@ namespace strategy {
                 const double d_min = abs(M - x_min);
                 const double d_max = abs(x_max - M);
                 const double distance = (d_max + d_min) / 2.0;
-                const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
-                const double acceleration_ratio = (M != 0.0 ? (abs(acceleration) * window_size) / (2*abs(M)) : 0.0);
-                const double velocity_ratio = (M != 0.0 ? (abs(velocity) * window_size) / abs(M) : 0.0);
-                const double x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
-                const double x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
+                double x_min_adjusted = x_min;
+                double x_max_adjusted = x_max;
+
+                if (barrier_mode_ == BarrierMode::M7_PARAMETRIC) {
+                    const double d_sign = (direction_ == SignalDirection::LONG) ? 1.0 : -1.0;
+                    const double w_dbl = static_cast<double>(window_size);
+                    const double alpha = clamp(vol_blend_alpha_, 0.0, 1.0);
+                    const double phys_σ = (isfinite(base_σ) && base_σ > 0.0) ? base_σ : σ_;
+                    const double sig_dist = center * max(phys_σ, 1e-4) * sqrt(w_dbl);
+                    const double v_scale = (1.0 - alpha) * distance + alpha * sig_dist;
+
+                    double e_move = 0.0;
+                    if (reason_ == SignalReason::CONTINUATION) {
+                        const double log_e = clamp((μ_ + 0.5 * phys_σ * phys_σ) * w_dbl, -0.25, 0.25);
+                        e_move = d_sign * (center * (exp(log_e) - 1.0));
+                    } else {
+                        const double mean_rev = max(0.0, d_sign * (M - center));
+                        const double kin_proj = max(0.0, d_sign * (velocity * w_dbl + 0.5 * acceleration * w_dbl));
+                        e_move = mean_rev + min(kin_proj, v_scale);
+                    }
+
+                    const double tp_dist_m7 = max(e_move + m7_k_tp_ * v_scale, m7_min_rr_ * v_scale);
+                    const double sl_dist_m7 = v_scale;
+                    x_min_adjusted = (direction_ == SignalDirection::LONG) ? (center - sl_dist_m7) : (center - tp_dist_m7);
+                    x_max_adjusted = (direction_ == SignalDirection::LONG) ? (center + tp_dist_m7) : (center + sl_dist_m7);
+                } else {
+                    const double delta_ratio = (M != 0.0 ? δ / abs(M) : 0.0);
+                    const double acceleration_ratio = (M != 0.0 ? (abs(acceleration) * window_size) / (2*abs(M)) : 0.0);
+                    const double velocity_ratio = (M != 0.0 ? (abs(velocity) * window_size) / abs(M) : 0.0);
+                    x_min_adjusted = center - (direction_ == SignalDirection::SHORT ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
+                    x_max_adjusted = center + (direction_ == SignalDirection::LONG  ? distance * (2 + delta_ratio + acceleration_ratio + velocity_ratio) : distance);
+                }
+
                 const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - center) : (center - x_min_adjusted);
                 const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
                 const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15) && ((tp_dist / last) >= 0.04);

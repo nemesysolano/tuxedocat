@@ -34,7 +34,7 @@ namespace filter {
         GENERAL_PACKET_SYS_ROWS * GENERAL_PACKET_SYS_COLUMNS + static_cast<int>(MIN_FILTER_BARS),
         GENERAL_SCALE_WINDOW
     );
-    constexpr double GENERAL_R2_THRESHOLD       = 0.95;
+    constexpr double GENERAL_R2_THRESHOLD       = R2_THRESHOLD;
 
     constexpr auto generate_general_lst_indices() {
         std::array<std::size_t, GENERAL_MATRICES_COUNT> indices{};

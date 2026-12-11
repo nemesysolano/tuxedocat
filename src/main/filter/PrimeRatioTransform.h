@@ -38,7 +38,7 @@ namespace filter {
         PRIME_RATIO_SYS_ROWS * PRIME_RATIO_SYS_COLUMNS + static_cast<int>(MIN_FILTER_BARS),
         PRIME_RATIO_SCALE_WINDOW
     );
-    constexpr double PRIME_RATIO_R2_THRESHOLD = 0.95;
+    constexpr double PRIME_RATIO_R2_THRESHOLD = R2_THRESHOLD;
 
     static_assert(PRIME_RATIO_DIM >= 4, "PRIME_RATIO_DIM must be >= 4 to embed arbitrary SL(2, R) LCT matrices with exact Rayleigh quotient 1.");
 

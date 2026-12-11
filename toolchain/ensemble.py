@@ -84,7 +84,8 @@ FINRA_TAF_RATE = 0.0        # FINRA TAF rate (equities capped at $8.30)
 FINRA_CAT_RATE = 0.000003   # FINRA CAT rate per executed share
 ALPACA_MIN_MARGINABLE_PRICE = 5.0  # Under $5.00 leverage capped at 1x
 DEFAULT_MIN_ENTRY_PRICE = 10.0     # Causal minimum decision close price ($) to filter penny/micro-cap drag
-SPLIT_DISCONTINUITY_MAX_RATIO = 4.0  # > 300% jump/drop filter
+SPLIT_DISCONTINUITY_MAX_RATIO = 4.0  # > 300% jump/drop filter (single-bar trade-path guard)
+SPLIT_WINDOW_MAX_RATIO = 1.85        # >= 1.85x bar-to-bar jump/drop in trailing 60-bar window (catches >=2:1 splits & spin-offs; matches C++ Generator)
 MIN_RR_RATIO = 0.65         # Reject inverted setups where TP/SL < 0.65
 MIN_TP_PCT = 0.04           # Require >= 4% TP move so fees don't eat small targets
 
@@ -105,6 +106,10 @@ CONTINUOUS_TAIL_RISK_SL_SCALE = 0.25  # Extra SL cushion fraction scaled by Gaus
 CONTINUOUS_HIGH_FREQ_NU = 1.60        # Spectral centroid threshold for high-frequency choppy microstructure
 CONTINUOUS_LOW_FREQ_NU = 1.00         # Spectral centroid threshold for smooth macro trend regime
 DRIFT_BARRIER_MAX_LOG = 0.20          # Max +/-20% GBM expected-return log-shift exp(clip(mu * W, -0.20, 0.20))
+DEFAULT_BARRIER_MODE = "m7"           # Barrier model: 'm7' (B4 parametric M7 + exp(mu*W)) or 'legacy'
+DEFAULT_VOL_BLEND_ALPHA = 1.0         # Blend weight on S*sigma*sqrt(W) vs swing distance (1.0=B4, 0.5=B1)
+DEFAULT_M7_K_TP = 1.0                 # Volatility excursion multiple added to expected move in M7
+DEFAULT_M7_MIN_RR = 1.5               # Minimum pre-drift TP/SL floor in M7
 
 # Layer 2 — Causal Walk-Forward Eligibility Constants (PortfolioContruction.md Sec 3)
 LAYER2_DECAY_GAMMA = 0.90             # Exponential recency decay per resolved trade (half-life ~6.6 trades)
@@ -141,6 +146,52 @@ def compute_weighted_velocity_series(closes: np.ndarray) -> np.ndarray:
     return vel
 
 
+def compute_causal_base_sigma_series(closes: np.ndarray, window: int = KINEMATIC_FILTER_BARS) -> np.ndarray:
+    """
+    Strictly causal trailing daily log-return std dev (exact counterpart of C++
+    log_return_moments(bars_span)->sigma over trailing `window` bars = `window - 1` log returns).
+    Used by M7 barriers instead of transformed generator sigma (which is 3-6x smaller on
+    estimated-stdev and log-variance generators).
+    """
+    n = len(closes)
+    out = np.zeros(n, dtype=np.float64)
+    if n < 2:
+        return out
+    lr = np.zeros(n, dtype=np.float64)
+    prev_c = closes[:-1]
+    cur_c = closes[1:]
+    valid = np.isfinite(prev_c) & (prev_c > 0.0) & np.isfinite(cur_c) & (cur_c > 0.0)
+    safe_prev = np.where(valid, prev_c, 1.0)
+    safe_cur = np.where(valid, cur_c, 1.0)
+    lr[1:] = np.where(valid, np.log(safe_cur / safe_prev), 0.0)
+
+    c1 = np.concatenate(([0.0], np.cumsum(lr)))
+    c2 = np.concatenate(([0.0], np.cumsum(lr * lr)))
+    idx = np.arange(n, dtype=np.int64)
+    s0 = np.maximum(1, idx - (window - 2))
+    cnt = np.maximum(idx + 1 - s0, 0).astype(np.float64)
+    sum1 = np.where(idx >= 1, c1[idx + 1] - c1[s0], 0.0)
+    sum2 = np.where(idx >= 1, c2[idx + 1] - c2[s0], 0.0)
+    mean_v = np.where(cnt > 0.0, sum1 / np.maximum(cnt, 1.0), 0.0)
+    # Sample variance (ddof=1) over the trailing window-1 log returns
+    var = np.where(cnt >= 5.0, np.maximum(0.0, (sum2 - cnt * mean_v * mean_v) / np.maximum(cnt - 1.0, 1.0)), 0.0)
+    return np.sqrt(var)
+
+
+def compute_base_sigma_at_bar(closes: np.ndarray, t: int, window: int = KINEMATIC_FILTER_BARS) -> float:
+    """Point-in-time causal trailing daily log-return std dev at bar t."""
+    if t < 5 or t >= len(closes):
+        return 0.0
+    s0 = max(1, t - (window - 2))
+    prev_c = closes[s0 - 1 : t]
+    cur_c = closes[s0 : t + 1]
+    valid = np.isfinite(prev_c) & (prev_c > 0.0) & np.isfinite(cur_c) & (cur_c > 0.0)
+    if int(np.sum(valid)) < 5:
+        return 0.0
+    lr = np.log(cur_c[valid] / prev_c[valid])
+    return float(np.std(lr, ddof=1))
+
+
 def round_up_cent(value: float) -> float:
     if value <= 0.0:
         return 0.0
@@ -165,6 +216,88 @@ def is_split_discontinuity(
             return True
     if b_low is not None and np.isfinite(b_low) and b_low > 0.0:
         if (b_low / prev_close) < min_ratio:
+            return True
+    return False
+
+
+def compute_trailing_split_mask(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    window: int = KINEMATIC_FILTER_BARS,
+    max_ratio: float = SPLIT_WINDOW_MAX_RATIO,
+) -> np.ndarray:
+    """
+    Vectorized O(n) exact counterpart of C++ Generator::has_window_split_discontinuity.
+    Returns boolean array `mask` of length n where mask[t] is True iff any adjacent bar pair
+    inside the trailing `window` bars [max(0, t - window + 1) .. t] exhibits an unadjusted
+    split/spin-off discontinuity (ratio >= max_ratio or <= 1 / max_ratio).
+    """
+    n = len(closes)
+    mask = np.zeros(n, dtype=bool)
+    if n < 2 or max_ratio <= 1.0:
+        return mask
+
+    min_ratio = 1.0 / max_ratio
+    prev_c = closes[:-1]
+    o = opens[1:]
+    h = highs[1:]
+    l = lows[1:]
+    c = closes[1:]
+
+    invalid = (
+        ~np.isfinite(prev_c) | (prev_c <= 0.0)
+        | ~np.isfinite(o) | (o <= 0.0)
+        | ~np.isfinite(c) | (c <= 0.0)
+    )
+    safe_prev = np.where(prev_c > 0.0, prev_c, 1.0)
+    o_ratio = o / safe_prev
+    c_ratio = c / safe_prev
+    step_bad = invalid | (o_ratio >= max_ratio) | (o_ratio <= min_ratio) | (c_ratio >= max_ratio) | (c_ratio <= min_ratio)
+    h_valid = np.isfinite(h) & (h > 0.0)
+    l_valid = np.isfinite(l) & (l > 0.0)
+    step_bad |= h_valid & ((h / safe_prev) >= max_ratio)
+    step_bad |= l_valid & ((l / safe_prev) <= min_ratio)
+
+    flags = np.zeros(n, dtype=np.int32)
+    flags[1:] = step_bad.astype(np.int32)
+    ps = np.concatenate(([0], np.cumsum(flags)))
+    idx = np.arange(n, dtype=np.int64)
+    start_step = np.maximum(1, idx - (window - 2))
+    counts = np.where(idx >= 1, ps[idx + 1] - ps[start_step], 0)
+    return counts > 0
+
+
+def has_trailing_split_discontinuity(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    t: int,
+    window: int = KINEMATIC_FILTER_BARS,
+    max_ratio: float = SPLIT_WINDOW_MAX_RATIO,
+) -> bool:
+    """Point-in-time exact counterpart of C++ Generator::has_window_split_discontinuity at bar t."""
+    if t < 1 or max_ratio <= 1.0:
+        return False
+    min_ratio = 1.0 / max_ratio
+    s0 = max(0, t - window + 1)
+    for k in range(s0 + 1, t + 1):
+        prev_c = float(closes[k - 1])
+        o = float(opens[k])
+        h = float(highs[k])
+        l = float(lows[k])
+        c = float(closes[k])
+        if not np.isfinite(prev_c) or prev_c <= 0.0 or not np.isfinite(o) or o <= 0.0 or not np.isfinite(c) or c <= 0.0:
+            return True
+        o_ratio = o / prev_c
+        c_ratio = c / prev_c
+        if o_ratio >= max_ratio or o_ratio <= min_ratio or c_ratio >= max_ratio or c_ratio <= min_ratio:
+            return True
+        if np.isfinite(h) and h > 0.0 and (h / prev_c) >= max_ratio:
+            return True
+        if np.isfinite(l) and l > 0.0 and (l / prev_c) <= min_ratio:
             return True
     return False
 
@@ -279,12 +412,25 @@ def compute_barriers(
     mu: float = 0.0,
     window_size: int = 0,
     apply_drift_shift: bool = True,
+    barrier_mode: str = "legacy",
+    vol_blend_alpha: float = DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp: float = DEFAULT_M7_K_TP,
+    m7_min_rr: float = DEFAULT_M7_MIN_RR,
+    sigma: float = 0.0,
+    mean_price: float = 0.0,
+    reason: str = "CONTINUATION",
+    velocity: float = 0.0,
+    acceleration: float = 0.0,
 ):
     """
-    Long entry:  take_profit = x_max, stop_loss = x_min
-    Short entry: take_profit = x_min, stop_loss = x_max
+    Compute trade TP/SL barriers:
+      - 'legacy': Long TP = x_max, SL = x_min; Short TP = x_min, SL = x_max.
+      - 'm7':     Regime-aware expected return + blended volatility scale
+                  V_alpha = (1 - alpha) * swing_dist + alpha * (last_close * sigma * sqrt(W)),
+                  SL = last_close - d * V_alpha, TP anchored to expected move + m7_k_tp * V_alpha.
     When apply_drift_shift is True and window_size > 0, shifts both barriers by the
-    bounded Geometric Brownian Motion expected-return factor exp(clip(mu * W, -0.20, +0.20)).
+    bounded GBM expected-return factor exp(clip(mu * W, -0.20, +0.20)) (preserving the
+    falling-knife veto and asymmetric stop cushion on REVERSAL trades).
     """
     if (
         not np.isfinite(last_close) or last_close <= 0.0
@@ -294,12 +440,35 @@ def compute_barriers(
     ):
         return None, None
 
-    if direction == 1:
-        tp_price = x_max
-        sl_price = x_min
+    if barrier_mode == "m7" and np.isfinite(sigma) and sigma > 0.0 and int(window_size) > 0:
+        w_f = float(int(window_size))
+        alpha = float(np.clip(vol_blend_alpha, 0.0, 1.0))
+        swing_dist = (last_close - x_min) if direction == 1 else (x_max - last_close)
+        sig_dist = last_close * max(float(sigma), 1e-4) * math.sqrt(w_f)
+        if not np.isfinite(swing_dist) or swing_dist <= 0.0:
+            v_scale = sig_dist
+        else:
+            v_scale = (1.0 - alpha) * swing_dist + alpha * sig_dist
+
+        if reason == "CONTINUATION":
+            log_e = float(np.clip((float(mu) + 0.5 * float(sigma) * float(sigma)) * w_f, -0.25, 0.25))
+            e_move = direction * (last_close * (math.exp(log_e) - 1.0))
+        else:
+            m_ref = float(mean_price) if (np.isfinite(mean_price) and mean_price > 0.0) else last_close
+            mean_rev = max(0.0, direction * (m_ref - last_close))
+            kin_proj = max(0.0, direction * (float(velocity) * w_f + 0.5 * float(acceleration) * w_f))
+            e_move = mean_rev + min(kin_proj, v_scale)
+
+        tp_raw_dist = max(e_move + float(m7_k_tp) * v_scale, float(m7_min_rr) * v_scale)
+        tp_price = last_close + direction * tp_raw_dist
+        sl_price = last_close - direction * v_scale
     else:
-        tp_price = x_min
-        sl_price = x_max
+        if direction == 1:
+            tp_price = x_max
+            sl_price = x_min
+        else:
+            tp_price = x_min
+            sl_price = x_max
 
     if apply_drift_shift and np.isfinite(mu) and int(window_size) > 0:
         drift_shift = math.exp(
@@ -436,6 +605,7 @@ def load_symbol_ensemble_data(
     base_df = None
     ts_to_idx = None
     vel_arr = None
+    base_sigma_arr = None
     signals_by_bar = {}
 
     if transform_mode == "continuous":
@@ -469,7 +639,9 @@ def load_symbol_ensemble_data(
                 )
                 ts_list = base_df["timestamp"].astype(str).tolist()
                 ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
-                vel_arr = compute_weighted_velocity_series(base_df["close"].astype(float).values)
+                closes_base = base_df["close"].astype(float).values
+                vel_arr = compute_weighted_velocity_series(closes_base)
+                base_sigma_arr = compute_causal_base_sigma_series(closes_base)
 
             sig_mask = df["signal"].isin([1, -1, 1.0, -1.0])
             if not sig_mask.any():
@@ -482,6 +654,7 @@ def load_symbol_ensemble_data(
             x_mins = active_rows["x_min"].astype(float).values
             x_maxs = active_rows["x_max"].astype(float).values
             deltas = active_rows["δ"].astype(float).values if "δ" in active_rows.columns else np.zeros(len(active_rows))
+            ms = active_rows["m"].astype(float).values if "m" in active_rows.columns else active_rows["close"].astype(float).values
             mus = active_rows["μ"].astype(float).values if "μ" in active_rows.columns else np.zeros(len(active_rows))
             sigmas = active_rows["σ"].astype(float).values if "σ" in active_rows.columns else np.ones(len(active_rows)) * 0.01
             rs = active_rows["r"].astype(float).values if "r" in active_rows.columns else np.zeros(len(active_rows))
@@ -517,9 +690,15 @@ def load_symbol_ensemble_data(
                     "window_size": int(w),
                     "x_min": float(x_mins[i]),
                     "x_max": float(x_maxs[i]),
+                    "mean_price": float(ms[i]) if pd.notna(ms[i]) and np.isfinite(ms[i]) else 0.0,
                     "delta": float(deltas[i]) if pd.notna(deltas[i]) else 0.0,
                     "mu": float(mus[i]) if pd.notna(mus[i]) else 0.0,
                     "sigma": float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01,
+                    "base_sigma": (
+                        float(base_sigma_arr[t_idx])
+                        if (base_sigma_arr is not None and base_sigma_arr[t_idx] > 0.0)
+                        else (float(sigmas[i]) if pd.notna(sigmas[i]) else 0.01)
+                    ),
                     "r_val": r_val,
                 }
 
@@ -762,6 +941,9 @@ def select_best_candidate_at_bar(
     capital: float,
     enable_drift_barriers: bool = True,
     risk_mult: float = 1.0,
+    barrier_mode: str = "legacy",
+    vol_blend_alpha: float = DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp: float = DEFAULT_M7_K_TP,
 ):
     """
     Given all candidate signals at bar t, filter to tradeable signals under Alpaca rules
@@ -791,6 +973,9 @@ def select_best_candidate_at_bar(
         delta = cand["delta"]
         mu = cand["mu"]
         sigma = cand["sigma"]
+        phys_sigma = float(cand.get("base_sigma", sigma))
+        if not np.isfinite(phys_sigma) or phys_sigma <= 0.0:
+            phys_sigma = sigma
         r_sq = cand["r_sq"]
         window_size = cand["window_size"]
 
@@ -803,6 +988,14 @@ def select_best_candidate_at_bar(
             mu=mu,
             window_size=window_size,
             apply_drift_shift=enable_drift_barriers,
+            barrier_mode=barrier_mode,
+            vol_blend_alpha=vol_blend_alpha,
+            m7_k_tp=m7_k_tp,
+            sigma=phys_sigma,
+            mean_price=float(cand.get("mean_price", last_close)),
+            reason=reason,
+            velocity=velocity,
+            acceleration=acceleration,
         )
         if tp_price is None or sl_raw is None:
             skipped += 1
@@ -853,7 +1046,7 @@ def select_best_candidate_at_bar(
                 continue
 
             eff_pred_ret = 0.5 * pred_ret + 0.5 * ens_pred_ret
-            z_pred = (direction * eff_pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
+            z_pred = (direction * eff_pred_ret) / max(phys_sigma, 1e-4) if np.isfinite(phys_sigma) else 0.0
             if z_pred < CONTINUOUS_MIN_PRED_Z:
                 skipped += 1
                 continue
@@ -1113,6 +1306,7 @@ def evaluate_baseline_eligibility(
     opens = base_df["open"].astype(float).values if "open" in base_df.columns else closes
     highs = base_df["high"].astype(float).values if "high" in base_df.columns else closes
     lows = base_df["low"].astype(float).values if "low" in base_df.columns else closes
+    split_mask = compute_trailing_split_mask(opens, highs, lows, closes)
     n = len(base_df)
 
     capital = float(INITIAL_CAPITAL)
@@ -1121,6 +1315,8 @@ def evaluate_baseline_eligibility(
 
     for t in sorted(signals_by_bar.keys()):
         if t <= active_until_idx or t + 1 >= n:
+            continue
+        if split_mask[t]:
             continue
         if capital <= 0.0:
             break
@@ -1229,6 +1425,9 @@ def extract_today_signal_from_loaded(
     enable_drift_barriers: bool = True,
     min_price: float = DEFAULT_MIN_ENTRY_PRICE,
     layer2_events: list = None,
+    barrier_mode: str = DEFAULT_BARRIER_MODE,
+    vol_blend_alpha: float = DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp: float = DEFAULT_M7_K_TP,
 ):
     if base_df is None or base_df.empty or not signals_by_bar:
         return None
@@ -1252,6 +1451,12 @@ def extract_today_signal_from_loaded(
     last_close = float(base_df.at[t, "close"])
     if not np.isfinite(last_close) or last_close < min_price:
         return None
+    closes_arr = base_df["close"].astype(float).values
+    opens_arr = base_df["open"].astype(float).values if "open" in base_df.columns else closes_arr
+    highs_arr = base_df["high"].astype(float).values if "high" in base_df.columns else closes_arr
+    lows_arr = base_df["low"].astype(float).values if "low" in base_df.columns else closes_arr
+    if has_trailing_split_discontinuity(opens_arr, highs_arr, lows_arr, closes_arr, int(t)):
+        return None
     timestamp = str(base_df.at[t, "timestamp"])
 
     candidates = signals_by_bar[t]
@@ -1272,6 +1477,9 @@ def extract_today_signal_from_loaded(
         INITIAL_CAPITAL,
         enable_drift_barriers=enable_drift_barriers,
         risk_mult=risk_mult,
+        barrier_mode=barrier_mode,
+        vol_blend_alpha=vol_blend_alpha,
+        m7_k_tp=m7_k_tp,
     )
     if best_cand is None:
         return None
@@ -1319,7 +1527,12 @@ def extract_today_signal_from_loaded(
 
 
 def evaluate_symbol_task(task_tuple):
-    if len(task_tuple) == 6:
+    barrier_mode = DEFAULT_BARRIER_MODE
+    vol_blend_alpha = DEFAULT_VOL_BLEND_ALPHA
+    m7_k_tp = DEFAULT_M7_K_TP
+    if len(task_tuple) == 9:
+        symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price, enable_layer2, barrier_mode, vol_blend_alpha, m7_k_tp = task_tuple
+    elif len(task_tuple) == 6:
         symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price, enable_layer2 = task_tuple
     elif len(task_tuple) == 5:
         symbol, symbol_entries, transform_mode, enable_drift_barriers, min_entry_price = task_tuple
@@ -1370,12 +1583,16 @@ def evaluate_symbol_task(task_tuple):
         enable_drift_barriers=enable_drift_barriers,
         min_price=min_entry_price,
         layer2_events=layer2_events,
+        barrier_mode=barrier_mode,
+        vol_blend_alpha=vol_blend_alpha,
+        m7_k_tp=m7_k_tp,
     )
 
     closes = base_df["close"].astype(float).values
     opens = base_df["open"].astype(float).values if "open" in base_df.columns else closes
     highs = base_df["high"].astype(float).values if "high" in base_df.columns else closes
     lows = base_df["low"].astype(float).values if "low" in base_df.columns else closes
+    split_mask = compute_trailing_split_mask(opens, highs, lows, closes)
     n = len(base_df)
 
     capital = float(INITIAL_CAPITAL)
@@ -1406,6 +1623,8 @@ def evaluate_symbol_task(task_tuple):
             continue
         if t + 1 >= n:
             continue
+        if split_mask[t]:
+            continue
         if capital <= 0.0:
             break
 
@@ -1431,6 +1650,9 @@ def evaluate_symbol_task(task_tuple):
             capital,
             enable_drift_barriers=enable_drift_barriers,
             risk_mult=l2_risk_mult,
+            barrier_mode=barrier_mode,
+            vol_blend_alpha=vol_blend_alpha,
+            m7_k_tp=m7_k_tp,
         )
         if best_cand is None:
             if skipped_count > 0:
@@ -1786,6 +2008,9 @@ def process_ensemble_trades(
     drift_barriers=True,
     min_price=DEFAULT_MIN_ENTRY_PRICE,
     enable_layer2=True,
+    barrier_mode=DEFAULT_BARRIER_MODE,
+    vol_blend_alpha=DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp=DEFAULT_M7_K_TP,
 ):
     input_path = Path(input_dir)
     if not input_path.is_dir():
@@ -1796,13 +2021,16 @@ def process_ensemble_trades(
         raise FileNotFoundError(f"No ensemble CSV files found under {input_dir}")
 
     symbol_tasks = [
-        (sym, entries, transform_mode, drift_barriers, float(min_price), bool(enable_layer2))
+        (
+            sym, entries, transform_mode, drift_barriers, float(min_price),
+            bool(enable_layer2), str(barrier_mode), float(vol_blend_alpha), float(m7_k_tp),
+        )
         for sym, entries in sorted(symbol_map.items(), key=lambda item: item[0])
     ]
     l2_tag = "on (baseline pre-screen + causal gate; baseline txns excluded)" if enable_layer2 else "off"
     print(
-        f"Simulating Alpaca Ensemble trades (mode={transform_mode}, layer2={l2_tag}) across {len(symbol_tasks)} symbols "
-        f"({len(GENERATOR_NAMES)} generators x {len(TRANSFORM_FILTER_NAMES)} transform filters) using {cpu_count()} CPU cores..."
+        f"Simulating Alpaca Ensemble trades (mode={transform_mode}, barriers={barrier_mode}(alpha={vol_blend_alpha:.2f},k={m7_k_tp:.2f}), layer2={l2_tag}) "
+        f"across {len(symbol_tasks)} symbols ({len(GENERATOR_NAMES)} generators x {len(TRANSFORM_FILTER_NAMES)} transform filters) using {cpu_count()} CPU cores..."
     )
 
     with Pool(cpu_count()) as pool:
@@ -1898,6 +2126,24 @@ def parse_args():
         action="store_true",
         help="Disable Layer 2 baseline eligibility pre-screen and causal walk-forward gating.",
     )
+    parser.add_argument(
+        "--barrier-mode",
+        choices=("m7", "legacy"),
+        default=DEFAULT_BARRIER_MODE,
+        help="Barrier model: 'm7' (default, B4 parametric S*sigma*sqrt(W) + regime expected return + exp(mu*W)) or 'legacy'.",
+    )
+    parser.add_argument(
+        "--vol-blend-alpha",
+        type=float,
+        default=DEFAULT_VOL_BLEND_ALPHA,
+        help="M7 volatility blend weight on S*sigma*sqrt(W) vs swing distance (default: 1.0 = B4; 0.5 = B1).",
+    )
+    parser.add_argument(
+        "--m7-k-tp",
+        type=float,
+        default=DEFAULT_M7_K_TP,
+        help="M7 volatility excursion multiple added to expected move for TP (default: 1.0).",
+    )
     return parser.parse_args()
 
 
@@ -1911,4 +2157,7 @@ if __name__ == "__main__":
         drift_barriers=not args.no_drift_barriers,
         min_price=args.min_price,
         enable_layer2=not args.no_layer2,
+        barrier_mode=args.barrier_mode,
+        vol_blend_alpha=args.vol_blend_alpha,
+        m7_k_tp=args.m7_k_tp,
     )

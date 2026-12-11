@@ -910,8 +910,8 @@ namespace filter {
                 const bool passes_gate =
                     (diag.r_squared > PDE_MT_R2_THRESHOLD)
                     && has_valid_p
-                    && ((diag.p > 0.95 && signal.direction() == SignalDirection::LONG)
-                        || (diag.p < 0.05 && signal.direction() == SignalDirection::SHORT));
+                    && ((diag.p > MAX_P && signal.direction() == SignalDirection::LONG)
+                        || (diag.p < MIN_P && signal.direction() == SignalDirection::SHORT));
 
                 processed_signals.emplace_back(emit_filtered_signal(signal, passes_gate, diag));
             } else {

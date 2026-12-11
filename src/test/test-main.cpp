@@ -4,6 +4,7 @@
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
 #include "filter/PDEAndMatrixTransform.h"
+#include "signal/Generator.h"
 #include "stats/distributions.h"
 #include <boost/math/special_functions/bessel.hpp>
 #include <array>
@@ -283,8 +284,8 @@ int main(int argc, char* argv[]) {
             if (s.coeff_drift() > 1e-9) {
                 saw_nonzero_drift = true;
             }
-            // Any bar with R^2 <= 0.95 or p <= 0.95 (for LONG) must be strictly IDLE
-            if (s.r_squared() <= 0.95 || s.p() <= 0.95) {
+            // Any bar with R^2 <= R2_THRESHOLD or p <= MAX_P (for LONG) must be strictly IDLE
+            if (s.r_squared() <= R2_THRESHOLD || s.p() <= MAX_P) {
                 assert(s.direction() == data::SignalDirection::IDLE);
             }
         }
@@ -459,7 +460,30 @@ int main(int argc, char* argv[]) {
     assert(cli::filter_factory("gaussian-pde-prime-ratio") != nullptr);
     assert(cli::filter_factory("hyperbolic-pde-prime-ratio") != nullptr);
 
-    std::cout << "All MatrixProductPacket (8x7), PrimeRatioTransform (11x9), and Formulation C PDEAndMatrixTransform unit tests passed.\n";
+    // 11. Verify 60-bar trailing split-discontinuity guard in strategy::Generator
+    {
+        std::vector<data::Bar> clean_bars;
+        std::vector<data::Bar> split_2to1_bars;
+        std::vector<data::Bar> rev_split_bars;
+        const auto t0 = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+        for (int i = 0; i < 60; ++i) {
+            const auto ts = t0 + std::chrono::hours(24 * i);
+            const double p = 100.0 + 0.5 * i;
+            clean_bars.emplace_back(ts, "TEST", p, p * 1.02, p * 0.98, p * 1.005, 1000000);
+            const double p2 = (i < 30) ? (100.0 + 0.5 * i) : (50.0 + 0.25 * (i - 30)); // 2:1 unadjusted split at bar 30
+            split_2to1_bars.emplace_back(ts, "TEST", p2, p2 * 1.02, p2 * 0.98, p2 * 1.005, 1000000);
+            const double p3 = (i < 45) ? 2.0 : 50.0; // 1:25 reverse split at bar 45
+            rev_split_bars.emplace_back(ts, "TEST", p3, p3 * 1.02, p3 * 0.98, p3, 1000000);
+        }
+        assert(!strategy::Generator::has_window_split_discontinuity(clean_bars));
+        assert(strategy::Generator::has_window_split_discontinuity(split_2to1_bars));
+        assert(strategy::Generator::has_window_split_discontinuity(rev_split_bars));
+        // Once the split ages out of the 60-bar lookback window, the guard clears
+        const auto post_split_tail = std::span<const data::Bar>(split_2to1_bars).subspan(30);
+        assert(!strategy::Generator::has_window_split_discontinuity(post_split_tail));
+    }
+
+    std::cout << "All MatrixProductPacket (8x7), PrimeRatioTransform (11x9), Formulation C PDEAndMatrixTransform, and Generator split-guard unit tests passed.\n";
     return 0;
 }
 #endif

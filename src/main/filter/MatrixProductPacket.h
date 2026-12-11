@@ -36,7 +36,7 @@ namespace filter {
         MATRIX_PRODUCT_SYS_ROWS * MATRIX_PRODUCT_SYS_COLUMNS + static_cast<int>(MIN_FILTER_BARS),
         MATRIX_PRODUCT_SCALE_WINDOW
     );
-    constexpr double MATRIX_PRODUCT_R2_THRESHOLD = 0.95;
+    constexpr double MATRIX_PRODUCT_R2_THRESHOLD = R2_THRESHOLD;
 
     static_assert(MATRIX_PRODUCT_DIM >= 4, "MATRIX_PRODUCT_DIM must be >= 4 to embed arbitrary SL(2, R) LCT matrices with exact Rayleigh quotient 1.");
 

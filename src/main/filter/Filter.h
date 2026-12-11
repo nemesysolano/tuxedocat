@@ -16,7 +16,9 @@ using namespace events;
 using namespace data;
 
 namespace filter {
-
+    constexpr double MIN_P = 0.125;
+    constexpr double MAX_P = 1 - MIN_P;
+    constexpr double R2_THRESHOLD = 0.95;
 
     class Filter {
         protected:

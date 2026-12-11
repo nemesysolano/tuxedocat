@@ -69,8 +69,17 @@ from ensemble import (
     REVERSAL_SL_CUSHION_FRAC,
     CONTINUOUS_TAIL_RISK_SL_SCALE,
     CONTINUOUS_HIGH_FREQ_NU,
+    DEFAULT_BARRIER_MODE,
+    DEFAULT_VOL_BLEND_ALPHA,
+    DEFAULT_M7_K_TP,
+    DEFAULT_M7_MIN_RR,
+    SPLIT_WINDOW_MAX_RATIO,
     compute_weighted_velocity_series,
+    compute_causal_base_sigma_series,
+    compute_base_sigma_at_bar,
     is_split_discontinuity,
+    compute_trailing_split_mask,
+    has_trailing_split_discontinuity,
     compute_optimal_leverage,
     compute_alpaca_fees_and_costs,
     compute_barriers,
@@ -87,6 +96,7 @@ DEFAULT_MAX_CONCURRENT = 25           # Layer 3: Max concurrent open positions
 DEFAULT_MAX_DAILY_ENTRIES = 4         # Layer 3: Max new admissions per trading day
 DEFAULT_MAX_PORTFOLIO_HEAT = 0.25     # Layer 3: Max aggregate open stop-risk heat (25% of equity)
 DEFAULT_LEVERAGE_CAP = 1.5            # Layer 3: Max gross portfolio notional / equity (1.5x)
+DEFAULT_MIN_ABS_SUM = 3               # Layer 3: Unanimous 3-generator ensemble consensus (pass 1 or 2 to relax)
 DEFAULT_TARGET_VOL = 0.12             # Layer 4: 12% annualized portfolio vol target
 DEFAULT_VOL_M_EFF = 8.0               # Layer 4: Target effective independent positions (A/B optimal)
 DEFAULT_VOL_FLOOR = 0.08              # Layer 4: Annualized single-stock vol floor (8%)
@@ -97,8 +107,10 @@ DEFAULT_CORR_WINDOW = 60              # Layer 5: Trailing 60-day causal correlat
 DEFAULT_CORR_THRESHOLD = 0.65         # Layer 5: Same-direction correlation cluster threshold
 DEFAULT_MAX_CORR_CLUSTER = 4          # Layer 5: Max open positions correlated >= threshold
 DEFAULT_ENABLE_REGIME_OVERLAY = False # Layer 5: Off by default (A/B proved vol throttling hurts dislocation alpha)
-DEFAULT_DIRECTION_MODE = "both"       # Layer 6: Long + bear-regime gated shorts (7/9 = 77.8% positive active years)
-DEFAULT_SHORT_REGIME = "bear-sma50"   # Layer 5: Allow SHORT entries only when Mkt < SMA50 & trailing 20d return < 0
+DEFAULT_DIRECTION_MODE = "both"       # Layer 6: Long + bear-regime gated shorts
+DEFAULT_SHORT_REGIME = "bear-sma200"  # Layer 5: Allow SHORT entries only in true macro bear tapes (Mkt < SMA200)
+DEFAULT_LONG_REV_BEAR_GATE = "sma200-neg20"  # Layer 5: Veto LONG REVERSAL falling knives when Mkt < SMA200 & ret20 < 0
+DEFAULT_MAX_STOCK_VOL = 0.60          # Layer 1/4: Cap annualized single-stock trailing 20d vol at 60% (0 disables)
 DEFAULT_REQUIRE_FILTER = PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER  # Layer 3: A/B optimal confirmation filter (pass 'any' to disable)
 DEFAULT_DD_TIER1_PCT = 8.0            # Layer 5: DD >= 8% halves risk & caps concurrent to 12
 DEFAULT_DD_TIER2_PCT = 12.0           # Layer 5: DD >= 12% throttles risk to 0.25x & requires PDE/High-Conviction
@@ -1353,6 +1365,18 @@ def compute_institutional_metrics(equity_curve: list, mkt_ret: np.ndarray, date_
     }
 
 
+def compute_causal_sma(closes: np.ndarray, window: int = 60) -> np.ndarray:
+    """Strictly causal trailing simple moving average (matches Generator.cpp simple_moving_moments(60))."""
+    n = len(closes)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    cs = np.concatenate(([0.0], np.cumsum(closes, dtype=np.float64)))
+    idx = np.arange(n, dtype=np.int64)
+    s0 = np.maximum(0, idx - (window - 1))
+    counts = (idx + 1 - s0).astype(np.float64)
+    return (cs[idx + 1] - cs[s0]) / counts
+
+
 def run_portfolio_backtest(
     symbols_dict: dict,
     max_position_pct: float = DEFAULT_MAX_POSITION_PCT,
@@ -1360,7 +1384,7 @@ def run_portfolio_backtest(
     max_daily_entries: int = DEFAULT_MAX_DAILY_ENTRIES,
     max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
     portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
-    min_abs_sum: int = 1,
+    min_abs_sum: int = DEFAULT_MIN_ABS_SUM,
     compound: bool = True,
     apply_fees: bool = True,
     timeout_horizon: str = None,
@@ -1371,6 +1395,9 @@ def run_portfolio_backtest(
     min_pred_z: float = DEFAULT_MIN_PRED_Z,
     require_binary_confirm: bool = True,
     drift_barriers: bool = True,
+    barrier_mode: str = DEFAULT_BARRIER_MODE,
+    vol_blend_alpha: float = DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp: float = DEFAULT_M7_K_TP,
     min_price: float = DEFAULT_MIN_PRICE,
     layer2_mode: str = "causal",
     enable_vol_target: bool = True,
@@ -1395,6 +1422,8 @@ def run_portfolio_backtest(
     reason_mode: str = "all",
     require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
     short_regime: str = DEFAULT_SHORT_REGIME,
+    long_rev_bear_gate: str = DEFAULT_LONG_REV_BEAR_GATE,
+    max_stock_vol: float = DEFAULT_MAX_STOCK_VOL,
     directional_layer2: bool = False,
     allow_cold_start: bool = True,
     slippage_bps: float = SLIPPAGE_BPS,
@@ -1423,15 +1452,26 @@ def run_portfolio_backtest(
                 l2_prescreen_excluded += 1
         active_symbols_dict = filtered
 
-    # Precompute causal velocity & acceleration series per active symbol for Stage 1/2 REVERSAL kinematics
+    # Precompute causal velocity, acceleration, 60-bar SMA, 60-bar base_sigma & trailing split mask per active symbol
     kinematics_map = {}
-    if enable_reversal_kinematics:
+    sma60_map = {}
+    base_sigma_map = {}
+    split_mask_map = {}
+    for sym, sdata in active_symbols_dict.items():
+        split_mask_map[sym] = compute_trailing_split_mask(
+            sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"]
+        )
+        base_sigma_map[sym] = compute_causal_base_sigma_series(sdata["closes"])
+    if enable_reversal_kinematics or barrier_mode == "m7":
         for sym, sdata in active_symbols_dict.items():
             vel = compute_weighted_velocity_series(sdata["closes"])
             acc = np.zeros_like(vel)
             if len(vel) >= 2:
                 acc[1:] = vel[1:] - vel[:-1]
             kinematics_map[sym] = (vel, acc)
+    if barrier_mode == "m7":
+        for sym, sdata in active_symbols_dict.items():
+            sma60_map[sym] = compute_causal_sma(sdata["closes"], window=60)
 
     all_dates_set = set()
     date_to_signals = defaultdict(list)
@@ -1602,6 +1642,7 @@ def run_portfolio_backtest(
         # Layer 5: Macro Regime Volatility Throttle & Bear-Tape Flags (always computed causally)
         mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
         mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
+        mkt_below_sma200_neg = bool(mkt_below_sma200 and mkt_ret20[g_idx] < 0.0)
         if enable_regime_overlay:
             l_regime = float(np.clip(0.15 / max(mkt_vol20[g_idx], 0.05), 0.35, 1.00))
             bear_tape = mkt_below_sma200
@@ -1674,6 +1715,19 @@ def run_portfolio_backtest(
             dec_price = float(sdata["closes"][t])
             if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
                 continue
+            if split_mask_map[sym][t]:
+                skip_stats["trailing_split_guard"] += 1
+                continue
+            if max_stock_vol > 0.0 and float(sdata["vol20"][t]) > max_stock_vol:
+                skip_stats["max_stock_vol_cap"] += 1
+                continue
+            if direction == 1 and reason == "REVERSAL":
+                if long_rev_bear_gate == "sma200-neg20" and mkt_below_sma200_neg:
+                    skip_stats["long_rev_bear_gate"] += 1
+                    continue
+                if long_rev_bear_gate == "sma200" and mkt_below_sma200:
+                    skip_stats["long_rev_bear_gate"] += 1
+                    continue
 
             # Layer 2: Strictly causal baseline walk-forward eligibility at current_date
             l2_risk_mult = 1.0
@@ -1714,6 +1768,7 @@ def run_portfolio_backtest(
             delta = sig_info["delta"]
             mu = sig_info["mu"]
             sigma = sig_info["sigma"]
+            phys_sigma = float(base_sigma_map[sym][t]) if (sym in base_sigma_map and base_sigma_map[sym][t] > 0.0) else sigma
             r_sq = sig_info["r_sq"]
             window_size = sig_info["window_size"]
 
@@ -1730,7 +1785,7 @@ def run_portfolio_backtest(
                 tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
                 pred_ret = float(sig_info.get("pred_return", 0.0))
                 weyl_c = float(weyl_centered_map.get((sym, t), 0.0))
-                z_pred = (direction * pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
+                z_pred = (direction * pred_ret) / max(phys_sigma, 1e-4) if np.isfinite(phys_sigma) else 0.0
 
                 if require_binary_confirm and bin_confirms < 1:
                     continue
@@ -1742,6 +1797,14 @@ def run_portfolio_backtest(
                 stability_mult = 1.0 / (1.0 + 0.15 * min(coeff_drift, 10.0))
                 tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
 
+            v_bar = 0.0
+            a_bar = 0.0
+            if sym in kinematics_map:
+                vel_arr, acc_arr = kinematics_map[sym]
+                v_bar = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
+                a_bar = float(acc_arr[t]) if np.isfinite(acc_arr[t]) else 0.0
+            mean_px = float(sma60_map[sym][t]) if sym in sma60_map else dec_price
+
             tp_price, sl_raw = compute_barriers(
                 direction,
                 dec_price,
@@ -1751,6 +1814,15 @@ def run_portfolio_backtest(
                 mu=mu,
                 window_size=window_size,
                 apply_drift_shift=drift_barriers,
+                barrier_mode=barrier_mode,
+                vol_blend_alpha=vol_blend_alpha,
+                m7_k_tp=m7_k_tp,
+                m7_min_rr=DEFAULT_M7_MIN_RR,
+                sigma=phys_sigma,
+                mean_price=mean_px,
+                reason=reason,
+                velocity=v_bar,
+                acceleration=a_bar,
             )
             if tp_price is None or sl_raw is None:
                 continue
@@ -1758,9 +1830,8 @@ def run_portfolio_backtest(
             # Stage 1 (Inflection Gate) & Stage 2 (Bounded Kinematic SL Cushion) for REVERSAL setups
             sl_price = sl_raw
             if enable_reversal_kinematics and reason == "REVERSAL":
-                vel_arr, acc_arr = kinematics_map[sym]
-                v_val = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
-                a_val = float(acc_arr[t]) if np.isfinite(acc_arr[t]) else 0.0
+                v_val = v_bar
+                a_val = a_bar
                 base_sl_dist = abs(dec_price - sl_raw)
                 overshoot_c = 0.0
                 if (direction * v_val < 0.0) and (direction * a_val > 0.0) and abs(a_val) > 1e-12:
@@ -2067,6 +2138,9 @@ def run_portfolio_backtest(
 
     return {
         "layer2_mode": layer2_mode,
+        "barrier_mode": barrier_mode,
+        "vol_blend_alpha": vol_blend_alpha,
+        "m7_k_tp": m7_k_tp,
         "l2_prescreen_excluded": l2_prescreen_excluded,
         "symbols_active": len(active_symbols_dict),
         "max_position_pct": max_position_pct,
@@ -2129,6 +2203,24 @@ def parse_args():
     parser.add_argument("--min-pred-z", type=float, default=DEFAULT_MIN_PRED_Z, help="Minimum aligned forward Fourier z-score (default: -0.50).")
     parser.add_argument("--no-require-binary-confirm", dest="require_binary_confirm", action="store_false", default=True, help="Allow continuous-mode trades with 0 strict binary confirmations.")
     parser.add_argument("--no-drift-barriers", dest="drift_barriers", action="store_false", default=True, help="Disable GBM drift shift on TP/SL barriers.")
+    parser.add_argument(
+        "--barrier-mode",
+        choices=("m7", "legacy"),
+        default=DEFAULT_BARRIER_MODE,
+        help="Barrier pricing mode: 'm7' (default, B4 parametric sigma*sqrt(W) + regime E[r] + exp(mu*W)) or 'legacy' (swing x_min/x_max + exp(mu*W)).",
+    )
+    parser.add_argument(
+        "--vol-blend-alpha",
+        type=float,
+        default=DEFAULT_VOL_BLEND_ALPHA,
+        help="M7 volatility scale blend alpha in [0,1]: (1-alpha)*swing + alpha*(S*sigma*sqrt(W)) (default: 1.0 = B4 pure parametric).",
+    )
+    parser.add_argument(
+        "--m7-k-tp",
+        type=float,
+        default=DEFAULT_M7_K_TP,
+        help="M7 take-profit volatility multiplier k_tp added to expected move (default: 1.0).",
+    )
     parser.add_argument("--min-price", type=float, default=DEFAULT_MIN_PRICE, help="Layer 1 causal minimum decision close price in USD (default: 10.0).")
 
     # Layer 3: Heat & Admission Controls
@@ -2136,7 +2228,7 @@ def parse_args():
     parser.add_argument("--max-daily-entries", type=int, default=DEFAULT_MAX_DAILY_ENTRIES, help="Layer 3 max new admissions per trading day (default: 4; 0 disables).")
     parser.add_argument("--max-portfolio-heat", type=float, default=DEFAULT_MAX_PORTFOLIO_HEAT, help="Layer 3 max concurrent stop-risk heat fraction of equity (default: 0.25 = 25%%; 0 disables).")
     parser.add_argument("--leverage-cap", type=float, default=DEFAULT_LEVERAGE_CAP, help="Max total gross portfolio notional / equity (default: 1.5).")
-    parser.add_argument("--min-abs-sum", type=int, default=1, help="Minimum |sum(signal)| required to trade (default: 1).")
+    parser.add_argument("--min-abs-sum", type=int, default=DEFAULT_MIN_ABS_SUM, help="Minimum |sum(signal)| generator consensus required to trade (default: 3 = unanimous across all 3 generators; pass 1 to relax).")
     parser.add_argument("--directional-layer2", action="store_true", default=False, help="Evaluate Layer 2 eligibility separately for LONG vs SHORT baseline history.")
     parser.add_argument("--no-cold-start", dest="allow_cold_start", action="store_false", default=True, help="Block Cold-Start entries (N < 4 baseline trades) until Layer 2 has >= 4 resolved trades.")
     parser.add_argument("--reason-mode", choices=("all", "reversal-only", "continuation-only"), default="all", help="Filter entries by signal reason: 'all' (default), 'reversal-only', or 'continuation-only'.")
@@ -2160,7 +2252,9 @@ def parse_args():
     parser.add_argument("--no-corr-throttle", dest="enable_corr_throttle", action="store_false", default=True, help="Disable Layer 5 causal correlation cluster throttling.")
     parser.add_argument("--enable-regime-overlay", dest="enable_regime_overlay", action="store_true", default=DEFAULT_ENABLE_REGIME_OVERLAY, help="Enable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default: disabled).")
     parser.add_argument("--no-regime-overlay", dest="enable_regime_overlay", action="store_false", help="Disable Layer 5 macro vol throttle & SMA_200 bear-tape gate (default).")
-    parser.add_argument("--short-regime", choices=("all", "bear-sma200", "bear-sma50"), default=DEFAULT_SHORT_REGIME, help="Macro regime gate for SHORT entries: 'bear-sma50' (default, Mkt < SMA50 & ret20 < 0), 'bear-sma200' (Mkt < SMA200), or 'all'.")
+    parser.add_argument("--short-regime", choices=("all", "bear-sma200", "bear-sma50"), default=DEFAULT_SHORT_REGIME, help="Macro regime gate for SHORT entries: 'bear-sma200' (default, Mkt < SMA200), 'bear-sma50' (Mkt < SMA50 & ret20 < 0), or 'all'.")
+    parser.add_argument("--long-rev-bear-gate", choices=("off", "sma200-neg20", "sma200"), default=DEFAULT_LONG_REV_BEAR_GATE, help="Macro bear-tape gate for LONG REVERSAL falling knives: 'sma200-neg20' (default, veto when Mkt < SMA200 & ret20 < 0), 'sma200', or 'off'.")
+    parser.add_argument("--max-stock-vol", type=float, default=DEFAULT_MAX_STOCK_VOL, help="Max causal 20-day annualized single-stock volatility allowed for entry (default: 0.60 = 60%%; 0 disables).")
     parser.add_argument("--no-dd-breaker", dest="enable_dd_breaker", action="store_false", default=True, help="Disable Layer 5 8%%/12%% drawdown circuit breaker.")
     parser.add_argument("--dd-tier1", type=float, default=DEFAULT_DD_TIER1_PCT, help="Layer 5 Tier-1 drawdown threshold %% (default: 8.0).")
     parser.add_argument("--dd-tier2", type=float, default=DEFAULT_DD_TIER2_PCT, help="Layer 5 Tier-2 drawdown threshold %% (default: 12.0).")
@@ -2284,7 +2378,7 @@ def emit_today_orders(
     max_daily_entries: int = DEFAULT_MAX_DAILY_ENTRIES,
     max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
     portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
-    min_abs_sum: int = 1,
+    min_abs_sum: int = DEFAULT_MIN_ABS_SUM,
     apply_fees: bool = True,
     slippage_bps: float = SLIPPAGE_BPS,
     transform_mode: str = "continuous",
@@ -2293,6 +2387,9 @@ def emit_today_orders(
     min_pred_z: float = DEFAULT_MIN_PRED_Z,
     require_binary_confirm: bool = True,
     drift_barriers: bool = True,
+    barrier_mode: str = DEFAULT_BARRIER_MODE,
+    vol_blend_alpha: float = DEFAULT_VOL_BLEND_ALPHA,
+    m7_k_tp: float = DEFAULT_M7_K_TP,
     min_price: float = DEFAULT_MIN_PRICE,
     layer2_mode: str = "causal",
     enable_vol_target: bool = True,
@@ -2315,6 +2412,8 @@ def emit_today_orders(
     reason_mode: str = "all",
     require_filters: tuple = (DEFAULT_REQUIRE_FILTER,),
     short_regime: str = DEFAULT_SHORT_REGIME,
+    long_rev_bear_gate: str = DEFAULT_LONG_REV_BEAR_GATE,
+    max_stock_vol: float = DEFAULT_MAX_STOCK_VOL,
     directional_layer2: bool = False,
     allow_cold_start: bool = True,
 ) -> list:
@@ -2412,6 +2511,7 @@ def emit_today_orders(
 
     mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
     mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
+    mkt_below_sma200_neg = bool(mkt_below_sma200 and mkt_ret20[g_idx] < 0.0)
     if enable_regime_overlay:
         l_regime = float(np.clip(0.15 / max(mkt_vol20[g_idx], 0.05), 0.35, 1.00))
         bear_tape = mkt_below_sma200
@@ -2467,6 +2567,19 @@ def emit_today_orders(
         dec_price = float(sdata["closes"][t])
         if not np.isfinite(dec_price) or dec_price <= 0.0 or dec_price < min_price:
             continue
+        if has_trailing_split_discontinuity(sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"], t):
+            skip_stats["trailing_split_guard"] += 1
+            continue
+        if max_stock_vol > 0.0 and float(sdata["vol20"][t]) > max_stock_vol:
+            skip_stats["max_stock_vol_cap"] += 1
+            continue
+        if direction == 1 and reason == "REVERSAL":
+            if long_rev_bear_gate == "sma200-neg20" and mkt_below_sma200_neg:
+                skip_stats["long_rev_bear_gate"] += 1
+                continue
+            if long_rev_bear_gate == "sma200" and mkt_below_sma200:
+                skip_stats["long_rev_bear_gate"] += 1
+                continue
 
         l2_risk_mult = 1.0
         l2_e_bayes = 0.0
@@ -2507,13 +2620,15 @@ def emit_today_orders(
         weyl_c = 0.0
         bin_confirms = int(sig_info.get("binary_confirmations", 0))
         sigma = sig_info["sigma"]
+        bs_t = compute_base_sigma_at_bar(sdata["closes"], t)
+        phys_sigma = bs_t if bs_t > 0.0 else sigma
         r_sq = sig_info["r_sq"]
 
         if has_tstate:
             coeff_drift = float(sig_info.get("coeff_drift", 0.0))
             tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
             pred_ret = float(sig_info.get("pred_return", 0.0))
-            z_pred = (direction * pred_ret) / max(sigma, 1e-4) if np.isfinite(sigma) else 0.0
+            z_pred = (direction * pred_ret) / max(phys_sigma, 1e-4) if np.isfinite(phys_sigma) else 0.0
             if require_binary_confirm and bin_confirms < 1:
                 continue
             if r_sq < min_r2 or coeff_drift > max_coeff_drift or z_pred < min_pred_z:
@@ -2528,6 +2643,21 @@ def emit_today_orders(
             tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
 
         window_size = sig_info["window_size"]
+        v_bar = 0.0
+        a_bar = 0.0
+        if (enable_reversal_kinematics and reason == "REVERSAL") or (barrier_mode == "m7" and reason == "REVERSAL"):
+            vel_arr = compute_weighted_velocity_series(sdata["closes"])
+            v_bar = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
+            a_bar = (
+                float(vel_arr[t] - vel_arr[t - 1])
+                if (t >= 1 and np.isfinite(vel_arr[t]) and np.isfinite(vel_arr[t - 1]))
+                else 0.0
+            )
+        mean_px = dec_price
+        if barrier_mode == "m7":
+            s0_m = max(0, t - 59)
+            mean_px = float(np.mean(sdata["closes"][s0_m : t + 1]))
+
         tp_price, sl_raw = compute_barriers(
             direction,
             dec_price,
@@ -2537,15 +2667,23 @@ def emit_today_orders(
             mu=sig_info["mu"],
             window_size=window_size,
             apply_drift_shift=drift_barriers,
+            barrier_mode=barrier_mode,
+            vol_blend_alpha=vol_blend_alpha,
+            m7_k_tp=m7_k_tp,
+            m7_min_rr=DEFAULT_M7_MIN_RR,
+            sigma=phys_sigma,
+            mean_price=mean_px,
+            reason=reason,
+            velocity=v_bar,
+            acceleration=a_bar,
         )
         if tp_price is None or sl_raw is None:
             continue
 
         sl_price = sl_raw
         if enable_reversal_kinematics and reason == "REVERSAL":
-            vel_arr = compute_weighted_velocity_series(sdata["closes"])
-            v_val = float(vel_arr[t]) if np.isfinite(vel_arr[t]) else 0.0
-            a_val = float(vel_arr[t] - vel_arr[t - 1]) if (t >= 1 and np.isfinite(vel_arr[t]) and np.isfinite(vel_arr[t - 1])) else 0.0
+            v_val = v_bar
+            a_val = a_bar
             base_sl_dist = abs(dec_price - sl_raw)
             overshoot_c = 0.0
             if (direction * v_val < 0.0) and (direction * a_val > 0.0) and abs(a_val) > 1e-12:
@@ -3036,12 +3174,16 @@ def main():
         f"(dir={args.directional_layer2}, cold_start={args.allow_cold_start}) | Compound: {args.compound} | Fees: {args.apply_fees}"
     )
     print(
-        f"  Signal Gates: Direction={args.direction_mode} (short_regime={args.short_regime}) | Reason={args.reason_mode} "
-        f"| ReqFilter={list(require_filters) if require_filters else 'ANY'} | Timeout={args.timeout}"
+        f"  Signal Gates: Direction={args.direction_mode} (short_regime={args.short_regime}, long_rev_gate={args.long_rev_bear_gate}, max_vol={args.max_stock_vol*100:.0f}%) "
+        f"| Reason={args.reason_mode} | ReqFilter={list(require_filters) if require_filters else 'ANY'} | Timeout={args.timeout}"
+    )
+    print(
+        f"  Barriers:     Mode={args.barrier_mode} (alpha={args.vol_blend_alpha:.2f}, k_tp={args.m7_k_tp:.2f}, "
+        f"min_rr={DEFAULT_M7_MIN_RR:.2f}, drift={args.drift_barriers})"
     )
     print(
         f"  Layer 3: MaxConcurrent={args.max_concurrent} | MaxDaily={args.max_daily_entries} "
-        f"| MaxHeat={args.max_portfolio_heat*100:.1f}% | LevCap={args.leverage_cap:.2f}x"
+        f"| MaxHeat={args.max_portfolio_heat*100:.1f}% | LevCap={args.leverage_cap:.2f}x | MinAbsSum={args.min_abs_sum}"
     )
     print(
         f"  Layer 4: VolTarget={args.target_vol*100:.0f}% (on={args.enable_vol_target}, M_eff={args.vol_m_eff:.0f}) "
@@ -3081,6 +3223,9 @@ def main():
         min_pred_z=args.min_pred_z,
         require_binary_confirm=args.require_binary_confirm,
         drift_barriers=args.drift_barriers,
+        barrier_mode=args.barrier_mode,
+        vol_blend_alpha=args.vol_blend_alpha,
+        m7_k_tp=args.m7_k_tp,
         min_price=args.min_price,
         layer2_mode=args.layer2_mode,
         enable_vol_target=args.enable_vol_target,
@@ -3105,6 +3250,8 @@ def main():
         reason_mode=args.reason_mode,
         require_filters=require_filters,
         short_regime=args.short_regime,
+        long_rev_bear_gate=args.long_rev_bear_gate,
+        max_stock_vol=args.max_stock_vol,
         directional_layer2=args.directional_layer2,
         allow_cold_start=args.allow_cold_start,
         start_date=args.start_date,
@@ -3134,6 +3281,9 @@ def main():
             min_pred_z=args.min_pred_z,
             require_binary_confirm=args.require_binary_confirm,
             drift_barriers=args.drift_barriers,
+            barrier_mode=args.barrier_mode,
+            vol_blend_alpha=args.vol_blend_alpha,
+            m7_k_tp=args.m7_k_tp,
             min_price=args.min_price,
             layer2_mode=args.layer2_mode,
             enable_vol_target=args.enable_vol_target,
@@ -3156,6 +3306,8 @@ def main():
             reason_mode=args.reason_mode,
             require_filters=require_filters,
             short_regime=args.short_regime,
+            long_rev_bear_gate=args.long_rev_bear_gate,
+            max_stock_vol=args.max_stock_vol,
             directional_layer2=args.directional_layer2,
             allow_cold_start=args.allow_cold_start,
         )
@@ -3218,6 +3370,8 @@ def main():
         out_sum.parent.mkdir(parents=True, exist_ok=True)
         summary_record = {
             "Layer 2 Mode": args.layer2_mode,
+            "Barrier Mode": args.barrier_mode,
+            "Vol Blend Alpha": args.vol_blend_alpha,
             "Start Date": inst.get("start_date", ""),
             "End Date": inst.get("end_date", ""),
             "Years": round(inst.get("years", 0.0), 2),

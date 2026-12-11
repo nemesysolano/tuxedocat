@@ -120,13 +120,22 @@ def get_portfolio_symbols_without_quotes(dsn):
 _INVALID_SYMBOL_RE = re.compile(r"invalid symbol:\s*([^\s\"',}]+)", re.IGNORECASE)
 
 
-def _fetch_bars_for_symbols(client, symbols, start_date, end_date):
+ADJUSTMENT_MAP = {
+    "split": Adjustment.SPLIT,
+    "raw": Adjustment.RAW,
+    "dividend": Adjustment.DIVIDEND,
+    "all": Adjustment.ALL,
+}
+DEFAULT_ADJUSTMENT = "split"
+
+
+def _fetch_bars_for_symbols(client, symbols, start_date, end_date, adjustment=Adjustment.SPLIT):
     request_params = StockBarsRequest(
         symbol_or_symbols=symbols,
         timeframe=TimeFrame.Day,
         start=start_date,
         end=end_date,
-        adjustment=Adjustment.RAW,
+        adjustment=adjustment,
         feed=DataFeed.SIP,
     )
     bars = client.get_stock_bars(request_params)
@@ -134,7 +143,7 @@ def _fetch_bars_for_symbols(client, symbols, start_date, end_date):
 
 
 def download_chunk(arguments):
-    (chunk, dsn, api_key, secret_key, idx) = arguments
+    (chunk, dsn, api_key, secret_key, idx, adjustment) = arguments
     if chunk.empty:
         return pd.DataFrame()
 
@@ -148,7 +157,7 @@ def download_chunk(arguments):
     remaining = [str(s).strip() for s in chunk["SYMBOL"].tolist() if s and str(s).strip()]
     while remaining:
         try:
-            history = _fetch_bars_for_symbols(client, remaining, start_date, end_date)
+            history = _fetch_bars_for_symbols(client, remaining, start_date, end_date, adjustment=adjustment)
             print(f"Downloaded chunk {idx}")
             return history
         except APIError as exc:
@@ -167,7 +176,7 @@ def download_chunk(arguments):
             frames = []
             for sym in remaining:
                 try:
-                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date)
+                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date, adjustment=adjustment)
                     if df_sym is not None and not df_sym.empty:
                         frames.append(df_sym)
                 except Exception as sym_exc:
@@ -179,7 +188,7 @@ def download_chunk(arguments):
             frames = []
             for sym in remaining:
                 try:
-                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date)
+                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date, adjustment=adjustment)
                     if df_sym is not None and not df_sym.empty:
                         frames.append(df_sym)
                 except Exception as sym_exc:
@@ -240,7 +249,7 @@ def _format_quote_dataframe(chunk_dataframes):
     return quote_dataframe
 
 
-def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key):
+def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key, adjustment=Adjustment.SPLIT):
     if symbol_dates is None or symbol_dates.empty:
         return pd.DataFrame(columns=QUOTE_COLUMNS)
 
@@ -249,7 +258,7 @@ def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key):
         idx for idx in np.array_split(range(len(symbol_dates)), n_splits) if len(idx) > 0
     ]
     chunks = tuple(
-        (symbol_dates.iloc[idx], dsn, api_key, secret_key, chunk_index)
+        (symbol_dates.iloc[idx], dsn, api_key, secret_key, chunk_index, adjustment)
         for chunk_index, idx in enumerate(non_empty_splits)
     )
     if not chunks:
@@ -260,9 +269,11 @@ def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key):
     return _format_quote_dataframe(chunk_dataframes)
 
 
-def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key):
-    quote_dataframe = fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key)
-    print("download->fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key)")
+def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key, adjustment=Adjustment.SPLIT):
+    quote_dataframe = fetch_quotes_dataframe(
+        cores, last_record_dates, dsn, api_key, secret_key, adjustment=adjustment
+    )
+    print("download->fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key, adjustment)")
     output_file_path = os.path.join(output_folder, "alpaca.csv")
     quote_dataframe.to_csv(
         output_file_path,
@@ -281,6 +292,7 @@ def load_missing_portfolio_quotes(
     api_key,
     secret_key,
     exclude_symbols=None,
+    adjustment=Adjustment.SPLIT,
 ):
     """
     Step 2: Unconditionally fetch quotes for every symbol in PORTFOLIO_STOCK that
@@ -305,7 +317,9 @@ def load_missing_portfolio_quotes(
         f"Step 2: Fetching quotes for {len(missing_symbols)} PORTFOLIO_STOCK symbol(s) "
         f"with no QUOTE records..."
     )
-    quote_dataframe = fetch_quotes_dataframe(cores, missing_symbols, dsn, api_key, secret_key)
+    quote_dataframe = fetch_quotes_dataframe(
+        cores, missing_symbols, dsn, api_key, secret_key, adjustment=adjustment
+    )
     if quote_dataframe.empty:
         print("Step 2: Alpaca returned no bars for the missing PORTFOLIO_STOCK symbols.")
         return 0, 0
@@ -380,6 +394,18 @@ def parse_args():
         default="/Volumes/alpaca-downloads",
         help="Folder wherein downloaded Step 1 data will be stored.",
     )
+    parser.add_argument(
+        "--adjustment",
+        choices=tuple(ADJUSTMENT_MAP.keys()),
+        default=DEFAULT_ADJUSTMENT,
+        help="Alpaca corporate-action adjustment mode: 'split' (default, split-adjusted OHLCV), 'raw', 'dividend', or 'all'.",
+    )
+    parser.add_argument(
+        "--full-refresh-years",
+        type=int,
+        default=0,
+        help="If > 0 (e.g. 10), ignore existing QUOTE timestamps and download a clean N-year history for all SYMBOLS (use once when migrating from RAW to SPLIT-adjusted quotes).",
+    )
     return parser.parse_args()
 
 
@@ -406,11 +432,17 @@ if __name__ == "__main__":
         "TrustServerCertificate=yes;"
     )
     output_folder = arguments.output_folder
+    adjustment = ADJUSTMENT_MAP[arguments.adjustment]
     cores = get_p_cores()
+    print(f"Alpaca quote adjustment mode: {arguments.adjustment} ({adjustment})")
 
-    # Step 1: Incremental quote refresh for existing SYMBOLS -> alpaca.csv
+    # Step 1: Incremental (or full N-year) quote refresh for existing SYMBOLS -> alpaca.csv
     last_record_dates = get_last_record_dates(dsn)
-    download(cores, last_record_dates, dsn, output_folder, api_key, secret_key)
+    if arguments.full_refresh_years > 0 and not last_record_dates.empty:
+        cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=arguments.full_refresh_years)
+        last_record_dates["LAST_TIMESTAMP"] = cutoff
+        print(f"Full refresh enabled: resetting Step 1 start cutoff to {cutoff.date()} ({arguments.full_refresh_years}y) for {len(last_record_dates)} symbols.")
+    download(cores, last_record_dates, dsn, output_folder, api_key, secret_key, adjustment=adjustment)
 
     # Step 2: Unconditionally fetch quotes for PORTFOLIO_STOCK symbols without QUOTE records and append to alpaca.csv
     step1_symbols = last_record_dates["SYMBOL"].tolist() if not last_record_dates.empty else []
@@ -421,6 +453,7 @@ if __name__ == "__main__":
         api_key,
         secret_key,
         exclude_symbols=step1_symbols,
+        adjustment=adjustment,
     )
 
     

@@ -15,9 +15,18 @@ using namespace data;
 using namespace events;
 
 namespace strategy {
+    enum class BarrierMode {
+        LEGACY_SWING,   ///< Original swing distance * (2 + delta/acc/vel ratios)
+        M7_PARAMETRIC,  ///< Regime-aware expected return + blended (distance, S*sigma*sqrt(W))
+    };
+
     class Generator {
         protected:
             map<string, vector<Bar>> bars_;
+            BarrierMode barrier_mode_;
+            double vol_blend_alpha_;
+            double m7_k_tp_;
+            double m7_min_rr_;
 
             using MomentsTransform = function<optional<stats::Moments>(
                 double x_log_min,
@@ -32,7 +41,43 @@ namespace strategy {
                 const MomentsTransform & transform_moments = {}
             );
         public:
-            Generator(): bars_({}){};
+            /// Maximum bar-to-bar price ratio inside the 60-bar lookback before flagging an unadjusted split/spin-off.
+            static constexpr double SPLIT_DISCONTINUITY_WINDOW_RATIO = 1.85;
+
+            /// Returns true if any adjacent bar pair in `bars_span` exhibits a split/spin-off discontinuity (>= max_ratio or <= 1/max_ratio).
+            static bool has_window_split_discontinuity(
+                span<const Bar> bars_span,
+                double max_ratio = SPLIT_DISCONTINUITY_WINDOW_RATIO
+            ) noexcept;
+
+            Generator(
+#ifdef GENERATOR_BARRIER_LEGACY
+                BarrierMode barrier_mode = BarrierMode::LEGACY_SWING,
+#else
+                BarrierMode barrier_mode = BarrierMode::M7_PARAMETRIC,
+#endif
+                double vol_blend_alpha = 1.0,
+                double m7_k_tp = 1.0,
+                double m7_min_rr = 1.5
+            )
+                : bars_({}),
+                  barrier_mode_(barrier_mode),
+                  vol_blend_alpha_(vol_blend_alpha),
+                  m7_k_tp_(m7_k_tp),
+                  m7_min_rr_(m7_min_rr) {}
+
+            inline void set_barrier_mode(
+                BarrierMode mode,
+                double vol_blend_alpha = 1.0,
+                double m7_k_tp = 1.0,
+                double m7_min_rr = 1.5
+            ) {
+                barrier_mode_ = mode;
+                vol_blend_alpha_ = vol_blend_alpha;
+                m7_k_tp_ = m7_k_tp;
+                m7_min_rr_ = m7_min_rr;
+            }
+            inline BarrierMode barrier_mode() const { return barrier_mode_; }
             virtual void add_signal(const string & symbol, vector<Signal> & signals) = 0;
             virtual unique_ptr<SignalEvent> process_market(const MarketEvent & market_event);
             inline const map<string, vector<Bar>> & bars() { return bars_;}

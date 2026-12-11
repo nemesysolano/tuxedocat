@@ -35,7 +35,7 @@ namespace filter {
     constexpr int PDE_MT_MORE_DATA            = 0;
     constexpr int PDE_MT_SOLVED               = 1;
     constexpr int PDE_MT_SCALE_WINDOW         = 360;   // Slow-window standard deviation lookback Ns
-    constexpr double PDE_MT_R2_THRESHOLD      = 0.95;  // Strict coherence gate R^2 > 0.95
+    constexpr double PDE_MT_R2_THRESHOLD      = R2_THRESHOLD;  // Strict coherence gate R^2 > 0.95
     constexpr double PDE_MT_RIDGE_LAMBDA      = 1e-6;  // Light Ridge stabilization for augmented QR (optimal PF & R^2 pass rate)
 
     // General Case (MatrixProductTransform.md): SL(16, R), binomial vector z in R^16, n = 7 atoms
