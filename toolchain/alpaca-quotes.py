@@ -13,7 +13,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
-from alpaca.data.timeframe import TimeFrame
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 OUT_OF_DATE_SYMBOLS = """
 SELECT 
@@ -127,12 +127,31 @@ ADJUSTMENT_MAP = {
     "all": Adjustment.ALL,
 }
 DEFAULT_ADJUSTMENT = "split"
+VALID_TIMEFRAMES = ("1D", "4H", "1H")
+DEFAULT_TIMEFRAME = "1D"
 
 
-def _fetch_bars_for_symbols(client, symbols, start_date, end_date, adjustment=Adjustment.SPLIT):
+def _resolve_alpaca_timeframe(timeframe_code: str) -> TimeFrame:
+    tf = str(timeframe_code).strip().upper()
+    if tf == "1D":
+        return TimeFrame.Day
+    if tf in ("4H", "1H"):
+        # Fetch 1H bars for both 1H and 4H so 4H can be cleanly aggregated strictly over RTH (09:30-16:00 ET)
+        return TimeFrame.Hour
+    raise ValueError(f"Unsupported timeframe: {timeframe_code}")
+
+
+def _output_csv_name(timeframe_code: str) -> str:
+    tf = str(timeframe_code).strip().upper()
+    if tf == "1D":
+        return "alpaca.csv"
+    return f"alpaca_{tf.lower()}.csv"
+
+
+def _fetch_bars_for_symbols(client, symbols, start_date, end_date, adjustment=Adjustment.SPLIT, timeframe_code=DEFAULT_TIMEFRAME):
     request_params = StockBarsRequest(
         symbol_or_symbols=symbols,
-        timeframe=TimeFrame.Day,
+        timeframe=_resolve_alpaca_timeframe(timeframe_code),
         start=start_date,
         end=end_date,
         adjustment=adjustment,
@@ -143,7 +162,7 @@ def _fetch_bars_for_symbols(client, symbols, start_date, end_date, adjustment=Ad
 
 
 def download_chunk(arguments):
-    (chunk, dsn, api_key, secret_key, idx, adjustment) = arguments
+    (chunk, dsn, api_key, secret_key, idx, adjustment, timeframe_code) = arguments
     if chunk.empty:
         return pd.DataFrame()
 
@@ -157,7 +176,9 @@ def download_chunk(arguments):
     remaining = [str(s).strip() for s in chunk["SYMBOL"].tolist() if s and str(s).strip()]
     while remaining:
         try:
-            history = _fetch_bars_for_symbols(client, remaining, start_date, end_date, adjustment=adjustment)
+            history = _fetch_bars_for_symbols(
+                client, remaining, start_date, end_date, adjustment=adjustment, timeframe_code=timeframe_code
+            )
             print(f"Downloaded chunk {idx}")
             return history
         except APIError as exc:
@@ -176,7 +197,9 @@ def download_chunk(arguments):
             frames = []
             for sym in remaining:
                 try:
-                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date, adjustment=adjustment)
+                    df_sym = _fetch_bars_for_symbols(
+                        client, [sym], start_date, end_date, adjustment=adjustment, timeframe_code=timeframe_code
+                    )
                     if df_sym is not None and not df_sym.empty:
                         frames.append(df_sym)
                 except Exception as sym_exc:
@@ -188,7 +211,9 @@ def download_chunk(arguments):
             frames = []
             for sym in remaining:
                 try:
-                    df_sym = _fetch_bars_for_symbols(client, [sym], start_date, end_date, adjustment=adjustment)
+                    df_sym = _fetch_bars_for_symbols(
+                        client, [sym], start_date, end_date, adjustment=adjustment, timeframe_code=timeframe_code
+                    )
                     if df_sym is not None and not df_sym.empty:
                         frames.append(df_sym)
                 except Exception as sym_exc:
@@ -199,28 +224,74 @@ def download_chunk(arguments):
     return pd.DataFrame()
 
 
-def _format_quote_dataframe(chunk_dataframes):
+def _aggregate_rth_intraday(quote_dataframe: pd.DataFrame, timeframe_code: str) -> pd.DataFrame:
+    """
+    Filter intraday bars strictly to Regular Trading Hours (09:00-15:59 ET hourly bar opens,
+    covering 09:30-16:00 ET) and for '4H' aggregate into two clean RTH half-session bars per day:
+      - Morning session  (09:00 <= hour < 13:00 ET) -> YYYY-MM-DD 09:30:00
+      - Afternoon session (13:00 <= hour < 16:00 ET) -> YYYY-MM-DD 13:00:00
+    """
+    if quote_dataframe.empty:
+        return quote_dataframe
+    ts = pd.to_datetime(quote_dataframe["TIMESTAMP"], utc=True, errors="coerce")
+    ts_et = ts.dt.tz_convert("America/New_York")
+    hours = ts_et.dt.hour
+    rth_mask = (hours >= 9) & (hours < 16)
+    df = quote_dataframe.loc[rth_mask].copy()
+    if df.empty:
+        return pd.DataFrame(columns=QUOTE_COLUMNS)
+
+    ts_et = ts_et.loc[rth_mask]
+    df = df.assign(_ts_et=ts_et).sort_values(["SYMBOL", "_ts_et"])
+
+    tf = str(timeframe_code).strip().upper()
+    if tf == "1H":
+        df["TIMESTAMP"] = df["_ts_et"].dt.tz_localize(None)
+        return df[QUOTE_COLUMNS].reset_index(drop=True)
+
+    # 4H RTH: two clean half-session OHLCV bars per trading day
+    day_floor = df["_ts_et"].dt.tz_localize(None).dt.normalize()
+    is_afternoon = df["_ts_et"].dt.hour >= 13
+    bucket_ts = day_floor + pd.to_timedelta(np.where(is_afternoon, 13 * 60, 9 * 60 + 30), unit="m")
+    df["TIMESTAMP"] = bucket_ts
+
+    agg = (
+        df.groupby(["SYMBOL", "TIMESTAMP"], sort=True, as_index=False)
+        .agg(
+            OPEN_PRICE=("OPEN_PRICE", "first"),
+            HIGH_PRICE=("HIGH_PRICE", "max"),
+            LOW_PRICE=("LOW_PRICE", "min"),
+            CLOSE_PRICE=("CLOSE_PRICE", "last"),
+            VOLUME=("VOLUME", "sum"),
+        )
+    )
+    return agg[QUOTE_COLUMNS]
+
+
+def _format_quote_dataframe(chunk_dataframes, timeframe_code=DEFAULT_TIMEFRAME):
     non_empty = [df for df in chunk_dataframes if df is not None and not df.empty]
     if not non_empty:
         return pd.DataFrame(columns=QUOTE_COLUMNS)
-    
+
     merged_dataframe = pd.concat(non_empty)
     print("_format_quote_dataframe->pd.concat(non_empty)")
+    tf = str(timeframe_code).strip().upper()
 
-    if isinstance(merged_dataframe.index, pd.MultiIndex):
-        index = merged_dataframe.index
-        timestamp_values = index.get_level_values(-1).tz_localize(None).normalize()
-        merged_dataframe.index = pd.MultiIndex.from_arrays(
-            [
-                *(index.get_level_values(level) for level in range(index.nlevels - 1)),
-                timestamp_values,
-            ],
-            names=index.names,
-        )
-        print("_format_quote_dataframe->pd.MultiIndex.from_arrays")
-    elif isinstance(merged_dataframe.index, pd.DatetimeIndex):
-        print("_format_quote_dataframe->merged_dataframe.index.tz_localize(None).normalize()")
-        merged_dataframe.index = merged_dataframe.index.tz_localize(None).normalize()
+    if tf == "1D":
+        if isinstance(merged_dataframe.index, pd.MultiIndex):
+            index = merged_dataframe.index
+            timestamp_values = index.get_level_values(-1).tz_localize(None).normalize()
+            merged_dataframe.index = pd.MultiIndex.from_arrays(
+                [
+                    *(index.get_level_values(level) for level in range(index.nlevels - 1)),
+                    timestamp_values,
+                ],
+                names=index.names,
+            )
+            print("_format_quote_dataframe->pd.MultiIndex.from_arrays")
+        elif isinstance(merged_dataframe.index, pd.DatetimeIndex):
+            print("_format_quote_dataframe->merged_dataframe.index.tz_localize(None).normalize()")
+            merged_dataframe.index = merged_dataframe.index.tz_localize(None).normalize()
 
     if merged_dataframe.empty:
         return pd.DataFrame(columns=QUOTE_COLUMNS)
@@ -246,10 +317,13 @@ def _format_quote_dataframe(chunk_dataframes):
         }
     )[QUOTE_COLUMNS]
     print("_format_quote_dataframe->quote_dataframe.rename().2")
+    if tf in ("4H", "1H"):
+        quote_dataframe = _aggregate_rth_intraday(quote_dataframe, tf)
+        print(f"_format_quote_dataframe->_aggregate_rth_intraday({tf}) -> {len(quote_dataframe):,} bars")
     return quote_dataframe
 
 
-def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key, adjustment=Adjustment.SPLIT):
+def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key, adjustment=Adjustment.SPLIT, timeframe_code=DEFAULT_TIMEFRAME):
     if symbol_dates is None or symbol_dates.empty:
         return pd.DataFrame(columns=QUOTE_COLUMNS)
 
@@ -258,7 +332,7 @@ def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key, adjust
         idx for idx in np.array_split(range(len(symbol_dates)), n_splits) if len(idx) > 0
     ]
     chunks = tuple(
-        (symbol_dates.iloc[idx], dsn, api_key, secret_key, chunk_index, adjustment)
+        (symbol_dates.iloc[idx], dsn, api_key, secret_key, chunk_index, adjustment, timeframe_code)
         for chunk_index, idx in enumerate(non_empty_splits)
     )
     if not chunks:
@@ -266,22 +340,22 @@ def fetch_quotes_dataframe(cores, symbol_dates, dsn, api_key, secret_key, adjust
 
     with Pool(min(max(cores, 1), len(chunks))) as pool:
         chunk_dataframes = pool.map(download_chunk, chunks)
-    return _format_quote_dataframe(chunk_dataframes)
+    return _format_quote_dataframe(chunk_dataframes, timeframe_code=timeframe_code)
 
 
-def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key, adjustment=Adjustment.SPLIT):
+def download(cores, last_record_dates, dsn, output_folder, api_key, secret_key, adjustment=Adjustment.SPLIT, timeframe_code=DEFAULT_TIMEFRAME):
     quote_dataframe = fetch_quotes_dataframe(
-        cores, last_record_dates, dsn, api_key, secret_key, adjustment=adjustment
+        cores, last_record_dates, dsn, api_key, secret_key, adjustment=adjustment, timeframe_code=timeframe_code
     )
-    print("download->fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key, adjustment)")
-    output_file_path = os.path.join(output_folder, "alpaca.csv")
+    print("download->fetch_quotes_dataframe(cores, last_record_dates, dsn, api_key, secret_key, adjustment, timeframe)")
+    output_file_path = os.path.join(output_folder, _output_csv_name(timeframe_code))
     quote_dataframe.to_csv(
         output_file_path,
         index=False,
         date_format="%Y-%m-%d %H:%M:%S",
         lineterminator="\n",
     )
-    print("download->quote_dataframe.to_csv")
+    print(f"download->quote_dataframe.to_csv({output_file_path})")
     return quote_dataframe
 
 
@@ -293,10 +367,11 @@ def load_missing_portfolio_quotes(
     secret_key,
     exclude_symbols=None,
     adjustment=Adjustment.SPLIT,
+    timeframe_code=DEFAULT_TIMEFRAME,
 ):
     """
     Step 2: Unconditionally fetch quotes for every symbol in PORTFOLIO_STOCK that
-    currently has no QUOTE records and append them to `<output_folder>/alpaca.csv`
+    currently has no QUOTE records and append them to `<output_folder>/<alpaca*.csv>`
     without writing to the database.
     """
     print("before load_missing_portfolio_quotes-> get_portfolio_symbols_without_quotes(dsn)")
@@ -315,16 +390,16 @@ def load_missing_portfolio_quotes(
 
     print(
         f"Step 2: Fetching quotes for {len(missing_symbols)} PORTFOLIO_STOCK symbol(s) "
-        f"with no QUOTE records..."
+        f"with no QUOTE records ({timeframe_code})..."
     )
     quote_dataframe = fetch_quotes_dataframe(
-        cores, missing_symbols, dsn, api_key, secret_key, adjustment=adjustment
+        cores, missing_symbols, dsn, api_key, secret_key, adjustment=adjustment, timeframe_code=timeframe_code
     )
     if quote_dataframe.empty:
         print("Step 2: Alpaca returned no bars for the missing PORTFOLIO_STOCK symbols.")
         return 0, 0
 
-    output_file_path = os.path.join(output_folder, "alpaca.csv")
+    output_file_path = os.path.join(output_folder, _output_csv_name(timeframe_code))
     write_header = (not os.path.exists(output_file_path)) or (os.path.getsize(output_file_path) == 0)
     quote_dataframe.to_csv(
         output_file_path,
@@ -401,6 +476,12 @@ def parse_args():
         help="Alpaca corporate-action adjustment mode: 'split' (default, split-adjusted OHLCV), 'raw', 'dividend', or 'all'.",
     )
     parser.add_argument(
+        "--timeframe",
+        choices=VALID_TIMEFRAMES,
+        default=DEFAULT_TIMEFRAME,
+        help="Bar timeframe: '1D' (default -> alpaca.csv), '4H' (RTH 2-bar/day 09:30 & 13:00 ET -> alpaca_4h.csv), or '1H' (RTH hourly -> alpaca_1h.csv).",
+    )
+    parser.add_argument(
         "--full-refresh-years",
         type=int,
         default=0,
@@ -433,18 +514,22 @@ if __name__ == "__main__":
     )
     output_folder = arguments.output_folder
     adjustment = ADJUSTMENT_MAP[arguments.adjustment]
+    timeframe_code = arguments.timeframe
     cores = get_p_cores()
-    print(f"Alpaca quote adjustment mode: {arguments.adjustment} ({adjustment})")
+    print(f"Alpaca quote download: timeframe={timeframe_code} -> {_output_csv_name(timeframe_code)} | adjustment={arguments.adjustment} ({adjustment})")
 
-    # Step 1: Incremental (or full N-year) quote refresh for existing SYMBOLS -> alpaca.csv
+    # Step 1: Incremental (or full N-year) quote refresh for existing SYMBOLS
     last_record_dates = get_last_record_dates(dsn)
     if arguments.full_refresh_years > 0 and not last_record_dates.empty:
         cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=arguments.full_refresh_years)
         last_record_dates["LAST_TIMESTAMP"] = cutoff
         print(f"Full refresh enabled: resetting Step 1 start cutoff to {cutoff.date()} ({arguments.full_refresh_years}y) for {len(last_record_dates)} symbols.")
-    download(cores, last_record_dates, dsn, output_folder, api_key, secret_key, adjustment=adjustment)
+    download(
+        cores, last_record_dates, dsn, output_folder, api_key, secret_key,
+        adjustment=adjustment, timeframe_code=timeframe_code,
+    )
 
-    # Step 2: Unconditionally fetch quotes for PORTFOLIO_STOCK symbols without QUOTE records and append to alpaca.csv
+    # Step 2: Unconditionally fetch quotes for PORTFOLIO_STOCK symbols without QUOTE records and append
     step1_symbols = last_record_dates["SYMBOL"].tolist() if not last_record_dates.empty else []
     load_missing_portfolio_quotes(
         cores,
@@ -454,6 +539,7 @@ if __name__ == "__main__":
         secret_key,
         exclude_symbols=step1_symbols,
         adjustment=adjustment,
+        timeframe_code=timeframe_code,
     )
 
     

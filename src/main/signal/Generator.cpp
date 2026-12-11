@@ -169,7 +169,14 @@ namespace strategy {
 
                 const double tp_dist = (direction_ == SignalDirection::LONG) ? (x_max_adjusted - center) : (center - x_min_adjusted);
                 const double sl_dist = (direction_ == SignalDirection::LONG) ? (center - x_min_adjusted) : (x_max_adjusted - center);
-                const bool valid_rr = (sl_dist > 0.0 && last > 0.0) && ((tp_dist / sl_dist) >= 1.15) && ((tp_dist / last) >= 0.04);
+                const bool valid_rr = (barrier_mode_ == BarrierMode::M7_PARAMETRIC)
+                    ? ((sl_dist > 0.0 && last > 0.0)
+                        && ((tp_dist / sl_dist) >= m7_min_rr_)
+                        && ((sl_dist / last) >= M7_MIN_HORIZON_VOL)
+                        && ((tp_dist / last) >= M7_MIN_TP_PCT))
+                    : ((sl_dist > 0.0 && last > 0.0)
+                        && ((tp_dist / sl_dist) >= LEGACY_MIN_RR)
+                        && ((tp_dist / last) >= LEGACY_MIN_TP_PCT));
                 direction_ = (x_min_adjusted < x_max_adjusted) && (last > x_min_adjusted && last < x_max_adjusted) && valid_rr ? direction_ : SignalDirection::IDLE;
                 if (direction_ == SignalDirection::IDLE) {
                     reason_ = SignalReason::NONE;

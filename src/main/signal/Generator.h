@@ -43,6 +43,11 @@ namespace strategy {
         public:
             /// Maximum bar-to-bar price ratio inside the 60-bar lookback before flagging an unadjusted split/spin-off.
             static constexpr double SPLIT_DISCONTINUITY_WINDOW_RATIO = 1.85;
+            /// Minimum M7 horizon volatility scale (base_sigma * sqrt(W)) and TP % move required to emit a directional signal.
+            static constexpr double M7_MIN_HORIZON_VOL = 0.10;
+            static constexpr double M7_MIN_TP_PCT = 0.15;
+            static constexpr double LEGACY_MIN_TP_PCT = 0.04;
+            static constexpr double LEGACY_MIN_RR = 1.15;
 
             /// Returns true if any adjacent bar pair in `bars_span` exhibits a split/spin-off discontinuity (>= max_ratio or <= 1/max_ratio).
             static bool has_window_split_discontinuity(

@@ -97,6 +97,14 @@ DEFAULT_MAX_DAILY_ENTRIES = 4         # Layer 3: Max new admissions per trading 
 DEFAULT_MAX_PORTFOLIO_HEAT = 0.25     # Layer 3: Max aggregate open stop-risk heat (25% of equity)
 DEFAULT_LEVERAGE_CAP = 1.5            # Layer 3: Max gross portfolio notional / equity (1.5x)
 DEFAULT_MIN_ABS_SUM = 3               # Layer 3: Unanimous 3-generator ensemble consensus (pass 1 or 2 to relax)
+DEFAULT_MIN_WINDOW_SIZE = 20          # Layer 3: Minimum signal horizon W in bars (20 = 1 trading month; 0 disables)
+DEFAULT_MIN_HORIZON_VOL = 0.10        # Layer 3: Minimum physical horizon vol scale base_sigma * sqrt(W) (0.10 = 10%; 0 disables)
+DEFAULT_L2_MIN_PF = 1.00              # Layer 2: Minimum exponentially decayed baseline Profit Factor (A/B optimal: 1.00)
+DEFAULT_ENABLE_MOMENTUM_SLEEVE = False  # Orthogonal Sleeve #2: Cross-sectional risk-adjusted momentum (A/B flag)
+DEFAULT_MOM_ALLOC = 0.35              # Orthogonal Sleeve #2: Max notional allocation fraction of equity (35%)
+DEFAULT_MOM_TOP_K = 10                # Orthogonal Sleeve #2: Max concurrent top-ranked momentum names
+DEFAULT_MOM_REBALANCE_DAYS = 21       # Orthogonal Sleeve #2: Rebalance & time-stop cadence in trading days (monthly)
+DEFAULT_MOM_MODE = "6-1-sharpe"       # Orthogonal Sleeve #2: '6-1-sharpe' (positive IS & OOS), '12-1-raw', or '52w-high'
 DEFAULT_TARGET_VOL = 0.12             # Layer 4: 12% annualized portfolio vol target
 DEFAULT_VOL_M_EFF = 8.0               # Layer 4: Target effective independent positions (A/B optimal)
 DEFAULT_VOL_FLOOR = 0.08              # Layer 4: Annualized single-stock vol floor (8%)
@@ -159,6 +167,7 @@ def compute_layer2_state_by_date(
     up_to_date: str = None,
     direction_filter: int = None,
     allow_cold_start: bool = True,
+    min_pf: float = DEFAULT_L2_MIN_PF,
 ) -> dict:
     """
     Compute Layer 2 causal walk-forward eligibility metrics strictly prior to/on up_to_date.
@@ -208,7 +217,7 @@ def compute_layer2_state_by_date(
             require_pde = True
             risk_mult = 0.0
     elif (
-        pf >= LAYER2_MIN_PF
+        pf >= min_pf
         and e_bayes > 0.0
         and whipsaw_pct < LAYER2_MAX_WHIPSAW_PCT
     ):
@@ -1385,6 +1394,8 @@ def run_portfolio_backtest(
     max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
     portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
     min_abs_sum: int = DEFAULT_MIN_ABS_SUM,
+    min_window_size: int = DEFAULT_MIN_WINDOW_SIZE,
+    min_horizon_vol: float = DEFAULT_MIN_HORIZON_VOL,
     compound: bool = True,
     apply_fees: bool = True,
     timeout_horizon: str = None,
@@ -1400,6 +1411,12 @@ def run_portfolio_backtest(
     m7_k_tp: float = DEFAULT_M7_K_TP,
     min_price: float = DEFAULT_MIN_PRICE,
     layer2_mode: str = "causal",
+    l2_min_pf: float = DEFAULT_L2_MIN_PF,
+    enable_momentum_sleeve: bool = DEFAULT_ENABLE_MOMENTUM_SLEEVE,
+    mom_alloc: float = DEFAULT_MOM_ALLOC,
+    mom_top_k: int = DEFAULT_MOM_TOP_K,
+    mom_rebalance_days: int = DEFAULT_MOM_REBALANCE_DAYS,
+    mom_mode: str = DEFAULT_MOM_MODE,
     enable_vol_target: bool = True,
     target_vol: float = DEFAULT_TARGET_VOL,
     vol_m_eff: float = DEFAULT_VOL_M_EFF,
@@ -1440,10 +1457,10 @@ def run_portfolio_backtest(
     if layer2_mode == "prescreen":
         filtered = {}
         for sym, sdata in symbols_dict.items():
-            ov = compute_layer2_state_by_date(sdata.get("baseline_events", []), up_to_date=None)
+            ov = compute_layer2_state_by_date(sdata.get("baseline_events", []), up_to_date=None, min_pf=l2_min_pf)
             if (
                 ov["n_trades"] >= LAYER2_MIN_RESOLVED
-                and ov["pf"] >= LAYER2_MIN_PF
+                and ov["pf"] >= l2_min_pf
                 and ov["e_bayes"] > 0.0
                 and ov["whipsaw_pct"] < LAYER2_MAX_WHIPSAW_PCT
             ):
@@ -1472,6 +1489,18 @@ def run_portfolio_backtest(
     if barrier_mode == "m7":
         for sym, sdata in active_symbols_dict.items():
             sma60_map[sym] = compute_causal_sma(sdata["closes"], window=60)
+
+    # Precompute strictly causal 200-bar SMA & 260-bar split mask for Orthogonal Cross-Sectional Momentum Sleeve
+    mom_sma200_map = {}
+    mom_split260_map = {}
+    mom_bs_map = {}
+    if enable_momentum_sleeve:
+        for sym, sdata in symbols_dict.items():
+            mom_sma200_map[sym] = compute_causal_sma(sdata["closes"], window=200)
+            mom_split260_map[sym] = compute_trailing_split_mask(
+                sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"], window=260
+            )
+            mom_bs_map[sym] = base_sigma_map[sym] if sym in base_sigma_map else compute_causal_base_sigma_series(sdata["closes"])
 
     all_dates_set = set()
     date_to_signals = defaultdict(list)
@@ -1656,12 +1685,22 @@ def run_portfolio_backtest(
         net_pct = ((gross_long_val - gross_short_val) / max(mtm_equity, 1.0)) * 100.0
         heat_pct = (open_heat_dollars / max(mtm_equity, 1.0)) * 100.0
 
-        if len(open_positions) >= eff_max_concurrent or current_date not in date_to_signals:
+        mom_min_gidx = 260 if mom_mode != "6-1-sharpe" else 140
+        is_mom_rebalance_day = (
+            enable_momentum_sleeve
+            and g_idx >= mom_min_gidx
+            and (g_idx % max(int(mom_rebalance_days), 1) == 0)
+            and (not mkt_below_sma200)
+            and (not dd_freeze_reversals)
+        )
+        has_pde_cands = current_date in date_to_signals
+
+        if len(open_positions) >= eff_max_concurrent or (not has_pde_cands and not is_mom_rebalance_day):
             equity_curve.append((current_date, mtm_equity, realized_capital, len(open_positions), gross_pct, net_pct, heat_pct, cur_dd_pct, l_regime))
             continue
 
-        # 3. Evaluate all bar-t candidates strictly causally
-        cands = date_to_signals[current_date]
+        # 3. Evaluate all bar-t PDE candidates strictly causally
+        cands = date_to_signals[current_date] if has_pde_cands else []
         evaluated = []
         open_syms = {p["sym"] for p in open_positions}
 
@@ -1740,6 +1779,7 @@ def run_portfolio_backtest(
                     up_to_date=current_date,
                     direction_filter=(direction if directional_layer2 else None),
                     allow_cold_start=allow_cold_start,
+                    min_pf=l2_min_pf,
                 )
                 l2_tier = l2_st["tier"]
                 l2_e_bayes = l2_st["e_bayes"]
@@ -1771,6 +1811,13 @@ def run_portfolio_backtest(
             phys_sigma = float(base_sigma_map[sym][t]) if (sym in base_sigma_map and base_sigma_map[sym][t] > 0.0) else sigma
             r_sq = sig_info["r_sq"]
             window_size = sig_info["window_size"]
+
+            if min_window_size > 0 and window_size < min_window_size:
+                skip_stats["min_window_size_gate"] += 1
+                continue
+            if min_horizon_vol > 0.0 and (phys_sigma * math.sqrt(max(float(window_size), 1.0))) < min_horizon_vol:
+                skip_stats["min_horizon_vol_gate"] += 1
+                continue
 
             has_tstate = (transform_mode == "continuous") and bool(sig_info.get("has_transform_state", False))
             stability_mult = 1.0
@@ -1935,7 +1982,7 @@ def run_portfolio_backtest(
                 "rank_key": (composite_score, bin_confirms, rr_ratio),
             })
 
-        if not evaluated:
+        if not evaluated and not is_mom_rebalance_day:
             equity_curve.append((current_date, mtm_equity, realized_capital, len(open_positions), gross_pct, net_pct, heat_pct, cur_dd_pct, l_regime))
             continue
 
@@ -2036,6 +2083,7 @@ def run_portfolio_backtest(
 
             open_positions.append({
                 "sym": sym,
+                "sleeve": "PDE",
                 "entry_date": str(sdata["timestamps"][t + 1]),
                 "t_entry": t + 1,
                 "exit_idx": exit_idx,
@@ -2071,6 +2119,168 @@ def run_portfolio_backtest(
                 sector_gross[sec] += pos_cost
                 sector_net[sec] += d * pos_cost
             admitted_today += 1
+
+        # 3B. Orthogonal Cross-Sectional Risk-Adjusted Momentum Sleeve (strictly causal, monthly rebalance)
+        if is_mom_rebalance_day and len(open_positions) < eff_max_concurrent and mom_top_k > 0 and mom_alloc > 0.0:
+            mom_open_cnt = sum(1 for p in open_positions if p.get("sleeve") == "MOMENTUM")
+            mom_open_val = sum(
+                p["shares"] * (
+                    float(close_mat[sym_to_row[p["sym"]], g_idx])
+                    if np.isfinite(close_mat[sym_to_row[p["sym"]], g_idx]) and close_mat[sym_to_row[p["sym"]], g_idx] > 0.0
+                    else p["entry_price"]
+                )
+                for p in open_positions
+                if p.get("sleeve") == "MOMENTUM"
+            )
+            mom_budget = sizing_capital * mom_alloc
+            slots_avail = min(mom_top_k - mom_open_cnt, eff_max_concurrent - len(open_positions))
+            if slots_avail > 0 and mom_open_val < mom_budget:
+                mom_lb = 126 if mom_mode == "6-1-sharpe" else 252
+                mom_max_v = min(max_stock_vol, 0.50) if max_stock_vol > 0.0 else 0.50
+                mom_cands = []
+                for sym, sdata in symbols_dict.items():
+                    if sym in open_syms:
+                        continue
+                    t = sdata["ts_to_idx"].get(current_date)
+                    if t is None or t < mom_lb or t + 1 >= sdata["n"]:
+                        continue
+                    if reentry_cooldown > 0:
+                        prev_sl = last_sl_gidx.get((sym, 1))
+                        if prev_sl is not None and (g_idx - prev_sl) < reentry_cooldown:
+                            continue
+                    if mom_split260_map[sym][t]:
+                        continue
+                    dec_price = float(sdata["closes"][t])
+                    if not np.isfinite(dec_price) or dec_price < min_price:
+                        continue
+                    sym_vol20 = float(sdata["vol20"][t])
+                    # Exclude buyout/merger-arb vol-pins (< 15%) and extreme distressed tails (> 50%)
+                    if sym_vol20 < 0.15 or sym_vol20 > mom_max_v:
+                        continue
+                    if dec_price <= float(mom_sma200_map[sym][t]):
+                        continue
+                    c_21 = float(sdata["closes"][t - 21])
+                    c_lb = float(sdata["closes"][t - mom_lb])
+                    if c_21 <= 0.0 or c_lb <= 0.0:
+                        continue
+                    r_mom = (c_21 / c_lb) - 1.0
+                    if r_mom <= 0.05:
+                        continue
+                    phys_sig = float(mom_bs_map[sym][t])
+                    if mom_mode == "12-1-raw":
+                        mom_score = r_mom
+                    elif mom_mode == "52w-high":
+                        hi252 = float(np.max(sdata["closes"][t - 252 : t + 1]))
+                        if hi252 <= 0.0:
+                            continue
+                        mom_score = 0.5 * (dec_price / hi252) + 0.5 * min(r_mom, 2.0)
+                    else:
+                        vol60_ann = max(phys_sig * math.sqrt(252.0), 0.15)
+                        mom_score = r_mom / vol60_ann
+                    mom_cands.append((mom_score, sym, t, dec_price, phys_sig, sym_vol20))
+
+                mom_cands.sort(key=lambda x: x[0], reverse=True)
+                mom_admitted = 0
+                per_mom_notional = sizing_capital * (mom_alloc / max(float(mom_top_k), 1.0))
+                for mom_score, sym, t, dec_price, phys_sig, sym_vol20 in mom_cands:
+                    if mom_admitted >= slots_avail or len(open_positions) >= eff_max_concurrent:
+                        break
+                    sdata = symbols_dict[sym]
+                    entry_price = float(sdata["opens"][t + 1])
+                    if not np.isfinite(entry_price) or entry_price <= 0.0:
+                        continue
+                    if is_split_discontinuity(dec_price, entry_price, float(sdata["highs"][t + 1]), float(sdata["lows"][t + 1])):
+                        continue
+                    sl_pct = float(np.clip(2.5 * max(phys_sig, 0.01) * math.sqrt(float(mom_rebalance_days)), 0.08, 0.20))
+                    sl_price = dec_price * (1.0 - sl_pct)
+                    # Let momentum trends run uncapped until protective SL or rebalance timeout
+                    tp_price = dec_price * 5.0
+                    open_sl_dist = entry_price - sl_price
+                    open_tp_dist = tp_price - entry_price
+                    if open_sl_dist <= 0.0 or open_tp_dist <= 0.0:
+                        continue
+
+                    eff_mom_risk = risk_pct * 0.50 * dd_risk_mult
+                    q_stop = (sizing_capital * eff_mom_risk) / max(dec_price - sl_price, open_sl_dist)
+                    if enable_vol_target:
+                        q_vol = ((target_vol / math.sqrt(max(vol_m_eff, 1.0))) / max(sym_vol20, DEFAULT_VOL_FLOOR)) * sizing_capital / max(dec_price, entry_price)
+                    else:
+                        q_vol = float("inf")
+                    q_cap = min(per_mom_notional, max(mom_budget - mom_open_val, 0.0)) / max(dec_price, entry_price)
+                    shares = float(math.floor(l_regime * min(q_stop, q_vol, q_cap)))
+                    if shares < 1.0:
+                        continue
+
+                    pos_cost = shares * entry_price
+                    if total_open_val + pos_cost > max_portfolio_notional:
+                        continue
+                    cand_risk = shares * open_sl_dist
+                    if open_heat_dollars + cand_risk > max_heat_dollars:
+                        continue
+                    cur_net = gross_long_val - gross_short_val
+                    new_net = cur_net + pos_cost
+                    if abs(new_net) > max_net_dollars and abs(new_net) > abs(cur_net):
+                        continue
+                    sec = sector_map.get(sym)
+                    if sec:
+                        if max_sector_gross > 0 and (sector_gross[sec] + pos_cost) > (sizing_capital * max_sector_gross):
+                            continue
+                        new_sec_net = sector_net[sec] + pos_cost
+                        if max_sector_net > 0 and abs(new_sec_net) > (sizing_capital * max_sector_net) and abs(new_sec_net) > abs(sector_net[sec]):
+                            continue
+                    if enable_corr_throttle and max_corr_cluster > 0 and open_positions:
+                        corr_cnt = count_correlated_open_positions(
+                            cand_row=sym_to_row[sym],
+                            cand_dir=1,
+                            open_positions=open_positions,
+                            sym_to_row=sym_to_row,
+                            ret_mat=ret_mat,
+                            g_idx=g_idx,
+                            corr_window=corr_window,
+                            corr_threshold=corr_threshold,
+                        )
+                        if corr_cnt >= max_corr_cluster:
+                            continue
+
+                    exit_idx, exit_price, exit_reason, hold_bars = simulate_trade_path(
+                        sdata, t, 1, tp_price, sl_price, timeout_bars=int(mom_rebalance_days)
+                    )
+                    open_positions.append({
+                        "sym": sym,
+                        "sleeve": "MOMENTUM",
+                        "entry_date": str(sdata["timestamps"][t + 1]),
+                        "t_entry": t + 1,
+                        "exit_idx": exit_idx,
+                        "exit_date": str(sdata["timestamps"][exit_idx]),
+                        "direction": 1,
+                        "reason": "MOMENTUM_6_1",
+                        "best_filter": "cs-momentum-6-1",
+                        "l2_tier": "MOMENTUM",
+                        "signal_sum": 0,
+                        "entry_price": entry_price,
+                        "tp_price": tp_price,
+                        "sl_price": sl_price,
+                        "shares": shares,
+                        "risk_dollars": cand_risk,
+                        "exit_price": exit_price,
+                        "exit_reason": exit_reason,
+                        "hold_bars": hold_bars,
+                        "rr_ratio": open_tp_dist / open_sl_dist,
+                        "score": mom_score,
+                        "r_sq": 0.0,
+                        "coeff_drift": 0.0,
+                        "vol20": sym_vol20,
+                        "regime_mult": l_regime,
+                    })
+                    open_syms.add(sym)
+                    total_open_val += pos_cost
+                    gross_long_val += pos_cost
+                    mom_open_val += pos_cost
+                    open_heat_dollars += cand_risk
+                    if sec:
+                        sector_gross[sec] += pos_cost
+                        sector_net[sec] += pos_cost
+                    mom_admitted += 1
 
         gross_pct = (total_open_val / max(mtm_equity, 1.0)) * 100.0
         net_pct = ((gross_long_val - gross_short_val) / max(mtm_equity, 1.0)) * 100.0
@@ -2198,6 +2408,13 @@ def parse_args():
             "'prescreen' (full-history baseline pre-screen + causal gate), or 'off'."
         ),
     )
+    parser.add_argument("--l2-min-pf", type=float, default=DEFAULT_L2_MIN_PF, help="Layer 2 minimum exponentially decayed baseline Profit Factor (default: 1.00).")
+    parser.add_argument("--enable-momentum-sleeve", action="store_true", default=DEFAULT_ENABLE_MOMENTUM_SLEEVE, help="Enable orthogonal Cross-Sectional 6-1 Risk-Adjusted Momentum sleeve sharing portfolio capital & risk controls.")
+    parser.add_argument("--no-momentum-sleeve", dest="enable_momentum_sleeve", action="store_false", help="Disable orthogonal Cross-Sectional Momentum sleeve.")
+    parser.add_argument("--mom-alloc", type=float, default=DEFAULT_MOM_ALLOC, help="Momentum sleeve max notional allocation fraction of equity (default: 0.35 = 35%%).")
+    parser.add_argument("--mom-top-k", type=int, default=DEFAULT_MOM_TOP_K, help="Momentum sleeve max concurrent top-ranked positions (default: 10).")
+    parser.add_argument("--mom-rebalance-days", type=int, default=DEFAULT_MOM_REBALANCE_DAYS, help="Momentum sleeve rebalance & time-stop cadence in trading days (default: 21 = monthly).")
+    parser.add_argument("--mom-mode", choices=("6-1-sharpe", "12-1-raw", "52w-high"), default=DEFAULT_MOM_MODE, help="Momentum sleeve ranking formula: '6-1-sharpe' (default), '12-1-raw', or '52w-high'.")
     parser.add_argument("--min-r2", type=float, default=DEFAULT_MIN_R2, help="Minimum mean R^2 in continuous mode (default: 0.50).")
     parser.add_argument("--max-coeff-drift", type=float, default=DEFAULT_MAX_COEFF_DRIFT, help="Max coefficient drift (default: 6.0).")
     parser.add_argument("--min-pred-z", type=float, default=DEFAULT_MIN_PRED_Z, help="Minimum aligned forward Fourier z-score (default: -0.50).")
@@ -2229,6 +2446,8 @@ def parse_args():
     parser.add_argument("--max-portfolio-heat", type=float, default=DEFAULT_MAX_PORTFOLIO_HEAT, help="Layer 3 max concurrent stop-risk heat fraction of equity (default: 0.25 = 25%%; 0 disables).")
     parser.add_argument("--leverage-cap", type=float, default=DEFAULT_LEVERAGE_CAP, help="Max total gross portfolio notional / equity (default: 1.5).")
     parser.add_argument("--min-abs-sum", type=int, default=DEFAULT_MIN_ABS_SUM, help="Minimum |sum(signal)| generator consensus required to trade (default: 3 = unanimous across all 3 generators; pass 1 to relax).")
+    parser.add_argument("--min-window-size", type=int, default=DEFAULT_MIN_WINDOW_SIZE, help="Minimum signal horizon window_size W in bars (default: 20 = 1 trading month; 0 disables).")
+    parser.add_argument("--min-horizon-vol", type=float, default=DEFAULT_MIN_HORIZON_VOL, help="Minimum physical horizon volatility scale base_sigma * sqrt(W) (default: 0.10 = 10%%; 0 disables).")
     parser.add_argument("--directional-layer2", action="store_true", default=False, help="Evaluate Layer 2 eligibility separately for LONG vs SHORT baseline history.")
     parser.add_argument("--no-cold-start", dest="allow_cold_start", action="store_false", default=True, help="Block Cold-Start entries (N < 4 baseline trades) until Layer 2 has >= 4 resolved trades.")
     parser.add_argument("--reason-mode", choices=("all", "reversal-only", "continuation-only"), default="all", help="Filter entries by signal reason: 'all' (default), 'reversal-only', or 'continuation-only'.")
@@ -2379,6 +2598,8 @@ def emit_today_orders(
     max_portfolio_heat: float = DEFAULT_MAX_PORTFOLIO_HEAT,
     portfolio_leverage_cap: float = DEFAULT_LEVERAGE_CAP,
     min_abs_sum: int = DEFAULT_MIN_ABS_SUM,
+    min_window_size: int = DEFAULT_MIN_WINDOW_SIZE,
+    min_horizon_vol: float = DEFAULT_MIN_HORIZON_VOL,
     apply_fees: bool = True,
     slippage_bps: float = SLIPPAGE_BPS,
     transform_mode: str = "continuous",
@@ -2392,6 +2613,12 @@ def emit_today_orders(
     m7_k_tp: float = DEFAULT_M7_K_TP,
     min_price: float = DEFAULT_MIN_PRICE,
     layer2_mode: str = "causal",
+    l2_min_pf: float = DEFAULT_L2_MIN_PF,
+    enable_momentum_sleeve: bool = DEFAULT_ENABLE_MOMENTUM_SLEEVE,
+    mom_alloc: float = DEFAULT_MOM_ALLOC,
+    mom_top_k: int = DEFAULT_MOM_TOP_K,
+    mom_rebalance_days: int = DEFAULT_MOM_REBALANCE_DAYS,
+    mom_mode: str = DEFAULT_MOM_MODE,
     enable_vol_target: bool = True,
     target_vol: float = DEFAULT_TARGET_VOL,
     vol_m_eff: float = DEFAULT_VOL_M_EFF,
@@ -2592,6 +2819,7 @@ def emit_today_orders(
                 up_to_date=target_date,
                 direction_filter=(direction if directional_layer2 else None),
                 allow_cold_start=allow_cold_start,
+                min_pf=l2_min_pf,
             )
             l2_tier = l2_st["tier"]
             l2_e_bayes = l2_st["e_bayes"]
@@ -2643,6 +2871,12 @@ def emit_today_orders(
             tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
 
         window_size = sig_info["window_size"]
+        if min_window_size > 0 and window_size < min_window_size:
+            skip_stats["min_window_size_gate"] += 1
+            continue
+        if min_horizon_vol > 0.0 and (phys_sigma * math.sqrt(max(float(window_size), 1.0))) < min_horizon_vol:
+            skip_stats["min_horizon_vol_gate"] += 1
+            continue
         v_bar = 0.0
         a_bar = 0.0
         if (enable_reversal_kinematics and reason == "REVERSAL") or (barrier_mode == "m7" and reason == "REVERSAL"):
@@ -2842,6 +3076,7 @@ def emit_today_orders(
 
         admitted.append({
             "Rank": len(admitted) + 1,
+            "Sleeve": "PDE",
             "Date": target_date,
             "Symbol": sym,
             "Side": "BUY" if d == 1 else "SELL",
@@ -2883,6 +3118,130 @@ def emit_today_orders(
             sector_gross[sec] += pos_cost
             sector_net[sec] += d * pos_cost
 
+    # Optional Orthogonal Cross-Sectional Momentum Sleeve orders (when bull tape & DD Tier 2 inactive)
+    if enable_momentum_sleeve and (not mkt_below_sma200) and (not dd_tier2_active) and mom_top_k > 0 and mom_alloc > 0.0:
+        mom_budget = mtm_equity * mom_alloc
+        per_mom_notional = mtm_equity * (mom_alloc / max(float(mom_top_k), 1.0))
+        mom_lb = 126 if mom_mode == "6-1-sharpe" else 252
+        mom_max_v = min(max_stock_vol, 0.50) if max_stock_vol > 0.0 else 0.50
+        mom_cands = []
+        for sym, sdata in symbols_dict.items():
+            if sym in open_syms:
+                continue
+            t = sdata["ts_to_idx"].get(target_date)
+            if t is None or t < mom_lb:
+                continue
+            if has_trailing_split_discontinuity(sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"], t, window=260):
+                continue
+            dec_price = float(sdata["closes"][t])
+            if not np.isfinite(dec_price) or dec_price < min_price:
+                continue
+            sym_vol20 = float(sdata["vol20"][t])
+            if sym_vol20 < 0.15 or sym_vol20 > mom_max_v:
+                continue
+            sma200 = float(np.mean(sdata["closes"][max(0, t - 199) : t + 1]))
+            if dec_price <= sma200:
+                continue
+            c_21 = float(sdata["closes"][t - 21])
+            c_lb = float(sdata["closes"][t - mom_lb])
+            if c_21 <= 0.0 or c_lb <= 0.0:
+                continue
+            r_mom = (c_21 / c_lb) - 1.0
+            if r_mom <= 0.05:
+                continue
+            phys_sig = compute_base_sigma_at_bar(sdata["closes"], t)
+            if phys_sig <= 0.0:
+                phys_sig = 0.015
+            if mom_mode == "12-1-raw":
+                mom_score = r_mom
+            elif mom_mode == "52w-high":
+                hi252 = float(np.max(sdata["closes"][t - 252 : t + 1]))
+                if hi252 <= 0.0:
+                    continue
+                mom_score = 0.5 * (dec_price / hi252) + 0.5 * min(r_mom, 2.0)
+            else:
+                mom_score = r_mom / max(phys_sig * math.sqrt(252.0), 0.15)
+            mom_cands.append((mom_score, sym, dec_price, phys_sig, sym_vol20))
+
+        mom_cands.sort(key=lambda x: x[0], reverse=True)
+        mom_emitted = 0
+        mom_notional_used = 0.0
+        for mom_score, sym, ref_px, phys_sig, sym_vol20 in mom_cands:
+            if mom_emitted >= mom_top_k or len(open_syms) >= eff_max_concurrent or mom_notional_used >= mom_budget:
+                break
+            sl_pct = float(np.clip(2.5 * max(phys_sig, 0.01) * math.sqrt(float(mom_rebalance_days)), 0.08, 0.20))
+            sl_px = ref_px * (1.0 - sl_pct)
+            tp_px = ref_px * 5.0
+            sl_dist = ref_px - sl_px
+            eff_mom_risk = risk_pct * 0.50 * dd_risk_mult
+            q_stop = (mtm_equity * eff_mom_risk) / max(sl_dist, 1e-6)
+            q_vol = (
+                ((target_vol / math.sqrt(max(vol_m_eff, 1.0))) / max(sym_vol20, DEFAULT_VOL_FLOOR)) * mtm_equity / ref_px
+                if enable_vol_target
+                else float("inf")
+            )
+            q_cap = min(per_mom_notional, max(mom_budget - mom_notional_used, 0.0)) / ref_px
+            shares = float(math.floor(l_regime * min(q_stop, q_vol, q_cap)))
+            if shares < 1.0:
+                continue
+            pos_cost = shares * ref_px
+            cand_risk = shares * sl_dist
+            if total_open_val + pos_cost > max_portfolio_notional or open_heat_dollars + cand_risk > max_heat_dollars:
+                continue
+            cur_net = gross_long_val - gross_short_val
+            if abs(cur_net + pos_cost) > max_net_dollars and abs(cur_net + pos_cost) > abs(cur_net):
+                continue
+            sec = sector_map.get(sym, "")
+            if sec:
+                if max_sector_gross > 0 and (sector_gross[sec] + pos_cost) > (mtm_equity * max_sector_gross):
+                    continue
+                if max_sector_net > 0 and abs(sector_net[sec] + pos_cost) > (mtm_equity * max_sector_net) and abs(sector_net[sec] + pos_cost) > abs(sector_net[sec]):
+                    continue
+            if enable_corr_throttle and max_corr_cluster > 0 and open_positions:
+                corr_cnt = count_correlated_open_positions(
+                    cand_row=sym_to_row[sym], cand_dir=1, open_positions=open_positions,
+                    sym_to_row=sym_to_row, ret_mat=ret_mat, g_idx=g_idx,
+                    corr_window=corr_window, corr_threshold=corr_threshold,
+                )
+                if corr_cnt >= max_corr_cluster:
+                    continue
+            collar_px = min(ref_px * 1.005, tp_px - 0.01)
+            admitted.append({
+                "Rank": len(admitted) + 1,
+                "Sleeve": "MOMENTUM",
+                "Date": target_date,
+                "Symbol": sym,
+                "Side": "BUY",
+                "Qty": int(shares),
+                "OrderType": "LIMIT_BRACKET_RTH",
+                "LimitCollar ($)": round(collar_px, 2),
+                "RefClose ($)": round(ref_px, 2),
+                "TP ($)": round(tp_px, 2),
+                "SL ($)": round(sl_px, 2),
+                "R/R": 2.5,
+                "Risk ($)": round(cand_risk, 2),
+                "Notional ($)": round(pos_cost, 2),
+                "Score": round(mom_score, 4),
+                "BestFilter": "cs-momentum-6-1",
+                "Reason": "MOMENTUM_6_1",
+                "L2Tier": "MOMENTUM",
+                "L2N": 0,
+                "L2PF": 0.0,
+                "Vol20 (%)": round(sym_vol20 * 100.0, 1),
+                "Sector": sec or "UNMAPPED",
+                "OpenGuard": f"{sl_px:.2f} < Open < {tp_px:.2f}",
+            })
+            open_syms.add(sym)
+            open_positions.append({"sym": sym, "direction": 1, "shares": shares, "entry_price": ref_px, "risk_dollars": cand_risk})
+            total_open_val += pos_cost
+            gross_long_val += pos_cost
+            mom_notional_used += pos_cost
+            open_heat_dollars += cand_risk
+            if sec:
+                sector_gross[sec] += pos_cost
+                sector_net[sec] += pos_cost
+            mom_emitted += 1
+
     print("\n" + "=" * 125)
     print(
         f"  PRODUCTION DAILY ORDER BLOTTER — Decision Close: {target_date}  "
@@ -2907,7 +3266,7 @@ def emit_today_orders(
             out_ord = Path(orders_csv)
             out_ord.parent.mkdir(parents=True, exist_ok=True)
             pd.DataFrame(columns=[
-                "Rank", "Date", "Symbol", "Side", "Qty", "OrderType", "LimitCollar ($)",
+                "Rank", "Sleeve", "Date", "Symbol", "Side", "Qty", "OrderType", "LimitCollar ($)",
                 "RefClose ($)", "TP ($)", "SL ($)", "R/R", "Risk ($)", "Notional ($)",
                 "Score", "BestFilter", "Reason", "L2Tier", "L2N", "L2PF", "Vol20 (%)",
                 "Sector", "OpenGuard",
@@ -3171,7 +3530,11 @@ def main():
     print("  ALPACA INSTITUTIONAL SHARED-CAPITAL PORTFOLIO BACKTEST (LAYERS 2-6)")
     print(
         f"  Capital: ${args.capital:,.2f} | Transform: {args.transform_mode} | Layer 2: {args.layer2_mode} "
-        f"(dir={args.directional_layer2}, cold_start={args.allow_cold_start}) | Compound: {args.compound} | Fees: {args.apply_fees}"
+        f"(min_pf={args.l2_min_pf:.2f}, dir={args.directional_layer2}, cold_start={args.allow_cold_start}) | Compound: {args.compound} | Fees: {args.apply_fees}"
+    )
+    print(
+        f"  Sleeves:      PDE=ON | Momentum={args.enable_momentum_sleeve} "
+        f"(mode={args.mom_mode}, alloc={args.mom_alloc*100:.0f}%, top_k={args.mom_top_k}, rebal={args.mom_rebalance_days}d)"
     )
     print(
         f"  Signal Gates: Direction={args.direction_mode} (short_regime={args.short_regime}, long_rev_gate={args.long_rev_bear_gate}, max_vol={args.max_stock_vol*100:.0f}%) "
@@ -3183,7 +3546,8 @@ def main():
     )
     print(
         f"  Layer 3: MaxConcurrent={args.max_concurrent} | MaxDaily={args.max_daily_entries} "
-        f"| MaxHeat={args.max_portfolio_heat*100:.1f}% | LevCap={args.leverage_cap:.2f}x | MinAbsSum={args.min_abs_sum}"
+        f"| MaxHeat={args.max_portfolio_heat*100:.1f}% | LevCap={args.leverage_cap:.2f}x | MinAbsSum={args.min_abs_sum} "
+        f"| MinW={args.min_window_size} | MinHVol={args.min_horizon_vol*100:.1f}%"
     )
     print(
         f"  Layer 4: VolTarget={args.target_vol*100:.0f}% (on={args.enable_vol_target}, M_eff={args.vol_m_eff:.0f}) "
@@ -3212,6 +3576,8 @@ def main():
         max_portfolio_heat=args.max_portfolio_heat,
         portfolio_leverage_cap=args.leverage_cap,
         min_abs_sum=args.min_abs_sum,
+        min_window_size=args.min_window_size,
+        min_horizon_vol=args.min_horizon_vol,
         compound=args.compound,
         apply_fees=args.apply_fees,
         slippage_bps=args.slippage_bps,
@@ -3228,6 +3594,12 @@ def main():
         m7_k_tp=args.m7_k_tp,
         min_price=args.min_price,
         layer2_mode=args.layer2_mode,
+        l2_min_pf=args.l2_min_pf,
+        enable_momentum_sleeve=args.enable_momentum_sleeve,
+        mom_alloc=args.mom_alloc,
+        mom_top_k=args.mom_top_k,
+        mom_rebalance_days=args.mom_rebalance_days,
+        mom_mode=args.mom_mode,
         enable_vol_target=args.enable_vol_target,
         target_vol=args.target_vol,
         vol_m_eff=args.vol_m_eff,
@@ -3273,6 +3645,8 @@ def main():
             max_portfolio_heat=args.max_portfolio_heat,
             portfolio_leverage_cap=args.leverage_cap,
             min_abs_sum=args.min_abs_sum,
+            min_window_size=args.min_window_size,
+            min_horizon_vol=args.min_horizon_vol,
             apply_fees=args.apply_fees,
             slippage_bps=args.slippage_bps,
             transform_mode=args.transform_mode,
@@ -3286,6 +3660,12 @@ def main():
             m7_k_tp=args.m7_k_tp,
             min_price=args.min_price,
             layer2_mode=args.layer2_mode,
+            l2_min_pf=args.l2_min_pf,
+            enable_momentum_sleeve=args.enable_momentum_sleeve,
+            mom_alloc=args.mom_alloc,
+            mom_top_k=args.mom_top_k,
+            mom_rebalance_days=args.mom_rebalance_days,
+            mom_mode=args.mom_mode,
             enable_vol_target=args.enable_vol_target,
             target_vol=args.target_vol,
             vol_m_eff=args.vol_m_eff,
@@ -3338,6 +3718,19 @@ def main():
     print(f"  Book Utilization:       Avg Open {inst.get('avg_open', 0.0):.1f} (Max {inst.get('max_open', 0)}) | Avg Gross {inst.get('avg_gross_pct', 0.0):.1f}% | Avg Net {inst.get('avg_net_pct', 0.0):+.1f}%")
     print(f"  Portfolio Heat:         Avg {inst.get('avg_heat_pct', 0.0):.2f}% | Max {inst.get('max_heat_pct', 0.0):.2f}%")
     print(f"  Positive Calendar Yrs:  {inst.get('pos_year_pct', 0.0):.1f}%")
+    if res.get("trades_list"):
+        sleeves_seen = sorted({tr.get("sleeve", "PDE") for tr in res["trades_list"]})
+        if len(sleeves_seen) > 1:
+            parts_sl = []
+            for slv in sleeves_seen:
+                sl_tr = [tr for tr in res["trades_list"] if tr.get("sleeve", "PDE") == slv]
+                sl_gp = sum(tr["net_pnl"] for tr in sl_tr if tr["net_pnl"] > 0)
+                sl_gl = sum(abs(tr["net_pnl"]) for tr in sl_tr if tr["net_pnl"] <= 0)
+                sl_pf = (sl_gp / sl_gl) if sl_gl > 0 else float("inf")
+                sl_wr = (sum(1 for tr in sl_tr if tr["net_pnl"] > 0) / max(len(sl_tr), 1)) * 100.0
+                sl_net = sum(tr["net_pnl"] for tr in sl_tr)
+                parts_sl.append(f"{slv}: {len(sl_tr)} trd, WR {sl_wr:.1f}%, PF {sl_pf:.2f}, ${sl_net:+,.0f}")
+            print(f"  Sleeve Breakdown:       {' | '.join(parts_sl)}")
     if res.get("skip_stats"):
         print(f"  Guardrail Skips:        {res['skip_stats']}")
     print("=" * 115)
