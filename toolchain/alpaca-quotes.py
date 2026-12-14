@@ -161,15 +161,55 @@ def _fetch_bars_for_symbols(client, symbols, start_date, end_date, adjustment=Ad
     return bars.df if hasattr(bars, "df") else pd.DataFrame()
 
 
+SIP_DELAY_MINUTES = 16
+
+
+def _resolve_query_window(last_timestamp, timeframe_code=DEFAULT_TIMEFRAME, now_utc=None):
+    """
+    Compute timezone-aware UTC (start_dt, end_dt) bounds for Alpaca StockBarsRequest.
+
+    - Anchors start_dt at 00:00:00 America/New_York on (last_timestamp + 1 day) so
+      US trading-day daily bars (timestamped 00:00 ET = 05:00Z EST / 04:00Z EDT)
+      are matched accurately without UTC-midnight off-by-one cutoffs.
+    - Sets end_dt <= now_utc - 16m to respect Alpaca's 15-minute SIP delay.
+    - For 1D bars, excludes today's unfinished intraday bar prior to 16:00 ET
+      (16:16 ET wall-clock) by capping end_dt at 23:59:59 ET of the prior day;
+      once 16:16 ET has passed (5:16 PM AST in EST / 4:16 PM AST in EDT),
+      today's finalized RTH daily bar is included immediately.
+    """
+    if now_utc is None:
+        now_utc_ts = pd.Timestamp.now(tz="UTC")
+    else:
+        now_utc_ts = pd.Timestamp(now_utc)
+        if now_utc_ts.tzinfo is None:
+            now_utc_ts = now_utc_ts.tz_localize("UTC")
+        else:
+            now_utc_ts = now_utc_ts.tz_convert("UTC")
+
+    end_ts_utc = now_utc_ts - pd.Timedelta(minutes=SIP_DELAY_MINUTES)
+    tf = str(timeframe_code).strip().upper()
+    if tf == "1D":
+        end_ts_et = end_ts_utc.tz_convert("America/New_York")
+        if end_ts_et.hour < 16:
+            # Market RTH session not yet closed/settled for end_ts_et's date;
+            # cap at 23:59:59 ET of the previous calendar day so incomplete
+            # intraday 1D bars are never saved as final closes.
+            end_ts_utc = (end_ts_et.normalize() - pd.Timedelta(seconds=1)).tz_convert("UTC")
+
+    start_day = (pd.Timestamp(last_timestamp).tz_localize(None) + pd.Timedelta(days=1)).normalize()
+    start_ts_utc = start_day.tz_localize("America/New_York").tz_convert("UTC")
+    return start_ts_utc.to_pydatetime(), end_ts_utc.to_pydatetime()
+
+
 def download_chunk(arguments):
     (chunk, dsn, api_key, secret_key, idx, adjustment, timeframe_code) = arguments
     if chunk.empty:
         return pd.DataFrame()
 
     client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
-    start_date = chunk["LAST_TIMESTAMP"].min() + pd.Timedelta(days=1)
-    start_date = pd.Timestamp(start_date).tz_localize(None).date()
-    end_date = pd.Timestamp.today().normalize().tz_localize(None).date()
+    start_date, end_date = _resolve_query_window(
+        chunk["LAST_TIMESTAMP"].min(), timeframe_code=timeframe_code
+    )
     if start_date > end_date:
         return pd.DataFrame()
 

@@ -43,9 +43,9 @@ namespace strategy {
         public:
             /// Maximum bar-to-bar price ratio inside the 60-bar lookback before flagging an unadjusted split/spin-off.
             static constexpr double SPLIT_DISCONTINUITY_WINDOW_RATIO = 1.85;
-            /// Minimum M7 horizon volatility scale (base_sigma * sqrt(W)) and TP % move required to emit a directional signal.
-            static constexpr double M7_MIN_HORIZON_VOL = 0.10;
-            static constexpr double M7_MIN_TP_PCT = 0.15;
+            /// Minimum M7 TP % move required to emit a raw directional signal (kept at 4% so Layer 2 baseline retains full history;
+            /// stricter horizon-vol / amplitude gates are applied at Layer 3 in portfolio-backtest.py).
+            static constexpr double M7_MIN_TP_PCT = 0.04;
             static constexpr double LEGACY_MIN_TP_PCT = 0.04;
             static constexpr double LEGACY_MIN_RR = 1.15;
 

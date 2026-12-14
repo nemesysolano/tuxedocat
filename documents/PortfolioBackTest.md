@@ -1,6 +1,6 @@
 # Portfolio Backtest & Daily Order Blotter Guide (`portfolio-backtest.py`)
 
-This guide documents how to run, configure, stress-test, and operate [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) — the strictly causal, shared-capital institutional portfolio simulator implementing **Layers 2–6** of [PortfolioContruction.md](PortfolioContruction.md) on top of the `Hyperbolic-Only 4` (`tuxedocat`) signal engine and optional **Orthogonal Cross-Sectional Momentum Sleeve**.
+This guide documents how to run, configure, stress-test, and operate [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) — the strictly causal, shared-capital institutional portfolio simulator implementing **Layers 2–6** of [PortfolioContruction.md](PortfolioContruction.md) on top of the **3-sleeve orthogonal engine** (**Complex + Quaternion PDE `h6`**, **Cross-Sectional `6-1-sharpe` Momentum**, and **Monthly `5d` Residual Mean Reversion**) plus **Idle-Cash 3M T-Bill Sweep (`SGOV`/`BIL` proxy)**.
 
 ---
 
@@ -128,11 +128,6 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --start-date 2022-01-01 \
   --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 
-# Long-only mode (disables bear-gated shorts)
-pydevs/bin/python3 toolchain/portfolio-backtest.py \
-  --direction-mode long-only \
-  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
-
 # Compare stricter Layer 2 PF threshold (1.10 vs default 1.00) or disable Layer 2
 pydevs/bin/python3 toolchain/portfolio-backtest.py --l2-min-pf 1.10
 pydevs/bin/python3 toolchain/portfolio-backtest.py --layer2-mode off
@@ -188,15 +183,20 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 | `--directional-layer2` | `False` | Track Layer 2 baseline PF separately for `LONG` vs. `SHORT` trades. |
 | `--no-cold-start` | Cold start enabled | Block entries when a symbol has `< 4` resolved baseline trades. |
 
-### 4.3 Orthogonal Alpha Sleeve #2 (Cross-Sectional Momentum)
+### 4.3 Orthogonal Alpha Sleeves #2 & #3 and Idle-Cash T-Bill Sweep
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--enable-momentum-sleeve` / `--no-momentum-sleeve` | `False` | Enable/disable the orthogonal Cross-Sectional Momentum sleeve sharing portfolio capital and all risk limits. |
+| `--enable-momentum-sleeve` / `--no-momentum-sleeve` | `True` | Enable/disable Sleeve #2 (Cross-Sectional `6-1-sharpe` Momentum) sharing portfolio capital and all risk limits. |
 | `--mom-mode` | `6-1-sharpe` | Ranking formula: `6-1-sharpe` (risk-adjusted 6m-skip-1m return), `12-1-raw`, or `52w-high`. |
 | `--mom-alloc` | `0.35` | Maximum notional allocation to the momentum sleeve as a fraction of MTM equity (`35%`). |
 | `--mom-top-k` | `10` | Maximum concurrent top-ranked momentum positions. |
 | `--mom-rebalance-days` | `21` | Rebalance and time-stop cadence in trading days (`21` = monthly). |
+| `--enable-mr-sleeve` / `--no-mr-sleeve` | `True` | Enable/disable Sleeve #3 (Non-Overlapping Monthly Residual Mean Reversion / Market-Dip / Low-Vol Quality). |
+| `--mr-mode` | `resid` | Sleeve #3 mode: `resid` (monthly 5-day residual pullback bounce), `mkt-dip` (`5d <= -2%` market-dip reversal), or `low-vol` (42-day defensive quality). |
+| `--mr-alloc` / `--mr-top-k` | `0.25` / `5` | Maximum notional allocation (`25%`) and concurrent slots (`5`) for Sleeve #3. |
+| `--mr-lookback` / `--mr-hold-days` / `--mr-z-min` | `5` / `5` / `2.0` | Pullback lookback, max hold / time-stop (trading days), and minimum oversold excess-return z-score. |
+| `--cash-yield-mode` / `--cash-yield-rate` | `tbill` / `0.04` | Idle-cash Treasury sweep (`SGOV`/`BIL` proxy) on positive uninvested cash: `tbill` (historical annual US 3M T-bill net yield), `fixed`, or `off`. Also reports true Excess Sharpe vs. 3M T-bill. |
 
 ### 4.4 Signal Quality, Horizon & Barrier Pricing
 
@@ -206,8 +206,9 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 | `--vol-blend-alpha` | `1.0` | M7 scale blend $\alpha \in [0, 1]$ between swing range and parametric `base_σ * sqrt(W)` (`1.0` = pure parametric). |
 | `--m7-k-tp` | `1.0` | Take-profit volatility multiplier added to expected move in `m7` mode. |
 | `--no-drift-barriers` | Drift enabled | Disable GBM `exp(μ·W)` drift adjustment on TP/SL barriers. |
-| `--require-filter` | `hyperbolic-pde-prime-ratio` | Comma-separated filter name(s) required to confirm PDE entry (pass `any` to disable). |
+| `--require-filter` | `any` | Comma-separated filter name(s) required to confirm PDE entry (`any` = all-filter signed consensus `sign(sum(all signals))`). |
 | `--min-abs-sum` | `3` | Minimum `|sum(signal)|` across the 3 generators (`3` = unanimous consensus). |
+| `--min-filter-votes` | `5` | Minimum `|sum(all filter signals)|` net signed consensus votes across all transform filters. |
 | `--min-window-size` | `20` | Minimum signal horizon `W` in bars (`20` = 1 trading month; `0` disables). |
 | `--min-horizon-vol` | `0.10` | Minimum physical horizon volatility scale `base_σ * sqrt(W)` (`0.10` = `10%`; `0` disables). |
 | `--min-r2` | `0.50` | Minimum mean QR coherence $R^2$ in `continuous` mode. |
@@ -236,8 +237,7 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--direction-mode` | `both` | `both` (longs + bear-regime gated shorts) or `long-only`. |
-| `--short-regime` | `bear-sma200` | Macro gate for `SHORT` entries: `bear-sma200` (`Mkt < SMA200`), `bear-sma50`, or `all`. |
+| `--short-regime` | `bear-sma200` | Macro gate for `SHORT` entries (trades always follow signal direction in both directions): `bear-sma200` (`Mkt < SMA200`), `bear-sma50`, or `all`. |
 | `--long-rev-bear-gate` | `sma200-neg20` | Falling-knife veto for `LONG REVERSAL`: `sma200-neg20`, `sma200`, or `off`. |
 | `--max-net-exposure` | `0.0` | Maximum `|GrossLong - GrossShort| / equity` (`0.0` disables; e.g., `0.50` caps directional skew). |
 | `--sector-csv` | `None` | Path to `symbol,sector` CSV (e.g. `results/sectors.csv`) enabling GICS sector caps. |

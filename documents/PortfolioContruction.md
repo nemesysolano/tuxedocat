@@ -232,11 +232,9 @@ Each layer maps cleanly onto existing scripts without modifying the C++ transfor
 First run builds a fast cache (`results/ensemble/.signal_sum_cache_v3_l2_l5_continuous_h4.pkl`); subsequent runs complete in ~10–15 seconds.
 
 ```bash
-# 1. Recommended strictly causal shared-capital backtest (highest Sharpe: 0.773, PF 1.817, Max DD 8.20%)
+# 1. Recommended strictly causal shared-capital backtest
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --layer2-mode causal \
-  --direction-mode long-only \
-  --require-filter hyperbolic-pde-prime-ratio \
   --max-net-exposure 0 \
   --no-regime-overlay \
   --max-position-pct 0.10 \
@@ -248,12 +246,10 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --output-trades results/portfolio-trades.csv \
   --output-equity results/portfolio-equity.csv
 
-# 2. Two-way strictly causal backtest with bear-regime shorts (7/9 = 77.8% positive active years, Sharpe 0.728)
+# 2. Two-way strictly causal backtest with bear-regime shorts (--short-regime bear-sma50)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --layer2-mode causal \
-  --direction-mode both \
   --short-regime bear-sma50 \
-  --require-filter hyperbolic-pde-prime-ratio \
   --max-net-exposure 0 \
   --no-regime-overlay \
   --max-position-pct 0.10 \
@@ -265,13 +261,11 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 # 3. With external GICS sector mapping CSV (columns: symbol,sector)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --layer2-mode causal \
-  --direction-mode long-only \
-  --require-filter hyperbolic-pde-prime-ratio \
   --max-net-exposure 0 \
   --no-regime-overlay \
   --sector-csv results/sectors.csv \
-  --max-sector-gross 0.25 \
-  --max-sector-net 0.15
+  --max-sector-gross 0.30 \
+  --max-sector-net 0.25
 
 # 4. Run production robustness stress test (walk-forward splits, 0-25 bps slippage, parameter plateau)
 pydevs/bin/python3 toolchain/portfolio-backtest.py --stress-test --stress-csv results/portfolio-stress-test.csv
@@ -314,7 +308,6 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache
 | `--corr-threshold` / `--max-corr-cluster` | `0.65` / `4` | L5 | Causal 60-day signed correlation cluster cap (`--no-corr-throttle` disables) |
 | `--no-regime-overlay` | `False` | L5 | Disables macro 20-day vol throttle and `SMA_200` bear-tape gate |
 | `--dd-tier1` / `--dd-tier2` | `8.0` / `12.0` | L5 | MTM drawdown circuit-breaker thresholds in `%` (`--no-dd-breaker` disables) |
-| `--direction-mode` | `both` | L6 | `both` (default, paired with `bear-sma50` short gate) or `long-only` |
 | `--timeout` | `None` | L6 | Optional time-stop horizon (`w`, `2w`, `3w`, `4w`; keep `None` to preserve right-tail winners) |
 | `--reentry-cooldown` | `5` | L6 | Trading-day cooldown after an `SL` exit in the same direction |
 | `--apply-fees` / `--no-fees` | `True` | L6 | Includes full Alpaca brokerage fees and `5 bps` per-leg slippage |
