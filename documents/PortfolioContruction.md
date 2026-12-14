@@ -244,9 +244,9 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --vol-m-eff 8 \
   --max-portfolio-heat 0.25 \
   --leverage-cap 1.5 \
-  --output-csv documents/portfolio-backtest.csv \
-  --output-trades documents/portfolio-trades.csv \
-  --output-equity documents/portfolio-equity.csv
+  --output-csv results/portfolio-backtest.csv \
+  --output-trades results/portfolio-trades.csv \
+  --output-equity results/portfolio-equity.csv
 
 # 2. Two-way strictly causal backtest with bear-regime shorts (7/9 = 77.8% positive active years, Sharpe 0.728)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
@@ -269,24 +269,24 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --require-filter hyperbolic-pde-prime-ratio \
   --max-net-exposure 0 \
   --no-regime-overlay \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.25 \
   --max-sector-net 0.15
 
 # 4. Run production robustness stress test (walk-forward splits, 0-25 bps slippage, parameter plateau)
-pydevs/bin/python3 toolchain/portfolio-backtest.py --stress-test --stress-csv documents/portfolio-stress-test.csv
+pydevs/bin/python3 toolchain/portfolio-backtest.py --stress-test --stress-csv results/portfolio-stress-test.csv
 
 # 5. Emit daily ranked Core-session order blotter (respecting live open positions, DD tier, heat, sectors & correlation)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --emit-today-orders \
   --capital 15000 \
   --peak-equity 15000 \
-  --positions-csv documents/positions.csv \
-  --sector-csv documents/sectors.csv \
-  --orders-csv documents/today-orders.csv
+  --positions-csv results/positions.csv \
+  --sector-csv results/sectors.csv \
+  --orders-csv results/today-orders.csv
 
-# 6. Refresh Layer 1 universe + export GICS sectors (symbol,sector,industry -> documents/sectors.csv)
-toolchain/select-portfolio --tier core --sectors-csv documents/sectors.csv
+# 6. Refresh Layer 1 universe + export GICS sectors (symbol,sector,industry -> results/sectors.csv)
+toolchain/select-portfolio --tier core --sectors-csv results/sectors.csv
 
 # 7. Force cache rebuild after regenerating results/ensemble/
 pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache
@@ -318,7 +318,7 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache
 | `--timeout` | `None` | L6 | Optional time-stop horizon (`w`, `2w`, `3w`, `4w`; keep `None` to preserve right-tail winners) |
 | `--reentry-cooldown` | `5` | L6 | Trading-day cooldown after an `SL` exit in the same direction |
 | `--apply-fees` / `--no-fees` | `True` | L6 | Includes full Alpaca brokerage fees and `5 bps` per-leg slippage |
-| `--output-csv` / `--output-trades` / `--output-equity` | `documents/portfolio-*.csv` | L6 | Summary metrics, trade log, and daily MTM equity curve CSVs |
+| `--output-csv` / `--output-trades` / `--output-equity` | `results/portfolio-*.csv` | L6 | Summary metrics, trade log, and daily MTM equity curve CSVs |
 
 ### 9.4 Empirical Shared-Capital Verification (`2017-03-10` to `2026-12-07`, `9.74` yrs, `1,223` Layer 1 Symbols, `\$15,000`, Full Fees) ###
 

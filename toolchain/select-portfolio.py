@@ -23,7 +23,7 @@ except ImportError:
 
 FINVIZ_SCREENER_URL = "https://finviz.com/screener/stocks"
 DEFAULT_PORTFOLIO_NAME = "hyperbolic"
-DEFAULT_SECTORS_CSV = str(Path(__file__).resolve().parent.parent / "documents" / "sectors.csv")
+DEFAULT_SECTORS_CSV = str(Path(__file__).resolve().parent.parent / "results" / "sectors.csv")
 
 _DEFAULT_HEADERS = {
     "User-Agent": (

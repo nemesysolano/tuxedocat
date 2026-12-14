@@ -9,9 +9,9 @@ This guide documents how to run, configure, stress-test, and operate [`toolchain
 `portfolio-backtest.py` consumes the per-symbol signal CSVs produced by the C++ `bin/tuxedocat` ensemble run (default directory: `results/ensemble/`).
 
 1. **Liquid Universe & GICS Sectors (Layer 1):**
-   Run `toolchain/select-portfolio.py` to generate the Layer 1 liquid universe and GICS sector mapping ([`documents/sectors.csv`](sectors.csv)):
+   Run `toolchain/select-portfolio.py` to generate the Layer 1 liquid universe and GICS sector mapping ([`results/sectors.csv`](../results/sectors.csv)):
    ```bash
-   pydevs/bin/python3 toolchain/select-portfolio.py --tier core --sector-csv documents/sectors.csv
+   pydevs/bin/python3 toolchain/select-portfolio.py --tier core --sectors-csv results/sectors.csv
    ```
 2. **Split-Adjusted Quotes & C++ Signal Generation:**
    Ensure quotes in SQL Server `QUOTE` are split-adjusted (`Adjustment.SPLIT` in [`toolchain/alpaca-quotes.py`](../toolchain/alpaca-quotes.py)) and `results/ensemble/` has been populated by `bin/tuxedocat` across the 3 generators (`log-return`, `estimated-stdev`, `log-variance`) and 5 folders (`baseline` + `Hyperbolic-Only 4`).
@@ -31,12 +31,12 @@ Runs the default strictly causal shared-capital backtest (`$15,000` capital, `M7
 
 ```bash
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --output-csv documents/portfolio-backtest.csv \
-  --output-trades documents/portfolio-trades.csv \
-  --output-equity documents/portfolio-equity.csv
+  --output-csv results/portfolio-backtest.csv \
+  --output-trades results/portfolio-trades.csv \
+  --output-equity results/portfolio-equity.csv
 ```
 
 After regenerating `results/ensemble/` CSVs, add `--refresh-cache`:
@@ -44,10 +44,10 @@ After regenerating `results/ensemble/` CSVs, add `--refresh-cache`:
 ```bash
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --refresh-cache \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --output-equity documents/portfolio-equity.csv
+  --output-equity results/portfolio-equity.csv
 ```
 
 ### 2.2 Dual-Sleeve Backtest (PDE + Orthogonal Cross-Sectional Momentum)
@@ -61,12 +61,12 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --mom-alloc 0.35 \
   --mom-top-k 10 \
   --mom-rebalance-days 21 \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --output-csv documents/portfolio-backtest-dual.csv \
-  --output-trades documents/portfolio-trades-dual.csv \
-  --output-equity documents/portfolio-equity-dual.csv
+  --output-csv results/portfolio-backtest-dual.csv \
+  --output-trades results/portfolio-trades-dual.csv \
+  --output-equity results/portfolio-equity-dual.csv
 ```
 
 ### 2.3 16-Scenario Production Stress Test (`--stress-test`)
@@ -80,19 +80,19 @@ Evaluates 16 independent scenarios in one command:
 # Standalone PDE 16-scenario stress test
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --stress-test \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --stress-csv documents/portfolio-stress-test.csv
+  --stress-csv results/portfolio-stress-test.csv
 
 # Dual-Sleeve (PDE + Momentum) 16-scenario stress test
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --enable-momentum-sleeve \
   --stress-test \
-  --sector-csv documents/sectors.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --stress-csv documents/portfolio-stress-test-dual-sleeve.csv
+  --stress-csv results/portfolio-stress-test-dual-sleeve.csv
 ```
 
 ### 2.4 Daily Production Order Blotter (`--emit-today-orders`)
@@ -102,22 +102,22 @@ Single-source-of-truth daily order emitter. Runs the latest decision bar (or `--
 ```bash
 # 1) Standalone PDE (default, --l2-min-pf 1.00) + today's RTH order blotter
 pydevs/bin/python3 toolchain/portfolio-backtest.py --emit-today-orders \
-  --sector-csv documents/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
+  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 
 # 2) Dual-Sleeve (PDE + 35% Orthogonal Momentum) + today's RTH order blotter
 pydevs/bin/python3 toolchain/portfolio-backtest.py --enable-momentum-sleeve --emit-today-orders \
-  --sector-csv documents/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
+  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 
 # 3) Live account state integration (with open positions from fetch-positions.py and account equity/HWM)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --emit-today-orders \
   --capital 18450.00 \
   --peak-equity 19200.00 \
-  --positions-csv documents/open-positions.csv \
-  --sector-csv documents/sectors.csv \
+  --positions-csv results/open-positions.csv \
+  --sector-csv results/sectors.csv \
   --max-sector-gross 0.30 \
   --max-sector-net 0.25 \
-  --orders-csv documents/today-orders.csv
+  --orders-csv results/today-orders.csv
 ```
 
 ### 2.5 Common A/B Research & Diagnostic Commands
@@ -126,12 +126,12 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 # Out-of-sample holdout window only (baseline history before 2022 remains visible causally)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --start-date 2022-01-01 \
-  --sector-csv documents/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
+  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 
 # Long-only mode (disables bear-gated shorts)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
   --direction-mode long-only \
-  --sector-csv documents/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
+  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 
 # Compare stricter Layer 2 PF threshold (1.10 vs default 1.00) or disable Layer 2
 pydevs/bin/python3 toolchain/portfolio-backtest.py --l2-min-pf 1.10
@@ -240,9 +240,9 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 | `--short-regime` | `bear-sma200` | Macro gate for `SHORT` entries: `bear-sma200` (`Mkt < SMA200`), `bear-sma50`, or `all`. |
 | `--long-rev-bear-gate` | `sma200-neg20` | Falling-knife veto for `LONG REVERSAL`: `sma200-neg20`, `sma200`, or `off`. |
 | `--max-net-exposure` | `0.0` | Maximum `|GrossLong - GrossShort| / equity` (`0.0` disables; e.g., `0.50` caps directional skew). |
-| `--sector-csv` | `None` | Path to `symbol,sector` CSV (e.g. `documents/sectors.csv`) enabling GICS sector caps. |
-| `--max-sector-gross` | `0.25` | Maximum gross notional per GICS sector (recommended `0.30` with `documents/sectors.csv`). |
-| `--max-sector-net` | `0.15` | Maximum net notional per GICS sector (recommended `0.25` with `documents/sectors.csv`). |
+| `--sector-csv` | `None` | Path to `symbol,sector` CSV (e.g. `results/sectors.csv`) enabling GICS sector caps. |
+| `--max-sector-gross` | `0.25` | Maximum gross notional per GICS sector (recommended `0.30` with `results/sectors.csv`). |
+| `--max-sector-net` | `0.15` | Maximum net notional per GICS sector (recommended `0.25` with `results/sectors.csv`). |
 | `--corr-window` / `--corr-threshold` / `--max-corr-cluster` | `60` / `0.65` / `4` | Reject entries when `>= 4` open positions have signed 60-day return correlation `>= 0.65`. Disable via `--no-corr-throttle`. |
 | `--enable-regime-overlay` / `--no-regime-overlay` | `False` | Optional macro volatility sizing throttle (off by default — A/B tests showed vol throttling hurts dislocation alpha). |
 | `--dd-tier1` / `--dd-tier2` / `--no-dd-breaker` | `8.0` / `12.0` / Enabled | MTM drawdown circuit breaker: Tier 1 (`8%`) halves risk & caps concurrent slots at `12`; Tier 2 (`12%`) cuts risk to `0.25x` & requires PDE/High-Conviction until MTM equity reclaims its 20-day EMA. |
@@ -256,11 +256,11 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--output-csv` | `documents/portfolio-backtest.csv` | Single-row summary performance CSV. |
-| `--output-trades` | `documents/portfolio-trades.csv` | Detailed trade-by-trade execution log (includes `sleeve`, entry/exit dates, barriers, fees, P&L). |
+| `--output-csv` | `results/portfolio-backtest.csv` | Single-row summary performance CSV. |
+| `--output-trades` | `results/portfolio-trades.csv` | Detailed trade-by-trade execution log (includes `sleeve`, entry/exit dates, barriers, fees, P&L). |
 | `--output-equity` | `None` | Optional daily MTM equity curve CSV (`Date`, `MTM Equity ($)`, `Open Positions`, `Gross/Net Exposure (%)`, `Heat (%)`, `Drawdown (%)`). |
-| `--stress-test` / `--stress-csv` | `False` / `documents/portfolio-stress-test.csv` | Run the 16-scenario walk-forward, slippage, and plateau validation suite. |
-| `--emit-today-orders` / `--orders-csv` | `False` / `documents/today-orders.csv` | Emit ranked RTH bracket orders for `--as-of-date` (default: latest bar in universe). |
+| `--stress-test` / `--stress-csv` | `False` / `results/portfolio-stress-test.csv` | Run the 16-scenario walk-forward, slippage, and plateau validation suite. |
+| `--emit-today-orders` / `--orders-csv` | `False` / `results/today-orders.csv` | Emit ranked RTH bracket orders for `--as-of-date` (default: latest bar in universe). |
 | `--as-of-date` | Latest bar | Decision close date (`YYYY-MM-DD`) for `--emit-today-orders`. |
 | `--positions-csv` | `None` | Live open positions CSV (from `toolchain/fetch-positions.py`) for heat/sector/correlation accounting. |
 | `--peak-equity` | `--capital` | Live account high-water mark ($) for the drawdown circuit breaker in `--emit-today-orders`. |
@@ -272,7 +272,7 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 When running daily between market sessions (using clean daily RTH close bars):
 
 1. **Refresh Quotes & Signals:** Append the latest daily split-adjusted RTH bars with `alpaca-quotes.py`, load into SQL Server, and run `bin/tuxedocat` to update `results/ensemble/`.
-2. **Fetch Live Positions:** Snapshot current Alpaca positions via `toolchain/fetch-positions.py` into `documents/open-positions.csv`.
+2. **Fetch Live Positions:** Snapshot current Alpaca positions via `toolchain/fetch-positions.py` into `results/open-positions.csv`.
 3. **Emit Ranked Daily Orders (with `--refresh-cache`):**
    ```bash
    pydevs/bin/python3 toolchain/portfolio-backtest.py \
@@ -280,12 +280,12 @@ When running daily between market sessions (using clean daily RTH close bars):
      --emit-today-orders \
      --capital <LIVE_ACCOUNT_EQUITY> \
      --peak-equity <ACCOUNT_HIGH_WATER_MARK> \
-     --positions-csv documents/open-positions.csv \
-     --sector-csv documents/sectors.csv \
+     --positions-csv results/open-positions.csv \
+     --sector-csv results/sectors.csv \
      --max-sector-gross 0.30 \
      --max-sector-net 0.25 \
-     --orders-csv documents/today-orders.csv
+     --orders-csv results/today-orders.csv
    ```
    *(Add `--enable-momentum-sleeve` if operating the Dual-Sleeve book.)*
 4. **Execute Core-Session RTH Limit Brackets (`9:31 AM ET`, `extended_hours=False`):**
-   Each row in `documents/today-orders.csv` specifies `Sleeve`, `Symbol`, `Side`, `Qty`, `LimitCollar ($)` (`±0.50%` collar around `RefClose`), `TP ($)`, `SL ($)`, `Risk ($)`, `Sector`, and `OpenGuard` (`SL < Open < TP`). Abort any order whose regular-session opening print violates `OpenGuard` (overnight gap past stop or target).
+   Each row in `results/today-orders.csv` specifies `Sleeve`, `Symbol`, `Side`, `Qty`, `LimitCollar ($)` (`±0.50%` collar around `RefClose`), `TP ($)`, `SL ($)`, `Risk ($)`, `Sector`, and `OpenGuard` (`SL < Open < TP`). Abort any order whose regular-session opening print violates `OpenGuard` (overnight gap past stop or target).

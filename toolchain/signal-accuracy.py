@@ -21,6 +21,16 @@ PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER = "gaussian-pde-matrix-product"
 PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER = "hyperbolic-pde-matrix-product"
 PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER = "gaussian-pde-prime-ratio"
 PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER = "hyperbolic-pde-prime-ratio"
+PLAY_GAUSSIAN_QUATERNION_GENERAL_FILTER = "gaussian-quaternion-general"
+PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER = "hyperbolic-quaternion-general"
+PLAY_GAUSSIAN_QUATERNION_MATRIX_PRODUCT_FILTER = "gaussian-quaternion-matrix-product"
+PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER = "hyperbolic-quaternion-matrix-product"
+PLAY_GAUSSIAN_QUATERNION_PRIME_RATIO_FILTER = "gaussian-quaternion-prime-ratio"
+PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER = "hyperbolic-quaternion-prime-ratio"
+PLAY_GAUSSIAN_QUATERNION_PDE_MATRIX_PRODUCT_FILTER = "gaussian-quaternion-pde-matrix-product"
+PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER = "hyperbolic-quaternion-pde-matrix-product"
+PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER = "gaussian-quaternion-pde-prime-ratio"
+PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER = "hyperbolic-quaternion-pde-prime-ratio"
 PLAY_BASELINE_FILTER = "baseline"
 
 INITIAL_CAPITAL = 15000.0
@@ -75,6 +85,16 @@ FILTER_NAMES = (
     PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
     # PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER,
     PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_QUATERNION_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER,
+    # PLAY_GAUSSIAN_QUATERNION_MATRIX_PRODUCT_FILTER,
+    # PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_QUATERNION_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER,
+    # PLAY_GAUSSIAN_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+    # PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER,
 )
 
 
@@ -621,7 +641,7 @@ def parse_args():
     parser.add_argument(
         "ensemble_output",
         metavar="ensemble-output",
-        help="Path to ensemble output CSV file containing Symbol, Best Generator, and Best Filter (usually documents/ensemble.csv)."
+        help="Path to ensemble output CSV file containing Symbol, Best Generator, and Best Filter (usually results/ensemble.csv)."
     )
     parser.add_argument(
         "input_dir",
@@ -631,7 +651,7 @@ def parse_args():
     parser.add_argument(
         "output_file",
         metavar="output-file",
-        help="Destination path for the signal accuracy results CSV (usually documents/signal-accuracy.csv)."
+        help="Destination path for the signal accuracy results CSV (usually results/signal-accuracy.csv)."
     )        
     parser.add_argument(
         "output_dir",
@@ -659,7 +679,7 @@ def parse_args():
     return parser.parse_args()
 
 
-if __name__ == '__main__': # python3 toolchain/signal-accuracy.py documents/ensemble.csv results/ensemble documents/signal-accuracy.csv results/signals --sort net-pl --sort-order desc
+if __name__ == '__main__': # python3 toolchain/signal-accuracy.py results/ensemble.csv results/ensemble results/signal-accuracy.csv results/signals --sort net-pl --sort-order desc
     args = parse_args()
     process_signal_accuracy(
         ensemble_output=args.ensemble_output,

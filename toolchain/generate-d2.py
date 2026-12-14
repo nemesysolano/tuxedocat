@@ -41,4 +41,4 @@ print("--- Last 10 Values ---")
 print(d2_table.tail(10).to_string(index=False))
 
 # Optional: Export the complete 100-row table to a CSV file
-d2_table.to_csv('documents/d2_constants_2_to_100.csv', index=False)
+d2_table.to_csv('results/d2_constants_2_to_100.csv', index=False)

@@ -9,6 +9,7 @@
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
 #include "filter/PDEAndMatrixTransform.h"
+#include "filter/QuaternionTransform.h"
 #include "filter/Baseline.h"
 
 using namespace std;
@@ -33,6 +34,16 @@ namespace cli {
     const string PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER("hyperbolic-pde-matrix-product");
     const string PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER("gaussian-pde-prime-ratio");
     const string PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER("hyperbolic-pde-prime-ratio");
+    const string PLAY_GAUSSIAN_QUATERNION_GENERAL_FILTER("gaussian-quaternion-general");
+    const string PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER("hyperbolic-quaternion-general");
+    const string PLAY_GAUSSIAN_QUATERNION_MATRIX_PRODUCT_FILTER("gaussian-quaternion-matrix-product");
+    const string PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER("hyperbolic-quaternion-matrix-product");
+    const string PLAY_GAUSSIAN_QUATERNION_PRIME_RATIO_FILTER("gaussian-quaternion-prime-ratio");
+    const string PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER("hyperbolic-quaternion-prime-ratio");
+    const string PLAY_GAUSSIAN_QUATERNION_PDE_MATRIX_PRODUCT_FILTER("gaussian-quaternion-pde-matrix-product");
+    const string PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER("hyperbolic-quaternion-pde-matrix-product");
+    const string PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER("gaussian-quaternion-pde-prime-ratio");
+    const string PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER("hyperbolic-quaternion-pde-prime-ratio");
 
     const set<string> generator_names({PLAY_SMALL_CAPS_STRATEGY, PLAY_ESTIMATED_STDEV_STRATEGY, PLAY_LOG_VARIANCE_STRATEGY});
     const set<string> filter_names({
@@ -46,7 +57,17 @@ namespace cli {
         PLAY_GAUSSIAN_PDE_MATRIX_PRODUCT_FILTER,
         PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
         PLAY_GAUSSIAN_PDE_PRIME_RATIO_FILTER,
-        PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER
+        PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+        PLAY_GAUSSIAN_QUATERNION_GENERAL_FILTER,
+        PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER,
+        PLAY_GAUSSIAN_QUATERNION_MATRIX_PRODUCT_FILTER,
+        PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER,
+        PLAY_GAUSSIAN_QUATERNION_PRIME_RATIO_FILTER,
+        PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER,
+        PLAY_GAUSSIAN_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+        PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+        PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER,
+        PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER
     });
     
     journal_map create_journal_map(const vector<Signal> & signals, const DataFrameFeed & dataframe_feed) {
@@ -120,6 +141,26 @@ namespace cli {
             return make_unique<GaussianPDEPrimeRatioTransform>();
         } else if (name == PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER) {
             return make_unique<HyperbolicPDEPrimeRatioTransform>();
+        } else if (name == PLAY_GAUSSIAN_QUATERNION_GENERAL_FILTER) {
+            return make_unique<GaussianQuaternionGeneralPacket>();
+        } else if (name == PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER) {
+            return make_unique<HyperbolicQuaternionGeneralPacket>();
+        } else if (name == PLAY_GAUSSIAN_QUATERNION_MATRIX_PRODUCT_FILTER) {
+            return make_unique<GaussianQuaternionMatrixProductPacket>();
+        } else if (name == PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER) {
+            return make_unique<HyperbolicQuaternionMatrixProductPacket>();
+        } else if (name == PLAY_GAUSSIAN_QUATERNION_PRIME_RATIO_FILTER) {
+            return make_unique<GaussianQuaternionPrimeRatioPacket>();
+        } else if (name == PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER) {
+            return make_unique<HyperbolicQuaternionPrimeRatioPacket>();
+        } else if (name == PLAY_GAUSSIAN_QUATERNION_PDE_MATRIX_PRODUCT_FILTER) {
+            return make_unique<GaussianQuaternionPDEMatrixProductTransform>();
+        } else if (name == PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER) {
+            return make_unique<HyperbolicQuaternionPDEMatrixProductTransform>();
+        } else if (name == PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER) {
+            return make_unique<GaussianQuaternionPDEPrimeRatioTransform>();
+        } else if (name == PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER) {
+            return make_unique<HyperbolicQuaternionPDEPrimeRatioTransform>();
         }        
         return nullptr;
     }    

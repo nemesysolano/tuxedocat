@@ -31,8 +31,8 @@ from ensemble import (
 
 def load_metadata():
     acc_map = {}
-    if os.path.exists('documents/signal-accuracy.csv'):
-        df_acc = pd.read_csv('documents/signal-accuracy.csv')
+    if os.path.exists('results/signal-accuracy.csv'):
+        df_acc = pd.read_csv('results/signal-accuracy.csv')
         for _, row in df_acc.iterrows():
             sym = str(row['Symbol']).split()[0].strip()
             acc_map[sym] = {
@@ -45,8 +45,8 @@ def load_metadata():
             }
 
     ens_map = {}
-    if os.path.exists('documents/ensemble.csv'):
-        df_ens = pd.read_csv('documents/ensemble.csv')
+    if os.path.exists('results/ensemble.csv'):
+        df_ens = pd.read_csv('results/ensemble.csv')
         for _, row in df_ens.iterrows():
             sym = str(row['Symbol']).strip()
             ens_map[sym] = {

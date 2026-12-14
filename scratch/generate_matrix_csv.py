@@ -57,8 +57,8 @@ def main():
         })
         
     df_matrix = pd.DataFrame(rows)
-    df_matrix.to_csv("documents/daily-best-backtest-matrix.csv", index=False)
-    print("Saved documents/daily-best-backtest-matrix.csv:")
+    df_matrix.to_csv("results/daily-best-backtest-matrix.csv", index=False)
+    print("Saved results/daily-best-backtest-matrix.csv:")
     print(df_matrix[["Configuration", "Total Trades", "Win Rate (%)", "Profit Factor", "Max Drawdown (%)", "Return (%)", "Final Capital ($)"]].to_string(index=False))
 
 if __name__ == '__main__':

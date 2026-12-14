@@ -36,7 +36,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 
 DEFAULT_ENSEMBLE_DIR = str(REPO_ROOT / "results" / "ensemble")
-DEFAULT_REPORT_CSV = str(REPO_ROOT / "documents" / "trading.csv")
+DEFAULT_REPORT_CSV = str(REPO_ROOT / "results" / "trading.csv")
 DEFAULT_RISK_PCT = 0.01            # 1.0% equity risk per trade at SL
 DEFAULT_MAX_POSITION_PCT = 0.05    # 5.0% max notional cap per position (portfolio-backtest sizing)
 DEFAULT_MAX_CONCURRENT = 20        # Maximum concurrent open positions
@@ -463,7 +463,7 @@ def scan_today_signals_directly(
     transform_mode: str = "continuous",
 ) -> list:
     """
-    Directly scan results/ensemble + documents/trading.csv (or ensemble.csv) for today's
+    Directly scan results/ensemble + results/trading.csv (or ensemble.csv) for today's
     active signals across tickers with strictly positive Return (%) (Hist Ret (%) > 0).
     """
     import pandas as pd

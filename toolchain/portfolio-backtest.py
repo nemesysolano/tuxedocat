@@ -54,6 +54,11 @@ from ensemble import (
     PLAY_HYPERBOLIC_PRIME_RATIO_FILTER,
     PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
     PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER,
     LAYER2_DECAY_GAMMA,
     LAYER2_BAYES_PRIOR_N0,
     LAYER2_BAYES_PRIOR_MU0,
@@ -119,7 +124,7 @@ DEFAULT_DIRECTION_MODE = "both"       # Layer 6: Long + bear-regime gated shorts
 DEFAULT_SHORT_REGIME = "bear-sma200"  # Layer 5: Allow SHORT entries only in true macro bear tapes (Mkt < SMA200)
 DEFAULT_LONG_REV_BEAR_GATE = "sma200-neg20"  # Layer 5: Veto LONG REVERSAL falling knives when Mkt < SMA200 & ret20 < 0
 DEFAULT_MAX_STOCK_VOL = 0.60          # Layer 1/4: Cap annualized single-stock trailing 20d vol at 60% (0 disables)
-DEFAULT_REQUIRE_FILTER = PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER  # Layer 3: A/B optimal confirmation filter (pass 'any' to disable)
+DEFAULT_REQUIRE_FILTER = PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER  # Layer 3: A/B optimal confirmation filter (pass 'any' to disable)
 DEFAULT_DD_TIER1_PCT = 8.0            # Layer 5: DD >= 8% halves risk & caps concurrent to 12
 DEFAULT_DD_TIER2_PCT = 12.0           # Layer 5: DD >= 12% throttles risk to 0.25x & requires PDE/High-Conviction
 DEFAULT_REENTRY_COOLDOWN = 5          # Layer 6: 5-day cooldown after SL in same direction
@@ -140,14 +145,29 @@ TRANSFORM_FILTER_NAMES = (
     PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER,
     # "gaussian-pde-prime-ratio",
     PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER,
+    # "gaussian-quaternion-general",
+    PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER,
+    # "gaussian-quaternion-matrix-product",
+    # "hyperbolic-quaternion-matrix-product",
+    # "gaussian-quaternion-prime-ratio",
+    PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER,
+    # "gaussian-quaternion-pde-matrix-product",
+    PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER,
+    # "gaussian-quaternion-pde-prime-ratio",
+    PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER,
 )
 
 TRANSFORM_FAMILY_PAIRS = ()
 
 FILTER_FAMILY_WEIGHTS = {
     PLAY_HYPERBOLIC_PDE_PRIME_RATIO_FILTER: 1.25,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER: 1.25,
     PLAY_HYPERBOLIC_PDE_MATRIX_PRODUCT_FILTER: 1.20,
+    PLAY_HYPERBOLIC_QUATERNION_PDE_MATRIX_PRODUCT_FILTER: 1.20,
     PLAY_HYPERBOLIC_PRIME_RATIO_FILTER: 1.05,
+    PLAY_HYPERBOLIC_QUATERNION_PRIME_RATIO_FILTER: 1.05,
+    PLAY_HYPERBOLIC_QUATERNION_MATRIX_PRODUCT_FILTER: 1.00,
+    PLAY_HYPERBOLIC_QUATERNION_GENERAL_FILTER: 0.95,
     PLAY_HYPERBOLIC_GENERAL_FILTER: 0.90,
 }
 
@@ -945,7 +965,8 @@ def load_symbol_continuous_transform_task(task_tuple):
     if not active_by_bar:
         return None
 
-    total_models = len(GENERATOR_NAMES) * len(TRANSFORM_FILTER_NAMES)
+    present_transform_filters = {f for (_, f, _) in symbol_entries if f != PLAY_BASELINE_FILTER}
+    total_models = max(len(GENERATOR_NAMES) * max(len(present_transform_filters), 1), 1)
     aggregated_signals = {}
 
     for t_idx, entries in active_by_bar.items():
@@ -2492,18 +2513,18 @@ def parse_args():
     parser.add_argument("--refresh-cache", action="store_true", default=False, help="Force rebuild of signal & baseline cache.")
     parser.add_argument("--timeout", default=None, choices=[None, "w", "2w", "3w", "4w"], help="Optional timeout horizon (w, 2w, 3w, 4w).")
     parser.add_argument("--capital", type=float, default=INITIAL_CAPITAL, help="Initial shared capital in USD (default: 15000.0).")
-    parser.add_argument("--output-csv", default="documents/portfolio-backtest.csv", help="Output summary CSV.")
-    parser.add_argument("--output-trades", default="documents/portfolio-trades.csv", help="Output trade log CSV.")
+    parser.add_argument("--output-csv", default="results/portfolio-backtest.csv", help="Output summary CSV.")
+    parser.add_argument("--output-trades", default="results/portfolio-trades.csv", help="Output trade log CSV.")
     parser.add_argument("--output-equity", default=None, help="Optional daily MTM equity curve CSV.")
 
     # Production Validation & Live Daily Order Emitter
     parser.add_argument("--stress-test", action="store_true", default=False, help="Run walk-forward split validation, slippage sensitivity (0-25 bps), and parameter stability plateau checks.")
-    parser.add_argument("--stress-csv", default="documents/portfolio-stress-test.csv", help="Output CSV for --stress-test results.")
+    parser.add_argument("--stress-csv", default="results/portfolio-stress-test.csv", help="Output CSV for --stress-test results.")
     parser.add_argument("--emit-today-orders", action="store_true", default=False, help="Emit the ranked Layers 2-6 daily order blotter for --as-of-date (default: latest bar in universe) respecting live open positions.")
     parser.add_argument("--as-of-date", default=None, help="Decision close date (YYYY-MM-DD) for --emit-today-orders (default: latest date present across loaded symbols).")
     parser.add_argument("--positions-csv", default=None, help="Optional live positions CSV (from fetch-positions.py) for --emit-today-orders heat/sector/correlation accounting.")
     parser.add_argument("--peak-equity", type=float, default=None, help="Optional live account high-water-mark equity ($) for --emit-today-orders drawdown circuit breaker (default: --capital).")
-    parser.add_argument("--orders-csv", default="documents/today-orders.csv", help="Output CSV for --emit-today-orders daily order blotter.")
+    parser.add_argument("--orders-csv", default="results/today-orders.csv", help="Output CSV for --emit-today-orders daily order blotter.")
     return parser.parse_args()
 
 
@@ -2591,7 +2612,7 @@ def emit_today_orders(
     peak_equity: float = None,
     positions_csv: str = None,
     sector_map: dict = None,
-    orders_csv: str = "documents/today-orders.csv",
+    orders_csv: str = "results/today-orders.csv",
     max_position_pct: float = DEFAULT_MAX_POSITION_PCT,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     max_daily_entries: int = DEFAULT_MAX_DAILY_ENTRIES,
@@ -3470,10 +3491,17 @@ def load_or_build_symbols_cache(
     need_directional_layer2: bool = False,
     quiet: bool = False,
 ):
+    present_h_filters = {
+        fil_name
+        for gen_name in GENERATOR_NAMES
+        for fil_name in TRANSFORM_FILTER_NAMES
+        if (ensemble_path / gen_name / fil_name).is_dir()
+    }
+    h_count = len(present_h_filters) if present_h_filters else len(TRANSFORM_FILTER_NAMES)
     if transform_mode == "continuous":
-        cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{len(TRANSFORM_FILTER_NAMES)}"
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{h_count}"
     elif filter_mode == "all":
-        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{len(TRANSFORM_FILTER_NAMES)}"
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{h_count}"
     else:
         cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_{filter_mode}"
     cache_file = ensemble_path / f".signal_sum_cache_{cache_tag}.pkl"

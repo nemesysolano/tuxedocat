@@ -4,6 +4,7 @@
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
 #include "filter/PDEAndMatrixTransform.h"
+#include "filter/QuaternionTransform.h"
 #include "signal/Generator.h"
 #include "stats/distributions.h"
 #include <boost/math/special_functions/bessel.hpp>
@@ -442,8 +443,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // 10. Verify CLI factory wiring (11 active filters; *-fractional removed)
-    assert(cli::filter_names.size() == 11);
+    // 10. Verify CLI factory wiring (21 active filters: 11 complex + 10 quaternion; *-fractional removed)
+    assert(cli::filter_names.size() == 21);
     assert(!cli::filter_names.contains("gaussian-fractional"));
     assert(!cli::filter_names.contains("hyperbolic-fractional"));
     assert(cli::filter_factory("gaussian-fractional") == nullptr);
@@ -459,6 +460,16 @@ int main(int argc, char* argv[]) {
     assert(cli::filter_factory("hyperbolic-pde-matrix-product") != nullptr);
     assert(cli::filter_factory("gaussian-pde-prime-ratio") != nullptr);
     assert(cli::filter_factory("hyperbolic-pde-prime-ratio") != nullptr);
+    assert(cli::filter_factory("gaussian-quaternion-general") != nullptr);
+    assert(cli::filter_factory("hyperbolic-quaternion-general") != nullptr);
+    assert(cli::filter_factory("gaussian-quaternion-matrix-product") != nullptr);
+    assert(cli::filter_factory("hyperbolic-quaternion-matrix-product") != nullptr);
+    assert(cli::filter_factory("gaussian-quaternion-prime-ratio") != nullptr);
+    assert(cli::filter_factory("hyperbolic-quaternion-prime-ratio") != nullptr);
+    assert(cli::filter_factory("gaussian-quaternion-pde-matrix-product") != nullptr);
+    assert(cli::filter_factory("hyperbolic-quaternion-pde-matrix-product") != nullptr);
+    assert(cli::filter_factory("gaussian-quaternion-pde-prime-ratio") != nullptr);
+    assert(cli::filter_factory("hyperbolic-quaternion-pde-prime-ratio") != nullptr);
 
     // 11. Verify 60-bar trailing split-discontinuity guard in strategy::Generator
     {
@@ -483,7 +494,156 @@ int main(int argc, char* argv[]) {
         assert(!strategy::Generator::has_window_split_discontinuity(post_split_tail));
     }
 
-    std::cout << "All MatrixProductPacket (8x7), PrimeRatioTransform (11x9), Formulation C PDEAndMatrixTransform, and Generator split-guard unit tests passed.\n";
+    // 12. Verify QuaternionTransform algebra, complex-adjoint isometry, complex-limit parity, and all 10 Quaternion filters
+    {
+        // 12a. Hamilton product, inverse, conjugation, and non-commutativity
+        const Quaternion qi = QUATERNION_BASIS[1];
+        const Quaternion qj = QUATERNION_BASIS[2];
+        const Quaternion qk = QUATERNION_BASIS[3];
+        const Quaternion ijk = qi * qj * qk;
+        assert(std::abs(ijk.a + 1.0) < 1e-14 && ijk.vec_norm_sq() < 1e-28);
+        assert(((qi * qj) - qk).norm_sq() < 1e-28);
+        assert(((qj * qi) + qk).norm_sq() < 1e-28);
+
+        const Quaternion q_test(1.2, -0.7, 2.3, 0.5);
+        const Quaternion q_id = q_test * q_test.inv();
+        assert(std::abs(q_id.a - 1.0) < 1e-14 && q_id.vec_norm_sq() < 1e-28);
+
+        // 12b. Complex-adjoint chi: H^{m x n} -> C^{2m x 2n} exact isometry & round-trip recovery
+        const std::vector<Quaternion> Q_mat = {
+            Quaternion(1.0,  0.5, -0.3,  0.2), Quaternion(-0.4, 1.1,  0.7, -0.6),
+            Quaternion(0.2, -0.8,  1.3,  0.4), Quaternion( 0.9, 0.3, -0.5,  1.2),
+            Quaternion(-0.6, 0.4,  0.2, -1.1), Quaternion( 0.7, -0.2, 0.9,  0.3)
+        };
+        const std::vector<Quaternion> a_vec = {
+            Quaternion(0.8, -0.3, 0.4, 0.5),
+            Quaternion(-0.2, 0.9, -0.7, 0.1)
+        };
+        std::vector<Quaternion> y_exact(3);
+        for (size_t r = 0; r < 3; ++r) {
+            y_exact[r] = Q_mat[r * 2 + 0] * a_vec[0] + Q_mat[r * 2 + 1] * a_vec[1];
+        }
+        const Eigen::MatrixXcd chi_Q = quaternion_complex_adjoint(Q_mat, 3, 2);
+        const Eigen::VectorXcd chi_a = quaternion_vector_adjoint(a_vec);
+        const Eigen::VectorXcd chi_y = quaternion_vector_adjoint(y_exact);
+        assert((chi_Q * chi_a - chi_y).norm() < 1e-13);
+        const std::vector<Quaternion> a_rec = quaternion_vector_from_adjoint(chi_a);
+        assert(a_rec.size() == 2);
+        assert((a_rec[0] - a_vec[0]).norm() < 1e-14 && (a_rec[1] - a_vec[1]).norm() < 1e-14);
+
+        // 12c. Exact 1-channel complex parity (ch 0 only, axis = i)
+        QuaternionChannelParams ch1;
+        ch1.active[0] = true;
+        ch1.μ[0] = 0.12;
+        ch1.σ[0] = 0.85;
+        const double x_q = -0.37;
+        const Quaternion q_lct = eval_quaternion_lct(0, ch1, QUAT_AXIS_ANCHOR, x_q);
+        const std::complex<double> c_lct = gaussian_lct(0, x_q, ch1.μ[0], ch1.σ[0]);
+        assert(std::abs(q_lct.a - c_lct.real()) < 1e-14 && std::abs(q_lct.b - c_lct.imag()) < 1e-14);
+        assert(std::abs(q_lct.c) < 1e-15 && std::abs(q_lct.d) < 1e-15);
+
+        const Quaternion q_mpt = eval_quaternion_mpt(0, ch1, QUAT_AXIS_ANCHOR, x_q);
+        const std::complex<double> c_mpt = gaussian_mpt(0, x_q, ch1.μ[0], ch1.σ[0]);
+        assert(std::abs(q_mpt.a - c_mpt.real()) < 1e-14 && std::abs(q_mpt.b - c_mpt.imag()) < 1e-14);
+
+        const Quaternion q_prt = eval_quaternion_prt(0, ch1, QUAT_AXIS_ANCHOR, x_q);
+        const std::complex<double> c_prt = gaussian_prt(0, x_q, ch1.μ[0], ch1.σ[0]);
+        assert(std::abs(q_prt.a - c_prt.real()) < 1e-14 && std::abs(q_prt.b - c_prt.imag()) < 1e-14);
+
+        const QuaternionMTransformDerivatives q_md = eval_quaternion_m_derivs(
+            PDE_PRT_RHS_BLOCK, PDE_PRT_RHS_WEYL_SHIFT, PDE_PRT_RHS_C_PREFACTOR, ch1, QUAT_AXIS_ANCHOR, x_q
+        );
+        const MTransformDerivatives c_md = gaussian_m_transform_and_derivs(
+            PDE_PRT_RHS_BLOCK, PDE_PRT_RHS_WEYL_SHIFT, PDE_PRT_RHS_C_PREFACTOR, x_q, ch1.μ[0], ch1.σ[0]
+        );
+        assert(std::abs(q_md.val.a - c_md.val.real()) < 1e-14 && std::abs(q_md.dx.b - c_md.dx.imag()) < 1e-14 && std::abs(q_md.dxx.a - c_md.dxx.real()) < 1e-14);
+
+        // 12d. End-to-end streaming OHLC verification across all 10 Quaternion filters (+ Mode 2 dispersive PDE)
+        auto verify_quat_stream = [](Filter & flt) {
+            const auto t0 = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+            double price = 100.0;
+            size_t solved_count = 0;
+            for (int k = 0; k < 440; ++k) {
+                const auto ts = t0 + std::chrono::hours(24 * k);
+                // Fat-tailed oscillating OHLC series so both Gaussian and NIG (excess kurtosis > 0) solve cleanly
+                const double spike = (k % 23 == 0) ? ((k % 46 == 0) ? 0.045 : -0.042) : 0.0;
+                const double ret = 0.001 + 0.011 * std::sin(0.17 * k) + 0.004 * std::cos(0.31 * k) + spike;
+                const double gap = 0.003 * std::cos(0.23 * k) + ((k % 19 == 0) ? 0.012 : 0.0);
+                const double open_p = price * std::exp(gap);
+                const double close_p = price * std::exp(ret);
+                const double body_hi = std::max(open_p, close_p);
+                const double body_lo = std::min(open_p, close_p);
+                const double high_p = body_hi * (1.0 + 0.006 + 0.004 * std::abs(std::sin(0.29 * k)) + ((k % 17 == 0) ? 0.015 : 0.0));
+                const double low_p  = body_lo * (1.0 - 0.005 - 0.004 * std::abs(std::cos(0.37 * k)) - ((k % 21 == 0) ? 0.014 : 0.0));
+
+                events::MarketEvent me({{"QTEST", data::Bar(ts, "QTEST", open_p, high_p, low_p, close_p, 1000000)}});
+                flt.process_market_event(me);
+
+                const double mu = 0.001 + 0.001 * std::sin(0.05 * k);
+                const double sigma = 0.015 + 0.002 * std::abs(std::cos(0.07 * k));
+                const data::SignalDirection dir = (ret >= 0.0) ? data::SignalDirection::LONG : data::SignalDirection::SHORT;
+                events::Signal sig(
+                    ts, "QTEST", dir, data::SignalReason::CONTINUATION,
+                    mu, sigma, ret, 25, 0.0, close_p * 0.90, close_p * 1.15, -0.05, 0.05, 0.0, close_p, 0.0, 0.0
+                );
+                const auto out = flt.process_signals({sig});
+                assert(out.size() == 1);
+                assert(std::isfinite(out[0].r_squared()) && std::isfinite(out[0].p()) && std::isfinite(out[0].predicted_return()));
+                assert(std::isfinite(out[0].weyl_bias()) && std::isfinite(out[0].spectral_centroid()) && std::isfinite(out[0].coeff_drift()));
+                if (out[0].r_squared() != 0.0) {
+                    ++solved_count;
+                }
+                price = close_p;
+            }
+            assert(solved_count >= 50);
+        };
+
+        GaussianQuaternionGeneralPacket g_qlct;
+        HyperbolicQuaternionGeneralPacket h_qlct;
+        GaussianQuaternionMatrixProductPacket g_qmpt;
+        HyperbolicQuaternionMatrixProductPacket h_qmpt;
+        GaussianQuaternionPrimeRatioPacket g_qprt;
+        HyperbolicQuaternionPrimeRatioPacket h_qprt;
+        GaussianQuaternionPDEMatrixProductTransform g_qmpt_pde_m1;
+        GaussianQuaternionPDEMatrixProductTransform g_qmpt_pde_m2(QuaternionPDESolveMode::FULL_QUATERNION_DISPERSIVE);
+        HyperbolicQuaternionPDEMatrixProductTransform h_qmpt_pde_m1;
+        GaussianQuaternionPDEPrimeRatioTransform g_qprt_pde_m1;
+        GaussianQuaternionPDEPrimeRatioTransform g_qprt_pde_m2(QuaternionPDESolveMode::FULL_QUATERNION_DISPERSIVE);
+        HyperbolicQuaternionPDEPrimeRatioTransform h_qprt_pde_m1;
+
+        assert(g_qmpt_pde_m1.atoms_count() == 7 && g_qmpt_pde_m1.sys_rows() == 9);
+        assert(g_qmpt_pde_m2.atoms_count() == 7 && g_qmpt_pde_m2.sys_rows() == 12);
+        assert(g_qprt_pde_m1.atoms_count() == 9 && g_qprt_pde_m1.sys_rows() == 11);
+        assert(g_qprt_pde_m2.atoms_count() == 9 && g_qprt_pde_m2.sys_rows() == 14);
+
+        verify_quat_stream(g_qlct);
+        verify_quat_stream(h_qlct);
+        verify_quat_stream(g_qmpt);
+        verify_quat_stream(h_qmpt);
+        verify_quat_stream(g_qprt);
+        verify_quat_stream(h_qprt);
+        verify_quat_stream(g_qmpt_pde_m1);
+        verify_quat_stream(g_qmpt_pde_m2);
+        verify_quat_stream(h_qmpt_pde_m1);
+        verify_quat_stream(g_qprt_pde_m1);
+        verify_quat_stream(g_qprt_pde_m2);
+        verify_quat_stream(h_qprt_pde_m1);
+
+        // Mode 1 must keep PDE theta strictly real (vector parts identically 0) and energy share in [0, 1]
+        for (const QuaternionPDETransformBase * m1_flt : {
+            static_cast<const QuaternionPDETransformBase *>(&g_qmpt_pde_m1),
+            static_cast<const QuaternionPDETransformBase *>(&h_qmpt_pde_m1),
+            static_cast<const QuaternionPDETransformBase *>(&g_qprt_pde_m1),
+            static_cast<const QuaternionPDETransformBase *>(&h_qprt_pde_m1)
+        }) {
+            const auto & c = m1_flt->last_coeff();
+            assert(c.valid(m1_flt->atoms_count()));
+            assert(c.A().vec_norm_sq() == 0.0 && c.B().vec_norm_sq() == 0.0 && c.C().vec_norm_sq() == 0.0 && c.D().vec_norm_sq() == 0.0);
+            assert(c.pde_energy_share() >= 0.0 && c.pde_energy_share() <= 1.0);
+        }
+    }
+
+    std::cout << "All MatrixProductPacket (8x7), PrimeRatioTransform (11x9), Formulation C PDEAndMatrixTransform, QuaternionTransform (QLCT/QMPT/QPRT/QMPT-PDE/QPRT-PDE), and Generator split-guard unit tests passed.\n";
     return 0;
 }
 #endif
