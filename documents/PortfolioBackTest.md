@@ -1,6 +1,6 @@
 # Portfolio Backtest & Daily Order Blotter Guide (`portfolio-backtest.py`)
 
-This guide documents how to run, configure, stress-test, and operate [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) — the strictly causal, shared-capital institutional portfolio simulator implementing **Layers 2–6** of [PortfolioContruction.md](PortfolioContruction.md) on top of the **3-sleeve orthogonal engine** (**Complex + Quaternion PDE `h6`**, **Cross-Sectional `6-1-sharpe` Momentum**, and **Monthly `5d` Residual Mean Reversion**) plus **Idle-Cash 3M T-Bill Sweep (`SGOV`/`BIL` proxy)**.
+This guide documents how to run, configure, stress-test, and operate [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) — the strictly causal, shared-capital institutional portfolio simulator implementing **Layers 2–6** of [PortfolioContruction.md](PortfolioContruction.md) on top of the **3-sleeve orthogonal engine** (**Complex + Quaternion PDE `h5`**, **Cross-Sectional `6-1-sharpe` Momentum**, and **Monthly `5d` Residual Mean Reversion**) plus **Idle-Cash 3M T-Bill Sweep (`SGOV`/`BIL` proxy)**.
 
 ---
 
@@ -14,9 +14,9 @@ This guide documents how to run, configure, stress-test, and operate [`toolchain
    pydevs/bin/python3 toolchain/select-portfolio.py --tier core --sectors-csv results/sectors.csv
    ```
 2. **Split-Adjusted Quotes & C++ Signal Generation:**
-   Ensure quotes in SQL Server `QUOTE` are split-adjusted (`Adjustment.SPLIT` in [`toolchain/alpaca-quotes.py`](../toolchain/alpaca-quotes.py)) and `results/ensemble/` has been populated by `bin/tuxedocat` across the 3 generators (`log-return`, `estimated-stdev`, `log-variance`) and 5 folders (`baseline` + `Hyperbolic-Only 4`).
+   Ensure quotes in SQL Server `QUOTE` are split-adjusted (`Adjustment.SPLIT` in [`toolchain/alpaca-quotes.py`](../toolchain/alpaca-quotes.py)) and `results/ensemble/` has been populated by `bin/tuxedocat` across the 3 generators (`normalized-z`, `estimated-stdev`, `log-variance`) and 6 folders (`baseline` + `h5`: 4 Complex Hyperbolic + `hyperbolic-quaternion-pde-matrix-product`).
    - `baseline` CSVs are used **strictly** for causal Layer 2 walk-forward eligibility (`exit_date <= t`) and are **never traded**.
-   - On the first run, `portfolio-backtest.py` builds a binary cache at `results/ensemble/.signal_sum_cache_v3_l2_l5_continuous_h4.pkl`. Subsequent runs load in ~2 seconds.
+   - On the first run, `portfolio-backtest.py` builds a binary cache at `results/ensemble/.signal_sum_cache_v3_l2_l5_continuous_h5.pkl`. Subsequent runs load in ~2 seconds.
    - **Important:** Pass `--refresh-cache` once whenever you regenerate CSVs in `results/ensemble/`.
 
 ---

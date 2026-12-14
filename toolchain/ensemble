@@ -38,7 +38,7 @@ FILTERS=(
     # "gaussian-quaternion-pde-matrix-product"
     "hyperbolic-quaternion-pde-matrix-product"
     # "gaussian-quaternion-pde-prime-ratio"
-    "hyperbolic-quaternion-pde-prime-ratio"
+    # "hyperbolic-quaternion-pde-prime-ratio"
 )
 ENSEMBLE_FOLDER=$(realpath "${SCRIPT_DIR}/../results/ensemble")
 TOOLCHAIN_FOLDER=$(realpath "${SCRIPT_DIR}/../toolchain")

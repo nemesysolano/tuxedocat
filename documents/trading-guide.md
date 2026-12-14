@@ -14,7 +14,7 @@ Run the workflow after market close (session bar $t$) before the next session op
 # 0. (One-time / periodic Layer 1 refresh) Export the liquid core universe & GICS sector map
 pydevs/bin/python3 toolchain/select-portfolio.py --tier core --sectors-csv results/sectors.csv
 
-# 1. Regenerate full unclipped M7 + Quaternion signals into results/ (21 streams: 3 generators × 7 filters)
+# 1. Regenerate full unclipped M7 + Quaternion h5 signals into results/ (18 streams: 3 generators × 6 filters)
 caffeinate -di toolchain/ensemble --generate-input results/ensemble results/ensemble.csv
 
 # 2. Refresh per-symbol signal diagnostics & radar sheet into results/
@@ -26,11 +26,10 @@ pydevs/bin/python3 toolchain/signal-accuracy.py \
     --sort timestamp \
     --sort-order desc
 
-# 3. Rebuild the h6 binary cache and verify the Layers 2-6 portfolio backtest
+# 3. Rebuild the h5 binary cache and verify the Layers 2-6 portfolio backtest
 #    (note: use results/sectors.csv and pass --refresh-cache whenever results/ensemble/ is regenerated)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
     --refresh-cache \
-    --enable-momentum-sleeve \
     --sector-csv results/sectors.csv \
     --max-sector-gross 0.30 \
     --max-sector-net 0.25
@@ -38,7 +37,6 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 # 4. Emit today's Layers 2-6 Production Daily Order Blotter (recommended live/paper trigger)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
     --emit-today-orders \
-    --enable-momentum-sleeve \
     --sector-csv results/sectors.csv \
     --max-sector-gross 0.30 \
     --max-sector-net 0.25
@@ -61,7 +59,7 @@ Every row in `results/signal-accuracy.csv` has passed both historical fee-adjust
 | :--- | :--- | :--- |
 | `Symbol` | Ticker plus channel status (`✅` or `💀`) | Trade **only `✅`** tickers (current reference close remains strictly inside the active `[SL, TP]` channel). Skip `💀`. |
 | `Best Generator` | Winning signal generator (`normalized-z`, `estimated-stdev`, `log-variance`) | Identifies the volatility/moment estimator driving the ticker's historical edge. |
-| `Best Filter` | Winning active transform filter from the **`h6` Hyperbolic + Quaternion PDE** set: 4 Complex (`hyperbolic-general`, `hyperbolic-prime-ratio`, `hyperbolic-pde-matrix-product`, `hyperbolic-pde-prime-ratio`) + 2 Quaternion PDE (`hyperbolic-quaternion-pde-matrix-product`, `hyperbolic-quaternion-pde-prime-ratio`) | Confirms which coherent integral-transform or Quaternion (`ℍ`) PDE filter achieved plurality on this symbol (`baseline` is reserved strictly for causal Layer 2 eligibility and never traded). |
+| `Best Filter` | Winning active transform filter from the **`h5` Hyperbolic + Quaternion PDE** set: 4 Complex (`hyperbolic-general`, `hyperbolic-prime-ratio`, `hyperbolic-pde-matrix-product`, `hyperbolic-pde-prime-ratio`) + 1 Quaternion PDE (`hyperbolic-quaternion-pde-matrix-product`) | Confirms which coherent integral-transform or Quaternion (`ℍ`) PDE filter achieved plurality on this symbol (`baseline` is reserved strictly for causal Layer 2 eligibility and never traded). |
 | `Evaluations` | Count of resolved historical signal windows | Prefer symbols with sufficient sample size (`Evaluations >= 12`). |
 | `Profit Factor` | Historical fee-adjusted gross profit / gross loss | Prefer `Profit Factor >= 1.25` (`>= 1.50` for high-conviction sizing). |
 | `Net P/L` | Historical net profit (`$`) on a `$15,000` base account | Measures historical dollar compounding after all brokerage/regulatory costs. |
@@ -239,13 +237,13 @@ Suppose a row shows `direction = -1`, `reason = REVERSAL`, `window_size = 14`, `
 
 ## 7. Automated Playbook & Portfolio Simulation (`trading.py`, `ensemble.py` & `portfolio-backtest.py`) ##
 
-[`toolchain/trade`](../toolchain/trade), [`toolchain/trading.py`](../toolchain/trading.py), [`toolchain/ensemble`](../toolchain/ensemble), [`toolchain/ensemble.py`](../toolchain/ensemble.py), and [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) automate the execution rules in Sections 2–5 across the **21-stream `(generator, filter)` ensemble** (`3` generators × `(1 baseline + 6 active h6 transform filters)`) in strictly causal walk-forward simulations.
+[`toolchain/trade`](../toolchain/trade), [`toolchain/trading.py`](../toolchain/trading.py), [`toolchain/ensemble`](../toolchain/ensemble), [`toolchain/ensemble.py`](../toolchain/ensemble.py), and [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) automate the execution rules in Sections 2–5 across the **18-stream `(generator, filter)` ensemble** (`3` generators × `(1 baseline + 5 active h5 transform filters)`) in strictly causal walk-forward simulations.
 
 ### Continuous Complex & Quaternion (`ℍ`) Transform Layer ###
 
-Rather than reducing the 6 active Hyperbolic + Quaternion PDE filters (`hyperbolic-general`, `hyperbolic-prime-ratio`, `hyperbolic-pde-matrix-product`, `hyperbolic-pde-prime-ratio`, `hyperbolic-quaternion-pde-matrix-product`, and `hyperbolic-quaternion-pde-prime-ratio`) to an unranked binary pass/fail bit — or letting unfiltered `baseline` signals bypass the transform filters — `continuous` mode (default across `trading.py`, `ensemble.py`, and `portfolio-backtest.py`) reserves `baseline` strictly for **Layer 2 causal walk-forward eligibility** (`--l2-min-pf 1.00`, `exit_date <= t`) and layers the full continuous transform state **on top of** strict coherence + tail confirmation (`R^2 > 0.95` and `p > 0.875` / `p < 0.125`):
+Rather than reducing the 5 active Hyperbolic + Quaternion PDE filters (`hyperbolic-general`, `hyperbolic-prime-ratio`, `hyperbolic-pde-matrix-product`, `hyperbolic-pde-prime-ratio`, and `hyperbolic-quaternion-pde-matrix-product`) to an unranked binary pass/fail bit — or letting unfiltered `baseline` signals bypass the transform filters — `continuous` mode (default across `trading.py`, `ensemble.py`, and `portfolio-backtest.py`) reserves `baseline` strictly for **Layer 2 causal walk-forward eligibility** (`--l2-min-pf 1.00`, `exit_date <= t`) and layers the full continuous transform state **on top of** strict coherence + tail confirmation (`R^2 > 0.95` and `p > 0.875` / `p < 0.125`):
 
-1. **All-Filter Signed Consensus (`sign(sum(all filter signals))`)**: In `portfolio-backtest.py`, direction and admission use signed voting across all 6 active Complex + Quaternion transform filters (`--require-filter any --min-filter-votes 5` out of `6 × 3 = 18` max stream votes) rather than hardcoding a single required filter, breaking ties with the continuous transform-state edge score.
+1. **All-Filter Signed Consensus (`sign(sum(all filter signals))`)**: In `portfolio-backtest.py`, direction and admission use signed voting across all 5 active Complex + Quaternion transform filters (`--require-filter any --min-filter-votes 5` = unanimous 5-of-5 filter agreement) rather than hardcoding a single required filter, breaking ties with the continuous transform-state edge score.
 2. **Coherent Counter-Move Veto (`predicted_return`)**: Rejects entries when the coherence-weighted forward Fourier return forecast strongly opposes the trade direction: $(d \cdot \hat{r}_{t+1}) / \sigma < -0.50$.
 3. **Structural-Break Guardrail (`coeff_drift`)**: Aborts candidates during severe basis instability ($\|\Delta\boldsymbol{\alpha}\|_2 / \|\boldsymbol{\alpha}\|_2 > 6.0$) and applies smooth stability damping $(1 + 0.15 \cdot \text{drift})^{-1}$ to candidate scores and leverage.
 4. **Causally Centered Weyl Phase-Space Asymmetry (`weyl_bias`)**: Subtracts each symbol's strictly causal running mean of `weyl_bias` (using prior bars `< t`) before directional scoring so the static negative baseline of MPT/PRT dictionaries never biases rankings toward `SHORT` over `LONG`.
@@ -268,10 +266,9 @@ pydevs/bin/python3 toolchain/signal-accuracy.py \
     --sort timestamp \
     --sort-order desc
 
-# 3. Rebuild h6 cache and run the Layers 2-6 institutional portfolio backtest ($15k base, GICS sector caps)
+# 3. Rebuild h5 cache and run the Layers 2-6 institutional portfolio backtest ($15k base, GICS sector caps)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
     --refresh-cache \
-    --enable-momentum-sleeve \
     --sector-csv results/sectors.csv \
     --max-sector-gross 0.30 \
     --max-sector-net 0.25
@@ -279,7 +276,6 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 # 4. Emit today's Layers 2-6 Production Daily Order Blotter (prints blotter only; no backtest stats)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
     --emit-today-orders \
-    --enable-momentum-sleeve \
     --sector-csv results/sectors.csv \
     --max-sector-gross 0.30 \
     --max-sector-net 0.25
@@ -287,7 +283,6 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 # 5. Run the 16-scenario production stress test (walk-forward splits, slippage sensitivity, parameter stability)
 pydevs/bin/python3 toolchain/portfolio-backtest.py \
     --stress-test \
-    --enable-momentum-sleeve \
     --sector-csv results/sectors.csv \
     --max-sector-gross 0.30 \
     --max-sector-net 0.25
@@ -299,7 +294,7 @@ toolchain/trade results/ensemble results/trading.csv --notify-today
 ### Optional Flags ###
 
 - **`toolchain/trade` / `toolchain/trading.py`** and **`toolchain/ensemble` / `toolchain/ensemble.py`**:
-  - `--generate-input` (first flag on `toolchain/trade` or `toolchain/ensemble`): Rebuilds `bin/tuxedocat` and regenerates all `3 × 7 = 21` `(generator, filter)` CSV directories under `results/ensemble/` before running the simulation.
+  - `--generate-input` (first flag on `toolchain/trade` or `toolchain/ensemble`): Rebuilds `bin/tuxedocat` and regenerates all `3 × 6 = 18` `(generator, filter)` CSV directories under `results/ensemble/` before running the simulation.
   - `--transform-mode {continuous,binary,binary-strict}` (default: `continuous`): Selects full continuous transform-state mode (excluding raw `baseline`), strict binary mask across the 6 active transform filters only, or legacy binary mode (including `baseline`).
   - `--notify-today`: Prints actionable signals generated on today's session bar $t$ **only for tickers with positive `Hist Ret (%)` (`> 0`)**, ready for execution at next open ($t + 1$), including `Reason`, `Entry Plan`, `TP ($)`, `SL ($)`, continuous transform diagnostics (`R^2`, `PredRet (%)`, `Weyl`, `Nu`, `Drift`), and historical performance (`Hist Win (%)`, `Hist PF`, `Hist DD (%)`, `Hist Ret (%)`).
   - `--barrier-mode {m7,legacy}` (default: `m7`) and `--no-drift-barriers`: Controls `M7_PARAMETRIC` scaling and the GBM drift shift $\exp(\operatorname{clip}(\mu \cdot W, -0.20, +0.20))$ for ablation testing.
