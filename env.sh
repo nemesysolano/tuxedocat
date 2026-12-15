@@ -2,7 +2,10 @@
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]:-$0}"; )" &> /dev/null && pwd 2> /dev/null; )"
 TOOLCHAIN_PATH="${SCRIPT_DIR}/toolchain"
 PYTHON_ENV="${SCRIPT_DIR}/pydevs"
-
+export CACHE_DIR="/Volumes/APPFS256USB/cache"
+if [ -d "$(dirname "${CACHE_DIR}")" ]; then
+    mkdir -p "${CACHE_DIR}" 2>/dev/null || true
+fi
 if [ ! -d "${PYTHON_ENV}" ]; then
     python3 -m venv "${PYTHON_ENV}"   
     source "${PYTHON_ENV}/bin/activate" 

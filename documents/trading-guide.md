@@ -380,20 +380,28 @@ toolchain/place-order AAPL BUY 10 250.00 200.00 --dry-run
 
 ### Full Clean and Regeneration Command Sequence ###
 
-1) Regenerate full unclipped M7 + Quaternion signals into results/
+1) Regenerate full unclipped M7 + Quaternion (`h5`) signals into `results/`
 ```bash
 caffeinate -di toolchain/ensemble --generate-input results/ensemble results/ensemble.csv
 ```
 
-2) Refresh signal-accuracy into results/
-``` bash
+2) Refresh signal-accuracy into `results/`
+```bash
 pydevs/bin/python3 toolchain/signal-accuracy.py \
   results/ensemble.csv results/ensemble results/signal-accuracy.csv results/signals \
   --sort timestamp --sort-order desc
 ```
 
-3) Rebuild h6 cache and run portfolio backtest (note: results/sectors.csv + --refresh-cache)
+3) Rebuild `h5` cache and run portfolio backtest (Momentum, Residual MR, 4F-MNIG `tilt`, and 3M T-Bill sweep are ON by default)
 ```bash
-pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache --enable-momentum-sleeve \
+pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache \
+  --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25 \
+  --output-equity results/portfolio-equity.csv
+```
+
+4) Emit today's RTH order blotter (`results/today-orders.csv`)
+```bash
+pydevs/bin/python3 toolchain/portfolio-backtest.py --emit-today-orders \
   --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 ```
+*(For live trading, pass `--capital <equity> --peak-equity <hwm> --positions-csv results/open-positions.csv`.)*

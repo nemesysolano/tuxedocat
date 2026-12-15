@@ -232,6 +232,9 @@ Both default Standalone PDE and Dual-Sleeve configurations pass **16/16** stress
 | `--target-vol` | `0.12` | Annualized portfolio volatility target (`12%`). |
 | `--vol-m-eff` | `8.0` | Effective independent positions $M_{\text{eff}}$ in vol-parity sizing. |
 | `--no-vol-target` | Vol target enabled | Disable the volatility-parity sizing ceiling. |
+| `--mnig4f-mode` | `tilt` | 4-Factor Cross-Sectional 4D MNIG engine (`r_idio, r_sec, r_mkt, Δln σ_mkt`) on PDE sleeve: `tilt` (default, conviction risk sizing), `tilt-rescue` (tilt + idiosyncratic-leader LONG rescue), `gate` (strict regime veto), or `off`. |
+| `--mnig4f-window` | `60` | Causal trailing lookback bars for Bessel-free 4D MNIG EM fit. |
+| `--mnig4f-high-mult` / `--mnig4f-low-mult` | `1.25` / `0.75` | Risk-sizing multipliers on high-conviction (`LONG` with `mkt_drift < 0` or `SHORT` with `w_shock >= 1.25`) vs. complement/rescued setups. |
 
 ### 4.6 Layer 5 & Layer 6 — Exposure, Sector, Correlation, Regime, Drawdown & Costs
 

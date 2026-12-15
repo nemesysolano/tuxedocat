@@ -122,6 +122,14 @@ DEFAULT_MR_MKT_DIP = -0.02            # Orthogonal Sleeve #3: Market 5d drawdown
 DEFAULT_MR_MAX_VOL = 0.25             # Orthogonal Sleeve #3: Max 20d annualized vol cap for 'low-vol' defensive quality (25%)
 DEFAULT_CASH_YIELD_MODE = "tbill"     # Idle-cash Treasury sweep: 'tbill' (historical 3M T-bill net yield), 'fixed', or 'off'
 DEFAULT_CASH_YIELD_RATE = 0.04        # Annualized cash yield used only when --cash-yield-mode fixed (4.0%)
+DEFAULT_MNIG4F_MODE = "tilt"          # Layer 3/4 4-Factor 4D MNIG engine: 'tilt' (default), 'tilt-rescue', 'gate', or 'off'
+DEFAULT_MNIG4F_WINDOW = 60            # Causal trailing bars for Bessel-free 4D MNIG EM fit
+DEFAULT_MNIG4F_HIGH_MULT = 1.25       # Risk multiplier on high-conviction 4-factor regime setups
+DEFAULT_MNIG4F_LOW_MULT = 0.75        # Risk multiplier on non-high-conviction (or rescued) setups
+DEFAULT_ACH_OSC_MODE = "gate"         # Layer 3 4-Oscillator Signed ACH(q') engine: 'gate' (default), 'gate-rsi', 'tilt', or 'off'
+DEFAULT_ACH_OSC_WINDOW = 60           # Causal trailing bars for 4-oscillator Signed ACH(q') fit
+DEFAULT_ACH_OSC_VOL_MAX = 0.65        # Max ACH spherical vol-expansion probability P(q'_vol <= q'_{t,vol}) allowed in 'gate'/'gate-rsi'
+DEFAULT_ACH_OSC_RSI_MAX = 0.60        # Max ACH RSI-reversal probability allowed in 'gate-rsi' mode
 
 # Historical annualized US 3-Month T-Bill yield (SGOV/BIL proxy, net of ~10 bps ETF expense ratio)
 HISTORICAL_TBILL_NET_YIELD = {
@@ -848,7 +856,7 @@ def load_symbol_continuous_transform_task(task_tuple):
         if base_path is None:
             continue
         try:
-            with open(base_path, "r", encoding="utf-8") as f:
+            with open(base_path, "r", encoding="utf-8", buffering=262144) as f:
                 header_line = f.readline()
                 if not header_line:
                     continue
@@ -891,6 +899,8 @@ def load_symbol_continuous_transform_task(task_tuple):
                 else:
                     def _iter_base(fh):
                         for line in fh:
+                            if ",0,NONE," in line:
+                                continue
                             if ",0," in line:
                                 parts = line.rstrip("\r\n").split(",")
                                 if len(parts) <= i_xmax or parts[i_sig] == "0":
@@ -945,13 +955,16 @@ def load_symbol_continuous_transform_task(task_tuple):
     # Parse continuous transform diagnostics from active non-baseline transform filters
     tstate_by_gen_bar = defaultdict(dict)
     for gen_name, target_bars in bars_by_gen.items():
+        if not target_bars:
+            continue
+        target_date_to_idx = {timestamps[idx]: idx for idx in target_bars}
         fil_map = by_gen[gen_name]
         for fil_name in TRANSFORM_FILTER_NAMES:
             csv_path = fil_map.get(fil_name)
             if csv_path is None:
                 continue
             try:
-                with open(csv_path, "r", encoding="utf-8") as f:
+                with open(csv_path, "r", encoding="utf-8", buffering=262144) as f:
                     header_line = f.readline()
                     if not header_line:
                         continue
@@ -968,14 +981,26 @@ def load_symbol_continuous_transform_task(task_tuple):
                     i_spec = col_idx["spectral_centroid"]
                     i_drift = col_idx["coeff_drift"]
                     max_col = max(i_ts, i_sig, i_p, i_r2, i_pred, i_weyl, i_spec, i_drift)
+                    fast_ts = (i_ts == 1)
 
                     for line in f:
-                        parts = line.rstrip("\r\n").split(",")
-                        if len(parts) <= max_col:
-                            continue
-                        t_idx = ts_to_idx.get(parts[i_ts][:10])
-                        if t_idx not in target_bars:
-                            continue
+                        if fast_ts:
+                            c1 = line.find(",")
+                            if c1 < 0:
+                                continue
+                            t_idx = target_date_to_idx.get(line[c1 + 1 : c1 + 11])
+                            if t_idx is None:
+                                continue
+                            parts = line.rstrip("\r\n").split(",")
+                            if len(parts) <= max_col:
+                                continue
+                        else:
+                            parts = line.rstrip("\r\n").split(",")
+                            if len(parts) <= max_col:
+                                continue
+                            t_idx = target_date_to_idx.get(parts[i_ts][:10])
+                            if t_idx is None:
+                                continue
                         spec_c = float(parts[i_spec])
                         if not np.isfinite(spec_c) or spec_c <= 0.0:
                             continue
@@ -1287,6 +1312,552 @@ def build_aligned_market_matrices(symbols_dict: dict, sorted_dates: list):
     )
 
 
+def _fit_mnig4d_em(X: np.ndarray, eps_shrink: float = 0.05, n_iter: int = 15):
+    """
+    Bessel-free exact EM estimator for 4D Multivariate Normal Inverse Gaussian
+    (lambda = -1/2, delta = 1, p = 4) in H ~= R^4 (see QuaternionTransform.md).
+    """
+    m = len(X)
+    xbar = np.mean(X, axis=0)
+    mu = xbar.copy()
+    xc = X - xbar[None, :]
+    S = (xc.T @ xc) / m
+    diag_s = np.diag(np.maximum(np.diag(S), 1e-10))
+    S = (1.0 - eps_shrink) * S + eps_shrink * diag_s
+    gskew = np.zeros(4, dtype=np.float64)
+    gbar = 1.0
+
+    for _ in range(n_iter):
+        S_inv = np.linalg.inv(S)
+        D = X - mu[None, :]
+        chi = 1.0 + np.maximum(np.einsum("ij,jk,ik->i", D, S_inv, D), 0.0)
+        psi = max(gbar * gbar + float(gskew @ S_inv @ gskew), 1e-10)
+        z = np.sqrt(chi * psi)
+        denom = z * z + 3.0 * z + 3.0
+        eta = chi * (z + 1.0) / denom
+        delta_i = (z * z * z + 6.0 * z * z + 15.0 * z + 15.0) / (chi * denom)
+
+        eta_bar = float(np.mean(eta))
+        del_bar = float(np.mean(delta_i))
+
+        gbar = min(max(1.0 / max(eta_bar, 1e-4), 0.05), 50.0)
+        denom_ed = max(eta_bar * del_bar - 1.0, 1e-4)
+        gskew = np.mean(delta_i[:, None] * (xbar[None, :] - X), axis=0) / denom_ed
+        mu = xbar - eta_bar * gskew
+
+        D_new = X - mu[None, :]
+        S_em = ((D_new.T * delta_i) @ D_new) / m - eta_bar * np.outer(gskew, gskew)
+        S_em = 0.5 * (S_em + S_em.T)
+        ev, evec = np.linalg.eigh(S_em)
+        S_em = (evec * np.maximum(ev, 1e-10)) @ evec.T
+        S = (1.0 - eps_shrink) * S_em + eps_shrink * np.diag(np.diag(S_em))
+
+    return mu, S, gskew, gbar
+
+
+class FourFactorMNIGEngine:
+    """
+    Strictly causal 4-Factor Cross-Sectional Quaternion MNIG engine:
+      q_{i,t}^4F = (r_idio, r_sector_excess, r_mkt, d_logvol_mkt) in R^4.
+    Lazily fits Bessel-free 4D MNIG EM on [g_idx - window, g_idx - 1] and caches
+    (sym, g_idx) results so repeated stress-test runs incur zero recomputation.
+    """
+
+    def __init__(
+        self,
+        sym_to_row: dict,
+        ret_mat: np.ndarray,
+        sector_map: dict = None,
+        window: int = DEFAULT_MNIG4F_WINDOW,
+        eps_shrink: float = 0.05,
+        n_iter: int = 15,
+    ):
+        self.sym_to_row = sym_to_row
+        self.window = max(int(window), 30)
+        self.eps_shrink = float(eps_shrink)
+        self.n_iter = max(int(n_iter), 8)
+        self._memo = {}
+
+        # Load fallback peer sector map from results/sectors.csv if caller did not pass --sector-csv
+        peer_map = dict(sector_map) if sector_map else {}
+        if not peer_map:
+            default_sec_csv = REPO_ROOT / "results/sectors.csv"
+            if default_sec_csv.is_file():
+                peer_map = load_sector_map(str(default_sec_csv))
+
+        n_syms, n_dates = ret_mat.shape
+        raw_ret = ret_mat.astype(np.float64)
+        valid_r = np.isfinite(raw_ret) & (raw_ret > -0.49) & (raw_ret < 0.50)
+        log_ret = np.full((n_syms, n_dates), np.nan, dtype=np.float64)
+        log_ret[valid_r] = np.log1p(raw_ret[valid_r])
+        self.log_ret = log_ret
+
+        # Causal equal-weight market log-return and 10d vol-of-vol shock
+        with np.errstate(all="ignore"):
+            mkt_cnt = np.sum(valid_r, axis=0)
+            mkt_lr = np.where(mkt_cnt >= 50, np.nanmean(log_ret, axis=0), np.nan)
+        self.mkt_lr = mkt_lr
+
+        vol10 = np.full(n_dates, np.nan, dtype=np.float64)
+        for j in range(10, n_dates):
+            seg = mkt_lr[j - 9 : j + 1]
+            if np.all(np.isfinite(seg)):
+                vol10[j] = max(float(np.std(seg)), 1e-4)
+        dlogvol = np.full(n_dates, np.nan, dtype=np.float64)
+        for j in range(11, n_dates):
+            if np.isfinite(vol10[j]) and np.isfinite(vol10[j - 1]):
+                dlogvol[j] = math.log(vol10[j] / vol10[j - 1])
+        self.mkt_dlogvol = dlogvol
+
+        # Precompute sector sums & counts per date for O(1) leave-one-out sector mean
+        sectors = sorted(set(peer_map.values()))
+        sec_to_idx = {s: idx for idx, s in enumerate(sectors)}
+        self.row_to_sec = np.full(n_syms, -1, dtype=np.int32)
+        for sym, row_i in sym_to_row.items():
+            s = peer_map.get(sym)
+            if s in sec_to_idx:
+                self.row_to_sec[row_i] = sec_to_idx[s]
+
+        n_secs = len(sectors)
+        self.sec_sum = np.zeros((n_secs, n_dates), dtype=np.float64)
+        self.sec_cnt = np.zeros((n_secs, n_dates), dtype=np.int32)
+        for s_idx in range(n_secs):
+            rows_s = np.where(self.row_to_sec == s_idx)[0]
+            if len(rows_s) == 0:
+                continue
+            sub_lr = log_ret[rows_s]
+            sub_v = np.isfinite(sub_lr)
+            self.sec_cnt[s_idx] = np.sum(sub_v, axis=0)
+            self.sec_sum[s_idx] = np.where(self.sec_cnt[s_idx] > 0, np.nansum(sub_lr, axis=0), 0.0)
+
+    def evaluate(self, sym: str, g_idx: int):
+        """Return (drift_idio, drift_sec, drift_mkt, w_shock, maha2) strictly causally at g_idx."""
+        key = (sym, g_idx)
+        if key in self._memo:
+            return self._memo[key]
+
+        row_i = self.sym_to_row.get(sym)
+        if row_i is None or g_idx < self.window + 12:
+            self._memo[key] = None
+            return None
+        s_idx = int(self.row_to_sec[row_i])
+        if s_idx < 0:
+            self._memo[key] = None
+            return None
+
+        j0 = g_idx - self.window
+        j1 = g_idx + 1  # inclusive of g_idx; [j0:g_idx] is fit window, g_idx is out-of-sample shock bar
+        rs = self.log_ret[row_i, j0:j1]
+        rm = self.mkt_lr[j0:j1]
+        dv = self.mkt_dlogvol[j0:j1]
+        sc_sum = self.sec_sum[s_idx, j0:j1]
+        sc_cnt = self.sec_cnt[s_idx, j0:j1]
+
+        ok = np.isfinite(rs) & np.isfinite(rm) & np.isfinite(dv) & (sc_cnt >= 3)
+        if not ok[-1] or int(np.sum(ok[:-1])) < max(30, self.window // 2):
+            self._memo[key] = None
+            return None
+
+        sec_raw = np.where(ok, (sc_sum - np.where(ok, rs, 0.0)) / np.maximum(sc_cnt - 1, 1), np.nan)
+        X_all = np.column_stack([rs - sec_raw, sec_raw - rm, rm, dv])
+        X_p = X_all[:-1][ok[:-1]]
+        x_t = X_all[-1]
+
+        try:
+            mu, S, gskew, gbar = _fit_mnig4d_em(X_p, eps_shrink=self.eps_shrink, n_iter=self.n_iter)
+            S_inv = np.linalg.inv(S)
+            d_t = x_t - mu
+            maha2 = max(float(d_t @ S_inv @ d_t), 0.0)
+            chi_t = 1.0 + maha2
+            beta = S_inv @ gskew
+            psi = max(gbar * gbar + float(gskew @ beta), 1e-10)
+            alpha = math.sqrt(psi)
+            z_t = alpha * math.sqrt(chi_t)
+            w_post = chi_t * (z_t + 1.0) / (z_t * z_t + 3.0 * z_t + 3.0)
+            w_prior = 1.0 / max(gbar, 1e-4)
+            w_shock = w_post / max(w_prior, 1e-6)
+
+            e_vec = mu + w_prior * gskew
+            var_vec = np.maximum(w_prior * np.diag(S) + (1.0 / (gbar ** 3)) * (gskew ** 2), 1e-12)
+            drift_z = e_vec / np.sqrt(var_vec)
+            res = (float(drift_z[0]), float(drift_z[1]), float(drift_z[2]), float(w_shock), float(maha2))
+        except Exception:
+            res = None
+
+        self._memo[key] = res
+        return res
+
+    def assess_candidate(
+        self,
+        sym: str,
+        g_idx: int,
+        direction: int,
+        mode: str,
+        high_mult: float = DEFAULT_MNIG4F_HIGH_MULT,
+        low_mult: float = DEFAULT_MNIG4F_LOW_MULT,
+    ):
+        """Return (allow, risk_mult, score_bonus, can_rescue, tag)."""
+        if mode == "off":
+            return True, 1.0, 0.0, False, "OFF"
+        st = self.evaluate(sym, g_idx)
+        if st is None:
+            return True, 1.0, 0.0, False, "4F_NA"
+        drift_idio, _drift_sec, drift_mkt, w_shock, _maha2 = st
+        is_high = (drift_mkt < 0.0) if direction == 1 else (w_shock >= 1.25)
+        can_rescue = (direction == 1) and (drift_idio > 0.0) and (drift_mkt < 0.0)
+        if mode == "gate":
+            return is_high, 1.0, (0.10 if is_high else 0.0), False, ("4F_PASS" if is_high else "4F_VETO")
+        if mode == "tilt":
+            return True, (high_mult if is_high else low_mult), (0.10 if is_high else 0.0), False, ("4F_HIGH" if is_high else "4F_LOW")
+        if mode == "tilt-rescue":
+            return True, (high_mult if is_high else low_mult), (0.10 if is_high else 0.0), can_rescue, ("4F_HIGH" if is_high else "4F_LOW")
+        return True, 1.0, 0.0, False, "OFF"
+
+
+def _wilder_ema(arr: np.ndarray, span: int) -> np.ndarray:
+    """Pure-NumPy Wilder exponential moving average (alpha = 1 / span, adjust=False)."""
+    alpha = 1.0 / float(span)
+    one_m = 1.0 - alpha
+    out = np.empty(len(arr), dtype=np.float64)
+    if len(arr) == 0:
+        return out
+    out[0] = float(arr[0])
+    for i in range(1, len(arr)):
+        out[i] = alpha * float(arr[i]) + one_m * out[i - 1]
+    return out
+
+
+def _make_ach_fib_sphere(n_pts: int = 64) -> np.ndarray:
+    idx = np.arange(n_pts, dtype=np.float64) + 0.5
+    cos_t = 1.0 - 2.0 * idx / n_pts
+    sin_t = np.sqrt(np.maximum(0.0, 1.0 - cos_t * cos_t))
+    golden = np.pi * (1.0 + np.sqrt(5.0)) * idx
+    return np.column_stack([sin_t * np.cos(golden), sin_t * np.sin(golden), cos_t])
+
+
+_ACH_FIB_S2 = _make_ach_fib_sphere(64)
+_ACH_E0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)  # RSI14
+_ACH_E2 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)  # ln(ATR14 / ATR60)
+
+
+def _ach_f_rho(phi: float, rho: float) -> float:
+    c = math.cos(phi)
+    ct = max(-1.0, min(1.0, (c - rho) / (1.0 - rho * c)))
+    th = math.acos(ct)
+    s = math.sin(th)
+    return (th - s * ct + (2.0 / 3.0) * rho * (s * s * s)) / math.pi
+
+
+def _ach_hemisphere_prob(w: np.ndarray, S: np.ndarray, b: np.ndarray) -> float:
+    bSb = min(float(b @ S @ b), 0.999999)
+    wSw = float(w @ S @ w)
+    if wSw <= 1e-18:
+        return 0.5
+    u = float(w @ S @ b) / (math.sqrt(wSw) * math.sqrt(1.0 - bSb))
+    u2 = u * u
+    return 0.5 + (math.atan(u) + (u * (u2 + 5.0 / 3.0)) / ((1.0 + u2) ** 2)) / math.pi
+
+
+def _ach_cap_prob(
+    w: np.ndarray,
+    tau: float,
+    L: np.ndarray,
+    b_hat: np.ndarray,
+    B_perp: np.ndarray,
+    rho: float,
+    S: np.ndarray,
+    b: np.ndarray,
+) -> float:
+    """Exact-ray Mobius spherical-cap tail probability P(w^T q' > tau) under Signed ACH(Sigma, beta, 1)."""
+    if tau >= 1.0 - 1e-12:
+        return 0.0
+    if tau <= -1.0 + 1e-12:
+        return 1.0
+    if abs(tau) < 1e-12:
+        return _ach_hemisphere_prob(w, S, b)
+    if tau < 0.0:
+        return 1.0 - _ach_cap_prob(-w, -tau, L, b_hat, B_perp, rho, S, b)
+
+    D = _ACH_FIB_S2 @ B_perp.T
+    p0 = L @ b_hat
+    Pd = D @ L.T
+    l0 = float(w @ p0)
+    ld = Pd @ w
+    n00 = float(p0 @ p0)
+    n0d = Pd @ p0
+    ndd = np.einsum("ij,ij->i", Pd, Pd)
+
+    t2 = tau * tau
+    A = l0 * l0 - t2 * n00
+    B = l0 * ld - t2 * n0d
+    C = ld * ld - t2 * ndd
+
+    inf_val = float("inf")
+    half_pi = 0.5 * math.pi
+    total = 0.0
+    for i in range(len(_ACH_FIB_S2)):
+        bi = float(B[i])
+        ci = float(C[i])
+        ldi = float(ld[i])
+        if abs(l0) < 1e-15:
+            if ldi <= 0.0:
+                continue
+            lin_lo, lin_hi = -inf_val, inf_val
+        elif l0 > 0.0:
+            lin_lo, lin_hi = -ldi / l0, inf_val
+        else:
+            lin_lo, lin_hi = -inf_val, -ldi / l0
+        disc = bi * bi - A * ci
+        if abs(A) < 1e-15:
+            if abs(bi) < 1e-15:
+                if ci <= 0.0:
+                    continue
+                ivs = ((-inf_val, inf_val),)
+            elif bi > 0.0:
+                ivs = ((-ci / (2.0 * bi), inf_val),)
+            else:
+                ivs = ((-inf_val, -ci / (2.0 * bi)),)
+        elif A > 0.0:
+            if disc <= 0.0:
+                ivs = ((-inf_val, inf_val),)
+            else:
+                sd = math.sqrt(disc)
+                ivs = ((-inf_val, (-bi - sd) / A), ((-bi + sd) / A, inf_val))
+        else:
+            if disc <= 0.0:
+                continue
+            sd = math.sqrt(disc)
+            ivs = (((-bi + sd) / A, (-bi - sd) / A),)
+        for qlo, qhi in ivs:
+            alo = qlo if qlo > lin_lo else lin_lo
+            bhi = qhi if qhi < lin_hi else lin_hi
+            if bhi > alo:
+                phi1 = 0.0 if math.isinf(bhi) and bhi > 0 else (math.pi if math.isinf(bhi) else half_pi - math.atan(bhi))
+                phi2 = math.pi if math.isinf(alo) and alo < 0 else (0.0 if math.isinf(alo) else half_pi - math.atan(alo))
+                total += _ach_f_rho(phi2, rho) - _ach_f_rho(phi1, rho)
+    return min(max(total / len(_ACH_FIB_S2), 0.0), 1.0)
+
+
+def _fit_ach4d(Q: np.ndarray, eps_shrink: float = 0.05, n_outer: int = 10):
+    """Regularized Tyler scatter + damped-Newton Signed ACH(Sigma, beta, 1) MLE on S^3."""
+    M = len(Q)
+    S = np.eye(4, dtype=np.float64)
+    I4 = np.eye(4, dtype=np.float64)
+    for _ in range(8):
+        S_inv = np.linalg.inv(S)
+        quad = np.maximum(np.einsum("ij,jk,ik->i", Q, S_inv, Q), 1e-12)
+        St = (1.0 - eps_shrink) * (4.0 / M) * ((Q.T / quad) @ Q) + eps_shrink * I4
+        S = 4.0 * St / float(np.trace(St))
+
+    S_inv = np.linalg.inv(S)
+    a = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", Q, S_inv, Q), 1e-12))
+    b = 0.25 * (S_inv @ np.mean(Q / a[:, None], axis=0))
+    bSb = float(b @ S @ b)
+    if bSb > 0.5:
+        b *= math.sqrt(0.5 / bSb)
+
+    def _ll(S_mat, b_vec, a_vec):
+        s_val = float(b_vec @ S_mat @ b_vec)
+        if s_val >= 0.995:
+            return -1e30
+        d_vec = a_vec - (Q @ b_vec)
+        if np.any(d_vec <= 1e-10):
+            return -1e30
+        return 2.5 * M * math.log(1.0 - s_val) - 4.0 * float(np.sum(np.log(d_vec)))
+
+    for _ in range(n_outer):
+        S_inv = np.linalg.inv(S)
+        a = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", Q, S_inv, Q), 1e-12))
+        for _ in range(3):
+            bSb = float(b @ S @ b)
+            d = np.maximum(a - (Q @ b), 1e-10)
+            Sb = S @ b
+            g = -(5.0 * M / (1.0 - bSb)) * Sb + 4.0 * np.sum(Q / d[:, None], axis=0)
+            H = -(5.0 * M / (1.0 - bSb)) * S - (10.0 * M / ((1.0 - bSb) ** 2)) * np.outer(Sb, Sb) + 4.0 * ((Q.T / (d * d)) @ Q)
+            ev, evec = np.linalg.eigh(-H)
+            step = evec @ ((evec.T @ g) / np.maximum(ev, 0.05 * M))
+            ll0 = _ll(S, b, a)
+            al = 1.0
+            accepted = False
+            while al >= 0.03125:
+                b_new = b + al * step
+                if float(b_new @ S @ b_new) < 0.96 and _ll(S, b_new, a) >= ll0 - 1e-12:
+                    b = b_new
+                    accepted = True
+                    break
+                al *= 0.5
+            if not accepted or np.linalg.norm(al * step) < 1e-5:
+                break
+        d = np.maximum(a - (Q @ b), 1e-10)
+        w_q = 1.0 / (a * d)
+        H_mat = (1.0 - eps_shrink) * (4.0 / M) * ((Q.T * w_q) @ Q) + eps_shrink * I4
+        Hb = H_mat @ b
+        h = float(b @ Hb)
+        if h > 1e-14:
+            s_star = (-(1.0 + h) + math.sqrt((1.0 + h) ** 2 + 16.0 * h)) / 8.0
+            S_tilde = H_mat - (5.0 * (1.0 - s_star) / ((1.0 + 4.0 * s_star) ** 2)) * np.outer(Hb, Hb)
+        else:
+            S_tilde = H_mat
+        scale = 4.0 / float(np.trace(S_tilde))
+        S = scale * S_tilde
+        b = b / math.sqrt(scale)
+    return S, b
+
+
+def _compute_osc_quartet_series(opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray):
+    """Causal 4-oscillator vector: (RSI14, ADX14, ln(ATR14 / ATR60), Wick_Asym)."""
+    eps = 1e-12
+    dc = np.diff(closes, prepend=closes[0])
+    au = _wilder_ema(np.maximum(dc, 0.0), 14)
+    ad = _wilder_ema(np.maximum(-dc, 0.0), 14)
+    rsi14 = 100.0 * au / (au + ad + eps)
+
+    prev_c = np.roll(closes, 1)
+    prev_c[0] = closes[0]
+    tr = np.maximum(highs - lows, np.maximum(np.abs(highs - prev_c), np.abs(lows - prev_c)))
+    atr14 = _wilder_ema(tr, 14)
+    atr60 = _wilder_ema(tr, 60)
+
+    dh = highs - np.roll(highs, 1)
+    dl = np.roll(lows, 1) - lows
+    dm_p = np.where((dh > dl) & (dh > 0.0), dh, 0.0)
+    dm_m = np.where((dl > dh) & (dl > 0.0), dl, 0.0)
+    dm_p[0] = 0.0
+    dm_m[0] = 0.0
+    di_p = _wilder_ema(dm_p, 14) / (atr14 + eps)
+    di_m = _wilder_ema(dm_m, 14) / (atr14 + eps)
+    dx = 100.0 * np.abs(di_p - di_m) / (di_p + di_m + eps)
+    adx14 = _wilder_ema(dx, 14)
+
+    vol_ratio = np.log((atr14 + eps) / (atr60 + eps))
+    body_hi = np.maximum(opens, closes)
+    body_lo = np.minimum(opens, closes)
+    rng_hl = np.maximum(highs - lows, eps)
+    wick_asym = ((highs - body_hi) - (body_lo - lows)) / rng_hl
+
+    X = np.column_stack([rsi14, adx14, vol_ratio, wick_asym])
+    valid = np.all(np.isfinite(X), axis=1)
+    valid[:65] = False
+    return X, valid
+
+
+class OscillatorACHEngine:
+    """
+    Strictly causal Layer-3 Signed ACH(q') engine on the near-orthogonal OHLC 4-oscillator quaternion:
+        x_t = (RSI14_t, ADX14_t, ln(ATR14_t / ATR60_t), Wick_Asym_t)
+        z_t = (x_t - mu_60) / sigma_60,    q'_t = z_t / ||z_t||_2 in S^3.
+    Evaluated lazily and memoized per (sym, t) only on PDE candidate bars, shared across stress-test runs.
+    Spherical normalization separates isolated ATR volatility blowouts (large q'_vol -> vetoed) from
+    high-conviction multi-oscillator breakouts (moderate q'_vol because ||z_t||_2 is large -> kept).
+    """
+
+    def __init__(self, symbols_dict: dict, window: int = DEFAULT_ACH_OSC_WINDOW, eps_shrink: float = 0.05, n_outer: int = 10):
+        self.symbols_dict = symbols_dict
+        self.window = max(int(window), 30)
+        self.eps_shrink = float(eps_shrink)
+        self.n_outer = int(n_outer)
+        self._osc_cache = {}
+        self._memo = {}
+
+    def _get_osc(self, sym: str):
+        cached = self._osc_cache.get(sym)
+        if cached is not None:
+            return cached
+        sdata = self.symbols_dict.get(sym)
+        if sdata is None or sdata.get("n", 0) < self.window + 70:
+            self._osc_cache[sym] = (None, None)
+            return None, None
+        res = _compute_osc_quartet_series(sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"])
+        self._osc_cache[sym] = res
+        return res
+
+    def evaluate(self, sym: str, t: int):
+        """Return (ach_vol_exp, ach_p_rsi_gt, r_intensity) strictly causally at bar t."""
+        key = (sym, int(t))
+        if key in self._memo:
+            return self._memo[key]
+        X_osc, valid = self._get_osc(sym)
+        if X_osc is None or t < self.window + 70 or t >= len(valid) or not valid[t]:
+            self._memo[key] = None
+            return None
+        mask_p = valid[t - self.window : t]
+        if int(np.sum(mask_p)) < max(35, self.window // 2):
+            self._memo[key] = None
+            return None
+
+        X_p = X_osc[t - self.window : t][mask_p]
+        means = np.mean(X_p, axis=0)
+        stds = np.maximum(np.std(X_p, axis=0), 1e-6)
+        Z_p = (X_p - means[None, :]) / stds[None, :]
+        z_t = (X_osc[t] - means) / stds
+        r_int = float(np.linalg.norm(z_t))
+        if r_int <= 1e-8:
+            self._memo[key] = None
+            return None
+        q_t = z_t / r_int
+
+        z_norms = np.linalg.norm(Z_p, axis=1)
+        z_ok = z_norms > 1e-8
+        if int(np.sum(z_ok)) < 30:
+            self._memo[key] = None
+            return None
+        Q_p = Z_p[z_ok] / z_norms[z_ok, None]
+
+        try:
+            S_a, b_a = _fit_ach4d(Q_p, eps_shrink=self.eps_shrink, n_outer=self.n_outer)
+            ev, evec = np.linalg.eigh(S_a)
+            L_a = (evec * np.sqrt(np.maximum(ev, 1e-12))) @ evec.T
+            b_tilde = L_a @ b_a
+            rho_a = float(np.linalg.norm(b_tilde))
+            b_hat = (b_tilde / rho_a) if rho_a > 1e-10 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            rho_a = min(rho_a, 0.99) if rho_a > 1e-10 else 0.0
+            U_svd, _, _ = np.linalg.svd(np.eye(4) - np.outer(b_hat, b_hat))
+            B_perp = U_svd[:, :3]
+
+            ach_p_vol_gt = _ach_cap_prob(_ACH_E2, float(q_t[2]), L_a, b_hat, B_perp, rho_a, S_a, b_a)
+            ach_p_rsi_gt = _ach_cap_prob(_ACH_E0, float(q_t[0]), L_a, b_hat, B_perp, rho_a, S_a, b_a)
+            res = (1.0 - ach_p_vol_gt, ach_p_rsi_gt, r_int)
+        except Exception:
+            res = None
+
+        self._memo[key] = res
+        return res
+
+    def assess_candidate(
+        self,
+        sym: str,
+        t: int,
+        direction: int,
+        mode: str = DEFAULT_ACH_OSC_MODE,
+        vol_max: float = DEFAULT_ACH_OSC_VOL_MAX,
+        rsi_max: float = DEFAULT_ACH_OSC_RSI_MAX,
+    ):
+        """Return (allow, risk_mult, score_bonus, tag)."""
+        if mode == "off":
+            return True, 1.0, 0.0, "OFF"
+        st = self.evaluate(sym, t)
+        if st is None:
+            return True, 1.0, 0.0, "ACH_NA"
+        ach_vol_exp, ach_p_rsi_gt, _r_int = st
+        ach_rsi_mom = (1.0 - ach_p_rsi_gt) if direction == 1 else ach_p_rsi_gt
+        ach_rsi_rev = 1.0 - ach_rsi_mom
+        if mode == "gate":
+            if ach_vol_exp >= vol_max:
+                return False, 0.0, 0.0, "ACH_VOL_VETO"
+            return True, 1.0, 0.0, "ACH_PASS"
+        if mode == "gate-rsi":
+            if ach_vol_exp >= vol_max or ach_rsi_rev >= rsi_max:
+                return False, 0.0, 0.0, "ACH_JOINT_VETO"
+            return True, 1.0, 0.0, "ACH_PASS"
+        if mode == "tilt":
+            if ach_vol_exp >= vol_max:
+                return True, 0.65, -0.25, "ACH_VOL_LOW"
+            if ach_vol_exp < 0.50:
+                return True, 1.08, 0.10, "ACH_VOL_HIGH"
+            return True, 1.0, 0.0, "ACH_NEUT"
+        return True, 1.0, 0.0, "OFF"
+
+
 def count_correlated_open_positions(
     cand_row: int,
     cand_dir: int,
@@ -1538,6 +2109,16 @@ def run_portfolio_backtest(
     start_date: str = None,
     end_date: str = None,
     market_cache: tuple = None,
+    mnig4f_mode: str = DEFAULT_MNIG4F_MODE,
+    mnig4f_window: int = DEFAULT_MNIG4F_WINDOW,
+    mnig4f_high_mult: float = DEFAULT_MNIG4F_HIGH_MULT,
+    mnig4f_low_mult: float = DEFAULT_MNIG4F_LOW_MULT,
+    mnig4f_engine: FourFactorMNIGEngine = None,
+    ach_osc_mode: str = DEFAULT_ACH_OSC_MODE,
+    ach_osc_window: int = DEFAULT_ACH_OSC_WINDOW,
+    ach_osc_vol_max: float = DEFAULT_ACH_OSC_VOL_MAX,
+    ach_osc_rsi_max: float = DEFAULT_ACH_OSC_RSI_MAX,
+    ach_osc_engine: OscillatorACHEngine = None,
 ):
     if sector_map is None:
         sector_map = {}
@@ -1658,6 +2239,19 @@ def run_portfolio_backtest(
     ema20_mtm = float(initial_capital)
     ema_alpha = 2.0 / (20.0 + 1.0)
     dd_freeze_reversals = False
+
+    if mnig4f_mode != "off" and mnig4f_engine is None:
+        mnig4f_engine = FourFactorMNIGEngine(
+            sym_to_row=sym_to_row,
+            ret_mat=ret_mat,
+            sector_map=sector_map,
+            window=mnig4f_window,
+        )
+    if ach_osc_mode != "off" and ach_osc_engine is None:
+        ach_osc_engine = OscillatorACHEngine(
+            symbols_dict=symbols_dict,
+            window=ach_osc_window,
+        )
 
     # Vectorized strictly causal candidate pre-index for Sleeve #3 (Low-Vol Quality / Market-Dip Reversal / Residual MR)
     date_to_mr_cands = defaultdict(list)
@@ -2029,6 +2623,9 @@ def run_portfolio_backtest(
             bin_confirms = int(sig_info.get("binary_confirmations", 0))
             abs_filter_votes = int(sig_info.get("abs_filter_signal_sum", bin_confirms))
 
+            mnig4f_risk_mult = 1.0
+            mnig4f_score_bonus = 0.0
+            mnig4f_rescued = False
             if has_tstate:
                 coeff_drift = float(sig_info.get("coeff_drift", 0.0))
                 tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
@@ -2036,13 +2633,54 @@ def run_portfolio_backtest(
                 weyl_c = float(weyl_centered_map.get((sym, t), 0.0))
                 z_pred = (direction * pred_ret) / max(phys_sigma, 1e-4) if np.isfinite(phys_sigma) else 0.0
 
-                if require_binary_confirm and abs_filter_votes < max(int(min_filter_votes), 1):
-                    skip_stats["min_filter_votes_gate"] += 1
-                    continue
                 if r_sq < min_r2 or coeff_drift > max_coeff_drift:
                     continue
                 if z_pred < min_pred_z:
                     continue
+
+                if mnig4f_mode != "off" and mnig4f_engine is not None:
+                    # Evaluate 4-factor MNIG only for signals passing min_filter_votes (or eligible for rescue)
+                    votes_ok = (not require_binary_confirm) or (abs_filter_votes >= max(int(min_filter_votes), 1))
+                    rescue_eligible = (
+                        mnig4f_mode == "tilt-rescue"
+                        and direction == 1
+                        and (not votes_ok)
+                        and abs_filter_votes >= max(int(min_filter_votes) - 2, 3)
+                    )
+                    if not votes_ok and not rescue_eligible:
+                        skip_stats["min_filter_votes_gate"] += 1
+                        continue
+                    allow_4f, m4f_mult, m4f_bonus, can_rescue, _tag_4f = mnig4f_engine.assess_candidate(
+                        sym, g_idx, direction, mnig4f_mode, mnig4f_high_mult, mnig4f_low_mult
+                    )
+                    if not votes_ok:
+                        if can_rescue:
+                            mnig4f_rescued = True
+                            mnig4f_risk_mult = mnig4f_low_mult
+                            mnig4f_score_bonus = 0.0
+                        else:
+                            skip_stats["min_filter_votes_gate"] += 1
+                            continue
+                    else:
+                        if not allow_4f:
+                            skip_stats["mnig4f_regime_gate"] += 1
+                            continue
+                        mnig4f_risk_mult = m4f_mult
+                        mnig4f_score_bonus = m4f_bonus
+                else:
+                    if require_binary_confirm and abs_filter_votes < max(int(min_filter_votes), 1):
+                        skip_stats["min_filter_votes_gate"] += 1
+                        continue
+
+                if ach_osc_mode != "off" and ach_osc_engine is not None:
+                    allow_ach, ach_mult, ach_bonus, _tag_ach = ach_osc_engine.assess_candidate(
+                        sym, t, direction, ach_osc_mode, ach_osc_vol_max, ach_osc_rsi_max
+                    )
+                    if not allow_ach:
+                        skip_stats["ach_osc_vol_gate"] += 1
+                        continue
+                    mnig4f_risk_mult *= ach_mult
+                    mnig4f_score_bonus += ach_bonus
 
                 stability_mult = 1.0 / (1.0 + 0.15 * min(coeff_drift, 10.0))
                 tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
@@ -2121,7 +2759,7 @@ def run_portfolio_backtest(
                 continue
 
             # Layer 4: Dual Volatility-Parity + Stop-Risk + Notional Position Sizing
-            eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0)
+            eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0) * mnig4f_risk_mult
             q_stop = (sizing_capital * eff_risk_pct) / max(sl_dist, open_sl_dist)
 
             if enable_vol_target:
@@ -2158,7 +2796,7 @@ def run_portfolio_backtest(
             z_weyl = float(np.clip(direction * weyl_c, -1.0, 1.0))
             composite_score = w_fil * (
                 0.30 * z_r2 + 0.25 * z_pred_norm + 0.20 * z_stab + 0.15 * z_wf + 0.10 * z_weyl
-            )
+            ) + mnig4f_score_bonus
 
             rr_ratio = open_tp_dist / open_sl_dist
             evaluated.append({
@@ -2814,6 +3452,14 @@ def parse_args():
     parser.add_argument("--target-vol", type=float, default=DEFAULT_TARGET_VOL, help="Layer 4 annualized portfolio volatility target (default: 0.12 = 12%%).")
     parser.add_argument("--vol-m-eff", type=float, default=DEFAULT_VOL_M_EFF, help="Layer 4 target effective independent positions M_eff (default: 8).")
     parser.add_argument("--no-vol-target", dest="enable_vol_target", action="store_false", default=True, help="Disable Layer 4 volatility-parity sizing ceiling.")
+    parser.add_argument("--mnig4f-mode", choices=("off", "tilt", "gate", "tilt-rescue"), default=DEFAULT_MNIG4F_MODE, help="4-Factor Cross-Sectional 4D MNIG engine on PDE sleeve: 'off', 'tilt' (risk sizing multiplier), 'gate' (regime veto), or 'tilt-rescue' (tilt + idiosyncratic-leader LONG rescue).")
+    parser.add_argument("--mnig4f-window", type=int, default=DEFAULT_MNIG4F_WINDOW, help="Causal trailing lookback bars for 4D MNIG EM fit (default: 60).")
+    parser.add_argument("--mnig4f-high-mult", type=float, default=DEFAULT_MNIG4F_HIGH_MULT, help="Risk multiplier on high-conviction 4F MNIG setups (default: 1.25).")
+    parser.add_argument("--mnig4f-low-mult", type=float, default=DEFAULT_MNIG4F_LOW_MULT, help="Risk multiplier on non-high-conviction / rescued 4F MNIG setups (default: 0.75).")
+    parser.add_argument("--ach-osc-mode", choices=("off", "gate", "gate-rsi", "tilt"), default=DEFAULT_ACH_OSC_MODE, help="Layer 3 4-Oscillator (RSI14, ADX14, ln(ATR14/ATR60), Wick) Signed ACH(q') engine on PDE sleeve: 'gate' (default, vol-blowout veto), 'gate-rsi' (vol + RSI-reversal veto), 'tilt', or 'off'.")
+    parser.add_argument("--ach-osc-window", type=int, default=DEFAULT_ACH_OSC_WINDOW, help="Causal trailing lookback bars for 4-oscillator Signed ACH(q') fit (default: 60).")
+    parser.add_argument("--ach-osc-vol-max", type=float, default=DEFAULT_ACH_OSC_VOL_MAX, help="Max ACH spherical vol-expansion probability allowed before veto/down-weight (default: 0.65).")
+    parser.add_argument("--ach-osc-rsi-max", type=float, default=DEFAULT_ACH_OSC_RSI_MAX, help="Max ACH RSI-reversal probability allowed in 'gate-rsi' mode (default: 0.60).")
 
     # Layer 5: Exposure, Sector, Correlation, Regime & Drawdown Controls
     parser.add_argument("--max-net-exposure", type=float, default=DEFAULT_MAX_NET_EXPOSURE, help="Layer 5 max |GrossLong - GrossShort| / equity (default: 0.0 = disabled; pass 0.50 for balanced both-direction runs).")
@@ -2844,6 +3490,8 @@ def parse_args():
     parser.add_argument("--start-date", default=None, help="Optional inclusive backtest start date (YYYY-MM-DD); prior baseline history remains visible causally.")
     parser.add_argument("--end-date", default=None, help="Optional inclusive backtest end date (YYYY-MM-DD).")
     parser.add_argument("--refresh-cache", action="store_true", default=False, help="Force rebuild of signal & baseline cache.")
+    parser.add_argument("--cache-dir", default=None, help="Directory for cache and temporary files (default: $CACHE_DIR env var if set and writable, else --ensemble-dir).")
+    parser.add_argument("--cache-workers", type=int, default=1, help="Worker processes for --refresh-cache (default: 1 = sequential in-process scan, avoiding macOS multiprocessing IPC and USB/APFS IOPS thrashing).")
     parser.add_argument("--timeout", default=None, choices=[None, "w", "2w", "3w", "4w"], help="Optional timeout horizon (w, 2w, 3w, 4w).")
     parser.add_argument("--capital", type=float, default=INITIAL_CAPITAL, help="Initial shared capital in USD (default: 15000.0).")
     parser.add_argument("--output-csv", default="results/portfolio-backtest.csv", help="Output summary CSV.")
@@ -3008,6 +3656,14 @@ def emit_today_orders(
     max_stock_vol: float = DEFAULT_MAX_STOCK_VOL,
     directional_layer2: bool = False,
     allow_cold_start: bool = True,
+    mnig4f_mode: str = DEFAULT_MNIG4F_MODE,
+    mnig4f_window: int = DEFAULT_MNIG4F_WINDOW,
+    mnig4f_high_mult: float = DEFAULT_MNIG4F_HIGH_MULT,
+    mnig4f_low_mult: float = DEFAULT_MNIG4F_LOW_MULT,
+    ach_osc_mode: str = DEFAULT_ACH_OSC_MODE,
+    ach_osc_window: int = DEFAULT_ACH_OSC_WINDOW,
+    ach_osc_vol_max: float = DEFAULT_ACH_OSC_VOL_MAX,
+    ach_osc_rsi_max: float = DEFAULT_ACH_OSC_RSI_MAX,
 ) -> list:
     """
     Production single-source-of-truth daily order blotter emitter.
@@ -3047,6 +3703,21 @@ def emit_today_orders(
         mkt_ret20,
     ) = build_aligned_market_matrices(symbols_dict, sorted_dates)
     g_idx = date_to_gidx[target_date]
+
+    mnig4f_engine = None
+    if mnig4f_mode != "off":
+        mnig4f_engine = FourFactorMNIGEngine(
+            sym_to_row=sym_to_row,
+            ret_mat=ret_mat,
+            sector_map=sector_map,
+            window=mnig4f_window,
+        )
+    ach_osc_engine = None
+    if ach_osc_mode != "off":
+        ach_osc_engine = OscillatorACHEngine(
+            symbols_dict=symbols_dict,
+            window=ach_osc_window,
+        )
 
     live_open = load_live_open_positions(positions_csv)
     open_positions = []
@@ -3215,16 +3886,55 @@ def emit_today_orders(
         phys_sigma = bs_t if bs_t > 0.0 else sigma
         r_sq = sig_info["r_sq"]
 
+        mnig4f_risk_mult = 1.0
+        mnig4f_score_bonus = 0.0
         if has_tstate:
             coeff_drift = float(sig_info.get("coeff_drift", 0.0))
             tail_risk_idx = float(sig_info.get("tail_risk_index", 0.0))
             pred_ret = float(sig_info.get("pred_return", 0.0))
             z_pred = (direction * pred_ret) / max(phys_sigma, 1e-4) if np.isfinite(phys_sigma) else 0.0
-            if require_binary_confirm and abs_filter_votes < max(int(min_filter_votes), 1):
-                skip_stats["min_filter_votes_gate"] += 1
-                continue
             if r_sq < min_r2 or coeff_drift > max_coeff_drift or z_pred < min_pred_z:
                 continue
+            if mnig4f_mode != "off" and mnig4f_engine is not None:
+                votes_ok = (not require_binary_confirm) or (abs_filter_votes >= max(int(min_filter_votes), 1))
+                rescue_eligible = (
+                    mnig4f_mode == "tilt-rescue"
+                    and direction == 1
+                    and (not votes_ok)
+                    and abs_filter_votes >= max(int(min_filter_votes) - 2, 3)
+                )
+                if not votes_ok and not rescue_eligible:
+                    skip_stats["min_filter_votes_gate"] += 1
+                    continue
+                allow_4f, m4f_mult, m4f_bonus, can_rescue, _tag_4f = mnig4f_engine.assess_candidate(
+                    sym, g_idx, direction, mnig4f_mode, mnig4f_high_mult, mnig4f_low_mult
+                )
+                if not votes_ok:
+                    if can_rescue:
+                        mnig4f_risk_mult = mnig4f_low_mult
+                        mnig4f_score_bonus = 0.0
+                    else:
+                        skip_stats["min_filter_votes_gate"] += 1
+                        continue
+                else:
+                    if not allow_4f:
+                        skip_stats["mnig4f_regime_gate"] += 1
+                        continue
+                    mnig4f_risk_mult = m4f_mult
+                    mnig4f_score_bonus = m4f_bonus
+            else:
+                if require_binary_confirm and abs_filter_votes < max(int(min_filter_votes), 1):
+                    skip_stats["min_filter_votes_gate"] += 1
+                    continue
+            if ach_osc_mode != "off" and ach_osc_engine is not None:
+                allow_ach, ach_mult, ach_bonus, _tag_ach = ach_osc_engine.assess_candidate(
+                    sym, t, direction, ach_osc_mode, ach_osc_vol_max, ach_osc_rsi_max
+                )
+                if not allow_ach:
+                    skip_stats["ach_osc_vol_gate"] += 1
+                    continue
+                mnig4f_risk_mult *= ach_mult
+                mnig4f_score_bonus += ach_bonus
             prior_wbs = [
                 float(sdata["signals_by_bar"][bt].get("weyl_bias", 0.0))
                 for bt in sdata["signals_by_bar"].keys()
@@ -3307,7 +4017,7 @@ def emit_today_orders(
         if sl_dist <= 0.0 or tp_dist <= 0.0 or (tp_dist / sl_dist) < MIN_RR_RATIO or (tp_dist / dec_price) < MIN_TP_PCT:
             continue
 
-        eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0)
+        eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0) * mnig4f_risk_mult
         q_stop = (mtm_equity * eff_risk_pct) / sl_dist
         if enable_vol_target:
             sym_vol20 = max(float(sdata["vol20"][t]), DEFAULT_VOL_FLOOR)
@@ -3335,7 +4045,7 @@ def emit_today_orders(
         z_stab = 1.0 / (1.0 + coeff_drift)
         z_wf = float(np.clip(l2_e_bayes / 0.30, 0.0, 1.0)) if layer2_mode != "off" else 0.5
         z_weyl = float(np.clip(direction * weyl_c, -1.0, 1.0))
-        composite_score = w_fil * (0.30 * z_r2 + 0.25 * z_pred_norm + 0.20 * z_stab + 0.15 * z_wf + 0.10 * z_weyl)
+        composite_score = w_fil * (0.30 * z_r2 + 0.25 * z_pred_norm + 0.20 * z_stab + 0.15 * z_wf + 0.10 * z_weyl) + mnig4f_score_bonus
         rr_ratio = tp_dist / sl_dist
 
         evaluated.append({
@@ -3804,6 +4514,20 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
     sorted_dates = sorted(all_dates_set)
     aligned = build_aligned_market_matrices(symbols_dict, sorted_dates)
     market_cache = (*aligned, sorted_dates)
+    mnig4f_engine = None
+    if base_kwargs.get("mnig4f_mode", DEFAULT_MNIG4F_MODE) != "off":
+        mnig4f_engine = FourFactorMNIGEngine(
+            sym_to_row=aligned[0],
+            ret_mat=aligned[3],
+            sector_map=base_kwargs.get("sector_map"),
+            window=base_kwargs.get("mnig4f_window", DEFAULT_MNIG4F_WINDOW),
+        )
+    ach_osc_engine = None
+    if base_kwargs.get("ach_osc_mode", DEFAULT_ACH_OSC_MODE) != "off":
+        ach_osc_engine = OscillatorACHEngine(
+            symbols_dict=symbols_dict,
+            window=base_kwargs.get("ach_osc_window", DEFAULT_ACH_OSC_WINDOW),
+        )
 
     scenarios = [
         # 1. Walk-Forward Splits
@@ -3839,6 +4563,10 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
         kw = dict(base_kwargs)
         kw.update(overrides)
         kw["market_cache"] = market_cache
+        if mnig4f_engine is not None:
+            kw["mnig4f_engine"] = mnig4f_engine
+        if ach_osc_engine is not None:
+            kw["ach_osc_engine"] = ach_osc_engine
         r = run_portfolio_backtest(symbols_dict=symbols_dict, **kw)
         i = r.get("inst", {})
         rec = {
@@ -3932,7 +4660,27 @@ def _rebuild_directional_baseline_task(task_tuple):
     return sym, events
 
 
-def ensure_directional_baseline_events(symbols_dict: dict, ensemble_path: Path, cache_file: Path):
+def resolve_cache_dir(fallback_dir: Path, override_dir: str = None) -> Path:
+    """
+    Resolve cache/temporary directory using:
+      1. Explicit --cache-dir override
+      2. $CACHE_DIR environment variable (exported by env.sh)
+      3. Fallback directory (ensemble_path)
+    """
+    raw = (override_dir or "").strip() or os.environ.get("CACHE_DIR", "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if candidate.is_dir() and os.access(candidate, os.W_OK):
+                return candidate
+            print(f"[WARN] CACHE_DIR '{candidate}' is not writable; falling back to {fallback_dir}.")
+        except Exception as e:
+            print(f"[WARN] Could not prepare CACHE_DIR '{candidate}' ({e}); falling back to {fallback_dir}.")
+    return fallback_dir
+
+
+def ensure_directional_baseline_events(symbols_dict: dict, ensemble_path: Path, cache_file: Path, cache_workers: int = 1):
     """Upgrade cached 5-tuple baseline_events to 6-tuple directional events by reading only baseline CSVs."""
     needs_upgrade = False
     for sdata in symbols_dict.values():
@@ -3961,14 +4709,20 @@ def ensure_directional_baseline_events(symbols_dict: dict, ensemble_path: Path, 
         s = symbols_dict[sym]
         tasks.append((sym, paths, s["timestamps"], s["opens"], s["highs"], s["lows"], s["closes"], s["ts_to_idx"]))
 
+    n_workers = max(1, int(cache_workers)) if cache_workers else 1
     print(f"Upgrading Layer 2 baseline events with trade direction across {len(tasks)} symbols (baseline CSVs only)...")
-    with Pool(cpu_count()) as pool:
-        upgraded = pool.map(_rebuild_directional_baseline_task, tasks)
+    if n_workers == 1:
+        upgraded = [_rebuild_directional_baseline_task(t) for t in tasks]
+    else:
+        with Pool(n_workers) as pool:
+            upgraded = list(pool.imap_unordered(_rebuild_directional_baseline_task, tasks, chunksize=8))
     for sym, evs in upgraded:
         symbols_dict[sym]["baseline_events"] = evs
     try:
-        with open(cache_file, "wb") as f:
+        tmp_file = cache_file.parent / f"{cache_file.name}.tmp"
+        with open(tmp_file, "wb", buffering=4 * 1024 * 1024) as f:
             pickle.dump(symbols_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_file, cache_file)
         print(f"Updated cache with directional baseline events: {cache_file}.")
     except Exception as e:
         print(f"[WARN] Could not save upgraded cache: {e}")
@@ -3981,6 +4735,8 @@ def load_or_build_symbols_cache(
     refresh_cache: bool,
     need_directional_layer2: bool = False,
     quiet: bool = False,
+    cache_workers: int = 1,
+    cache_dir: str = None,
 ):
     present_h_filters = {
         fil_name
@@ -3995,42 +4751,62 @@ def load_or_build_symbols_cache(
         cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{h_count}"
     else:
         cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_{filter_mode}"
-    cache_file = ensemble_path / f".signal_sum_cache_{cache_tag}.pkl"
+
+    target_cache_dir = resolve_cache_dir(ensemble_path, override_dir=cache_dir)
+    cache_fname = f".signal_sum_cache_{cache_tag}.pkl"
+    cache_file = target_cache_dir / cache_fname
 
     if cache_file.exists() and not refresh_cache:
         try:
-            with open(cache_file, "rb") as f:
+            with open(cache_file, "rb", buffering=4 * 1024 * 1024) as f:
                 symbols_dict = pickle.load(f)
             if not quiet:
                 print(f"Loaded {len(symbols_dict)} symbols from cache {cache_file}.")
             if need_directional_layer2:
-                ensure_directional_baseline_events(symbols_dict, ensemble_path, cache_file)
+                ensure_directional_baseline_events(symbols_dict, ensemble_path, cache_file, cache_workers=cache_workers)
             return symbols_dict
         except Exception:
             pass
 
+    t_build0 = os.times().elapsed
     symbol_map = fast_discover_symbol_files(ensemble_path, filter_mode, transform_mode, include_baseline=True)
     tasks = [(sym, entries) for sym, entries in sorted(symbol_map.items())]
-    if transform_mode == "continuous":
-        print(
-            f"Loading continuous transform state + Layer 2 baseline events across {len(tasks)} symbols "
-            f"in {ensemble_path} using {cpu_count()} CPU cores..."
-        )
-        with Pool(cpu_count()) as pool:
-            loaded = pool.map(load_symbol_continuous_transform_task, tasks)
+    n_workers = max(1, int(cache_workers)) if cache_workers else 1
+    loader_fn = load_symbol_continuous_transform_task if transform_mode == "continuous" else load_symbol_ensemble_sum_task
+    mode_lbl = "continuous transform state" if transform_mode == "continuous" else "binary transform signals"
+    print(
+        f"Loading {mode_lbl} + Layer 2 baseline events across {len(tasks)} symbols "
+        f"in {ensemble_path} using {n_workers} worker(s) (cache -> {cache_file})..."
+    )
+    if n_workers == 1:
+        loaded = []
+        n_total = len(tasks)
+        for idx_t, task in enumerate(tasks, 1):
+            loaded.append(loader_fn(task))
+            if idx_t % 100 == 0 or idx_t == n_total:
+                el = max(os.times().elapsed - t_build0, 1e-6)
+                eta = el * (n_total - idx_t) / idx_t
+                print(f"  [cache] {idx_t:4d}/{n_total} symbols ({el:.1f}s elapsed, ~{eta:.0f}s remaining)", flush=True)
     else:
-        print(
-            f"Loading binary transform signals + Layer 2 baseline events across {len(tasks)} symbols "
-            f"in {ensemble_path} using {cpu_count()} CPU cores..."
-        )
-        with Pool(cpu_count()) as pool:
-            loaded = pool.map(load_symbol_ensemble_sum_task, tasks)
+        loaded = []
+        n_total = len(tasks)
+        with Pool(n_workers) as pool:
+            for idx_t, item in enumerate(pool.imap_unordered(loader_fn, tasks, chunksize=8), 1):
+                loaded.append(item)
+                if idx_t % 100 == 0 or idx_t == n_total:
+                    el = max(os.times().elapsed - t_build0, 1e-6)
+                    eta = el * (n_total - idx_t) / idx_t
+                    print(f"  [cache] {idx_t:4d}/{n_total} symbols ({el:.1f}s elapsed, ~{eta:.0f}s remaining)", flush=True)
 
     symbols_dict = {s["symbol"]: s for s in loaded if s is not None}
-    print(f"Loaded {len(symbols_dict)} symbols with non-baseline transform signals + baseline history.")
+    dt_parse = os.times().elapsed - t_build0
+    print(f"Loaded {len(symbols_dict)} symbols with non-baseline transform signals + baseline history in {dt_parse:.1f}s.")
     try:
-        with open(cache_file, "wb") as f:
+        tmp_file = target_cache_dir / f"{cache_fname}.tmp"
+        with open(tmp_file, "wb", buffering=4 * 1024 * 1024) as f:
             pickle.dump(symbols_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_file, cache_file)
+        print(f"Saved cache to {cache_file}.")
     except Exception as e:
         print(f"[WARN] Could not write cache {cache_file}: {e}")
     return symbols_dict
@@ -4055,6 +4831,8 @@ def main():
             args.refresh_cache,
             need_directional_layer2=args.directional_layer2,
             quiet=True,
+            cache_workers=args.cache_workers,
+            cache_dir=args.cache_dir,
         )
         emit_today_orders(
             symbols_dict=symbols_dict,
@@ -4126,6 +4904,14 @@ def main():
             max_stock_vol=args.max_stock_vol,
             directional_layer2=args.directional_layer2,
             allow_cold_start=args.allow_cold_start,
+            mnig4f_mode=args.mnig4f_mode,
+            mnig4f_window=args.mnig4f_window,
+            mnig4f_high_mult=args.mnig4f_high_mult,
+            mnig4f_low_mult=args.mnig4f_low_mult,
+            ach_osc_mode=args.ach_osc_mode,
+            ach_osc_window=args.ach_osc_window,
+            ach_osc_vol_max=args.ach_osc_vol_max,
+            ach_osc_rsi_max=args.ach_osc_rsi_max,
         )
         return
 
@@ -4156,7 +4942,9 @@ def main():
     )
     print(
         f"  Layer 4: VolTarget={args.target_vol*100:.0f}% (on={args.enable_vol_target}, M_eff={args.vol_m_eff:.0f}) "
-        f"| RiskPct={args.risk_pct*100:.2f}% | MaxPos={args.max_position_pct*100:.1f}%"
+        f"| RiskPct={args.risk_pct*100:.2f}% | MaxPos={args.max_position_pct*100:.1f}% "
+        f"| 4F-MNIG={args.mnig4f_mode} (W={args.mnig4f_window}, {args.mnig4f_high_mult:.2f}x/{args.mnig4f_low_mult:.2f}x) "
+        f"| 4Osc-ACH={args.ach_osc_mode} (W={args.ach_osc_window}, vol<{args.ach_osc_vol_max:.2f})"
     )
     print(
         f"  Layer 5/6: MaxNet={args.max_net_exposure*100:.0f}% | CorrThrottle={args.enable_corr_throttle} "
@@ -4172,6 +4960,8 @@ def main():
         args.transform_mode,
         args.refresh_cache,
         need_directional_layer2=args.directional_layer2,
+        cache_workers=args.cache_workers,
+        cache_dir=args.cache_dir,
     )
 
     run_kwargs = dict(
@@ -4244,6 +5034,14 @@ def main():
         allow_cold_start=args.allow_cold_start,
         start_date=args.start_date,
         end_date=args.end_date,
+        mnig4f_mode=args.mnig4f_mode,
+        mnig4f_window=args.mnig4f_window,
+        mnig4f_high_mult=args.mnig4f_high_mult,
+        mnig4f_low_mult=args.mnig4f_low_mult,
+        ach_osc_mode=args.ach_osc_mode,
+        ach_osc_window=args.ach_osc_window,
+        ach_osc_vol_max=args.ach_osc_vol_max,
+        ach_osc_rsi_max=args.ach_osc_rsi_max,
     )
 
     if args.stress_test:
