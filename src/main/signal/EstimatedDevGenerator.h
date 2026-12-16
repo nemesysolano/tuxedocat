@@ -1,4 +1,4 @@
-#ifndef __ESTIMATED_DEV_GENERATOR_H__
+  #ifndef __ESTIMATED_DEV_GENERATOR_H__
 #define  __ESTIMATED_DEV_GENERATOR_H__
 #include "Generator.h"
 #include "data/Bar.h"
