@@ -16,7 +16,7 @@ function has_csv_files {
 }
 
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]:-$0}"; )" &> /dev/null && pwd 2> /dev/null; )"
-GENERATORS=("normalized-z" "estimated-stdev" "log-variance")
+GENERATORS=("normalized-z" "estimated-stdev" "log-variance" "ar-log-vol")
 FILTERS=(
     "baseline"
     # "gaussian-general"

@@ -1,86 +1,42 @@
 #ifndef __MODEL_H__
 #define __MODEL_H__
-#include <expected>
+#include <cmath>
 #include <concepts>
-#include <string>
 #include <vector>
 #include <Eigen/Dense>
 
 using namespace std;
 
 namespace timeseries::model {
-    struct Error{
-        const int code;
-        const string description;
-    };
-
-    /*
-    * Base class for `R` return type of `R Model::operator ()(const I & input)` and `R Model::operator ()(const I && input)`.
-    */
-    class BaseResult {        
-    };
-
-    /*
-    * Base class for `I` argument of `R Model::operator ()(const I & input)` and `R Model::operator ()(const I && input)` .
-    */
-    class BaseInput {
-    };
-
-
-    /*
-    * Base class for all time series models.
-    */
-    template<typename I, typename R> requires std::derived_from<I, BaseInput> && std::derived_from<R, BaseResult> class Model {
+    /**
+     * Base class for all streaming time series models (linear conditional mean,
+     * conditional heteroscedastic volatility, state-space, etc.).
+     */
+    class Model {
         protected:
-            Model() = default;
+            double σ_;
+            double μ_;
+            Model(double μ_init = NAN, double σ_init = NAN) : σ_(σ_init), μ_(μ_init) {}
             Model(const Model&) = default;
             Model(Model&&) noexcept = default;
             Model& operator=(const Model&) = default;
             Model& operator=(Model&&) noexcept = default;
         public:
             virtual ~Model() = default;
-
-            /*
-            * This `call` operator evaluates `input`.
-            * parameters:
-            *   `input`: A subclass of `BaseInput`.
-            * returns:
-            *   A copiable/moveable instance of `R` or `Error` if model is not ready for use.
-            */
-            virtual expected<R, Error> operator ()(const I & input) const = 0;
-
-            /*
-            * See `virtual expected<R, Error> operator ()(const I & input) const`.
-            */
-            inline expected<R, Error> operator ()(const I && input) const {return (*this)(input);}
-    };
-
-
-    /**
-     * Argument for `LinearModel` call operator.
-     */
-    class LinearModelResult: public BaseResult {
-        public:
-            const double v;
-            inline LinearModelResult(double v_): v(v_){}
-            const double operator()(double) {return v;}
-    };
-
-    class LinearModelInput: public BaseInput{
-        public:
-            const double v;
-            inline LinearModelInput(double v_): v(v_){}
-            const double operator()(double) {return v;}
+            virtual bool push(double value) = 0;
+            virtual bool is_ready() const = 0;
+            virtual int ν() const = 0;
+            inline double σ() const { return σ_; }
+            inline double μ() const { return μ_; }
     };
 
     /**
-     * Base class for Autoregressive AR(p) and Moving Average MA(q) and other upcoming linear models.
+     * Base class for linear time series models such as Autoregressive AR(p).
      */
-
-    class LinearModel: public Model<LinearModelInput, LinearModelResult> {
+    class LinearModel: public Model {
         protected:
-            size_t size_; /* p for AR(p) or q for MA(q) */
-            double r2_; /* r squared */
+            size_t size_; /* lag order (e.g. p for AR(p)) */
+            double r2_;   /* in-sample coefficient of determination R^2 */
             LinearModel(const LinearModel&) = default;
             LinearModel(LinearModel&&) noexcept = default;
             LinearModel& operator=(const LinearModel&) = default;
@@ -89,6 +45,7 @@ namespace timeseries::model {
             LinearModel(size_t size_);
             inline size_t size() const { return size_; }
             inline double r2() const { return r2_; }
+            virtual double mean_forecast(size_t horizon) const noexcept = 0;
     };
 
     /**
@@ -120,6 +77,7 @@ namespace timeseries::model {
             Eigen::LDLT<Eigen::MatrixXd> ldlt_;
             Eigen::VectorXd φ;
             Eigen::VectorXd residual_;
+            bool valid_fit_;
 
             inline double buffered_at(size_t idx) const {
                 return buffer_[(head_ + idx) % T_];
@@ -131,30 +89,23 @@ namespace timeseries::model {
              * Factory method creating an AR(p) model with pre-allocated OLS storage $(X, y)$.
              * parameters:
              *  size_: Lag order $p$ in the AR(p) model ($X$ has $p + 1$ columns: intercept $φ_0$ + $p$ lags).
-             *  T_: Total observations required ($T \ge 2p + 1$), yielding $T - p$ regression rows for $t = p + 1, \cdots, T$.
+             *  T_: Total observations required ($T \ge 2p + 2$), yielding $T - p$ regression rows and
+             *      $ν = T - 2p - 1 \ge 1$ residual degrees of freedom.
              * throws:
-             *  std::invalid_argument if $T\_ < 2 \cdot size\_ + 1$.
+             *  std::invalid_argument if $T\_ < 2 \cdot size\_ + 2$.
              */
             static ARModel create(size_t size_, size_t T_);
 
             /**
-             * Convenience factory using the minimum determined sample size $T = 2p + 1$
-             * ($p + 1$ regression rows for $p + 1$ parameters).
+             * Convenience factory using the minimum unbiased sample size $T = 2p + 2$
+             * ($ν = 1$ residual degree of freedom).
              */
-            inline static ARModel create(size_t size_) { return create(size_, 2 * size_ + 1); }
+            inline static ARModel create(size_t size_) { return create(size_, 2 * size_ + 2); }
 
             ARModel(const ARModel&) = default;
             ARModel(ARModel&&) noexcept = default;
             ARModel& operator=(const ARModel&) = default;
             ARModel& operator=(ARModel&&) noexcept = default;
-
-            /**
-             * Evaluates the 1-step-ahead conditional expectation
-             * $\hat{r}_{t+1} = φ_0 + φ_1 \cdot \text{input.v} + \sum_{i=2}^{p} φ_i r_{t-i+1}$
-             * using `input.v` as the latest observation $r_t$ and the most recent $(p - 1)$
-             * pushed observations from the rolling buffer (call before `push(r_t)` for causal evaluation).
-             */
-            virtual expected<LinearModelResult, Error> operator ()(const LinearModelInput & input) const;
 
             /**
              * Pushes the next return observation $r_t$ into the model.
@@ -166,11 +117,19 @@ namespace timeseries::model {
              * returns:
              *  `true` once $T$ observations have been collected and $φ$ is fitted; `false` otherwise.
              */
-            bool push(double value);
+            bool push(double value) override;
 
-            inline bool is_ready() const { return expected_returns == 0; }
+            inline bool is_ready() const override { return expected_returns == 0 && valid_fit_; }
             inline size_t window_size() const { return T_; }
             inline const Eigen::VectorXd & coefficients() const { return φ; }
+            int ν() const override { return static_cast<int>(T_ - 2 * size_ - 1); }
+
+            /**
+             * Computes the average daily conditional drift $\frac{1}{H}\sum_{k=1}^{H} \hat{r}_{t+k \mid t}$
+             * by iterating the fitted AR(p) recursion forward $H$ steps from the current ring buffer.
+             * Falls back to 1-step `μ()` if the rolling OLS recursion becomes explosive.
+             */
+            double mean_forecast(size_t horizon) const noexcept override;
             
     };
 

@@ -5,6 +5,7 @@
 #include "signal/NormalizedZGenerator.h"
 #include "signal/EstimatedDevGenerator.h"
 #include "signal/LogVarianceGenerator.h"
+#include "signal/ARLogVolGenerator.h"
 #include "filter/GeneralFractionalPacket.h"
 #include "filter/MatrixProductPacket.h"
 #include "filter/PrimeRatioTransform.h"
@@ -22,6 +23,7 @@ namespace cli {
     const string PLAY_SMALL_CAPS_STRATEGY("normalized-z");
     const string PLAY_ESTIMATED_STDEV_STRATEGY("estimated-stdev");
     const string PLAY_LOG_VARIANCE_STRATEGY("log-variance");
+    const string PLAY_AR_LOG_VOL_STRATEGY("ar-log-vol");
 
     const string PLAY_BASELINE_FILTER("baseline");
     const string PLAY_GAUSSIAN_GENERAL_FILTER("gaussian-general");
@@ -45,7 +47,7 @@ namespace cli {
     const string PLAY_GAUSSIAN_QUATERNION_PDE_PRIME_RATIO_FILTER("gaussian-quaternion-pde-prime-ratio");
     const string PLAY_HYPERBOLIC_QUATERNION_PDE_PRIME_RATIO_FILTER("hyperbolic-quaternion-pde-prime-ratio");
 
-    const set<string> generator_names({PLAY_SMALL_CAPS_STRATEGY, PLAY_ESTIMATED_STDEV_STRATEGY, PLAY_LOG_VARIANCE_STRATEGY});
+    const set<string> generator_names({PLAY_SMALL_CAPS_STRATEGY, PLAY_ESTIMATED_STDEV_STRATEGY, PLAY_LOG_VARIANCE_STRATEGY, PLAY_AR_LOG_VOL_STRATEGY});
     const set<string> filter_names({
         PLAY_BASELINE_FILTER,
         PLAY_GAUSSIAN_GENERAL_FILTER,
@@ -113,6 +115,8 @@ namespace cli {
             return make_unique<EstimatedDevGenerator>();
         }else if (name == PLAY_LOG_VARIANCE_STRATEGY) {
             return make_unique<LogVarianceGenerator>();
+        }else if (name == PLAY_AR_LOG_VOL_STRATEGY) {
+            return make_unique<ARLogVolGenerator>();
         }
 
         return nullptr;

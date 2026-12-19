@@ -4738,19 +4738,26 @@ def load_or_build_symbols_cache(
     cache_workers: int = 1,
     cache_dir: str = None,
 ):
+    present_generators = {
+        gen_name
+        for gen_name in GENERATOR_NAMES
+        if (ensemble_path / gen_name).is_dir()
+    }
     present_h_filters = {
         fil_name
         for gen_name in GENERATOR_NAMES
         for fil_name in TRANSFORM_FILTER_NAMES
         if (ensemble_path / gen_name / fil_name).is_dir()
     }
+    g_count = len(present_generators) if present_generators else len(GENERATOR_NAMES)
     h_count = len(present_h_filters) if present_h_filters else len(TRANSFORM_FILTER_NAMES)
+    g_suffix = "" if g_count == 3 else f"_g{g_count}"
     if transform_mode == "continuous":
-        cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{h_count}"
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_continuous_h{h_count}{g_suffix}"
     elif filter_mode == "all":
-        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{h_count}"
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_h{h_count}{g_suffix}"
     else:
-        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_{filter_mode}"
+        cache_tag = f"{CACHE_SCHEMA_VERSION}_binary_{filter_mode}{g_suffix}"
 
     target_cache_dir = resolve_cache_dir(ensemble_path, override_dir=cache_dir)
     cache_fname = f".signal_sum_cache_{cache_tag}.pkl"

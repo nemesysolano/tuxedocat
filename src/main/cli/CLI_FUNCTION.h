@@ -20,6 +20,7 @@ namespace cli {
     extern const string PLAY_SMALL_CAPS_STRATEGY;
     extern const string PLAY_ESTIMATED_STDEV_STRATEGY;
     extern const string PLAY_LOG_VARIANCE_STRATEGY;
+    extern const string PLAY_AR_LOG_VOL_STRATEGY;
 
     extern const string PLAY_BASELINE_FILTER;
     extern const string PLAY_HYPERBOLIC_FILTER; // 

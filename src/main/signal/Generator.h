@@ -2,6 +2,7 @@
 #define __GENERATOR_H__
 #include <map>
 #include <optional>
+#include <span>
 #include <vector>
 #include <string>
 #include "data/Bar.h"
@@ -21,6 +22,10 @@ namespace strategy {
             double m7_k_tp_;
             double m7_min_rr_;
 
+            /// Virtual hook invoked on every bar (once series.size() >= 2) before the MIN_FILTER_BARS gate,
+            /// allowing stateful subclasses (e.g. ARModel-backed generators) to warm up in parallel.
+            virtual void on_bar(const string & /*symbol*/, span<const Bar> /*series*/, double /*r*/) {}
+
             /// Virtual hook to transform base log-return moments (e.g. d2 or log-variance).
             /// Default returns the base log-return moments unchanged (used by NormalizedZGenerator).
             virtual optional<stats::Moments> transform_moments(
@@ -30,6 +35,17 @@ namespace strategy {
             ) const {
                 return stats::Moments(log_moments);
             }
+
+            /// Virtual hook resolving distribution moments (μ, σ, ν) used for signal gating and barriers.
+            /// Default applies `transform_moments` when extremes are present.
+            virtual optional<stats::Moments> resolve_return_moments(
+                const string & symbol,
+                span<const Bar> bars_span,
+                bool has_extremes,
+                double x_log_min,
+                double x_log_max,
+                const stats::LogReturnMoments & base_moments
+            ) const;
 
             /// Populate continuous rolling (μ, σ, r, M, δ) on every bar while gating direction on MIN_AVERAGE_BARS.
             void emit_signal(const string & symbol, vector<Signal> & signals);

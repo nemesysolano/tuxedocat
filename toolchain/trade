@@ -12,7 +12,7 @@ function prepare_folder {
 
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]:-$0}"; )" &> /dev/null && pwd 2> /dev/null; )"
 PROJECT_ROOT=$(realpath "${SCRIPT_DIR}/..")
-GENERATORS=("normalized-z" "estimated-stdev" "log-variance")
+GENERATORS=("normalized-z" "estimated-stdev" "log-variance" "ar-log-vol")
 FILTERS=(
     "baseline"
     # "gaussian-general"

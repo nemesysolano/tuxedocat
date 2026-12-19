@@ -141,13 +141,37 @@ namespace strategy {
         return false;
     }
 
+    optional<Moments> Generator::resolve_return_moments(
+        const string & /*symbol*/,
+        span<const Bar> /*bars_span*/,
+        bool has_extremes,
+        double x_log_min,
+        double x_log_max,
+        const LogReturnMoments & base_moments
+    ) const {
+        if (!has_extremes) {
+            return Moments(base_moments);
+        }
+        return transform_moments(x_log_min, x_log_max, base_moments);
+    }
+
     void Generator::emit_signal(const string & symbol, vector<Signal> & signals) {
         const auto it = bars_.find(symbol);
-        if (it == bars_.end() || it->second.size() <= MIN_FILTER_BARS) {
+        if (it == bars_.end() || it->second.size() < 2) {
             return;
         }
 
         const auto & series = it->second;
+        const double last = series.back().close_price();
+        const double second_to_last = series[series.size() - 2].close_price();
+        const double r_ = (last > 0.0 && second_to_last > 0.0) ? log(last / second_to_last) : 0.0;
+
+        on_bar(symbol, series, r_);
+
+        if (series.size() <= MIN_FILTER_BARS) {
+            return;
+        }
+
         const span<const Bar> bars_span = span<const Bar>(series).subspan(series.size() - MIN_FILTER_BARS, MIN_FILTER_BARS);
         const auto lower_low = nearest_lower_low(bars_span);
         const auto higher_high = nearest_higher_high(bars_span);
@@ -159,13 +183,8 @@ namespace strategy {
         const size_t window_size = has_extremes ? max(lower_low->index, higher_high->index) : 0;
 
         const sys_seconds timestamp = series.back().timestamp();
-        const double last = series.back().close_price();
-        const double second_to_last = series[series.size() - 2].close_price();
-        const double r_ = (last > 0.0 && second_to_last > 0.0) ? log(last / second_to_last) : 0.0;
-
         const auto log_return_result = log_return_moments(bars_span);
         const auto price_moment_result = simple_moving_moments(bars_span, [](const Bar & bar) { return bar.close_price(); });
-
         const double M = price_moment_result.has_value() ? price_moment_result->μ : 0.0;
         const double δ = price_moment_result.has_value() ? price_moment_result->σ : 0.0;
         const double velocity = price_moment_result.has_value() ? price_moment_result->v : 0.0;
@@ -182,16 +201,16 @@ namespace strategy {
             σ_ = base.σ;
             has_dist_moments = isfinite(μ_) && isfinite(σ_) && σ_ > 0.0;
 
-            if (has_extremes) {
-                const optional<Moments> transformed = transform_moments(x_log_min, x_log_max, base);
-                if (transformed.has_value() && isfinite(transformed->μ) && isfinite(transformed->σ) && transformed->σ > 0.0) {
-                    ν = transformed->ν;
-                    μ_ = transformed->μ;
-                    σ_ = transformed->σ;
-                    has_dist_moments = true;
-                } else {
-                    has_dist_moments = false;
-                }
+            const optional<Moments> resolved = resolve_return_moments(
+                symbol, bars_span, has_extremes, x_log_min, x_log_max, base
+            );
+            if (resolved.has_value() && isfinite(resolved->μ) && isfinite(resolved->σ) && resolved->σ > 0.0) {
+                ν = resolved->ν;
+                μ_ = resolved->μ;
+                σ_ = resolved->σ;
+                has_dist_moments = true;
+            } else {
+                has_dist_moments = false;
             }
         }
 
