@@ -62,7 +62,7 @@ namespace strategy {
                 }
 
                 const ModelT & model = it->second;
-                const double multi_lv = model.mean_forecast(Horizon);
+                const double multi_lv = model(Horizon);
                 const double lv_hat = std::isfinite(multi_lv) ? multi_lv : model.μ();
                 if (!std::isfinite(lv_hat)) {
                     return std::nullopt;

@@ -34,7 +34,7 @@ namespace timeseries::model {
         X.col(0).setOnes();
     }
 
-    double ARModel::mean_forecast(size_t horizon) const noexcept {
+    double ARModel::operator()(size_t horizon) const noexcept {
         if (!is_ready() || horizon == 0 || !isfinite(μ_)) {
             return NAN;
         }

@@ -45,7 +45,7 @@ namespace timeseries::model {
             LinearModel(size_t size_);
             inline size_t size() const { return size_; }
             inline double r2() const { return r2_; }
-            virtual double mean_forecast(size_t horizon) const noexcept = 0;
+            virtual double operator()(size_t horizon) const noexcept = 0;
     };
 
     /**
@@ -129,7 +129,7 @@ namespace timeseries::model {
              * by iterating the fitted AR(p) recursion forward $H$ steps from the current ring buffer.
              * Falls back to 1-step `μ()` if the rolling OLS recursion becomes explosive.
              */
-            double mean_forecast(size_t horizon) const noexcept override;
+            double operator()(size_t horizon) const noexcept override;
             
     };
 
