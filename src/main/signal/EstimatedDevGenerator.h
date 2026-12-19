@@ -13,10 +13,14 @@ using namespace stats;
 
 namespace strategy {
     class EstimatedDevGenerator: public Generator {
+        protected:
+            optional<stats::Moments> transform_moments(
+                double x_log_min,
+                double x_log_max,
+                const stats::LogReturnMoments & log_moments
+            ) const override;
         public:
-            inline EstimatedDevGenerator(): Generator(){}
-            void add_signal(const string & symbol, vector<Signal> & signals) override;
-
+            using Generator::Generator;
     };
 }
 #endif

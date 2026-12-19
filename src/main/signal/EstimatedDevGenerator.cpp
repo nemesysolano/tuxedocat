@@ -1,23 +1,10 @@
-#include <print>
 #include "EstimatedDevGenerator.h"
 #include "stats/averages.h"
-#include <cmath>
-#include "timeseries/timeseries.h"
-#include "utils/log.h"
-#include <cmath>
-#include "stats/distributions.h"
 
 using namespace std;
-using namespace data;
-using namespace events;
 using namespace stats;
-using namespace timeseries;
 
 namespace strategy {
-    inline bool is_valid_number(double number) {
-        return isfinite(number);
-    }
-
     /*
     I will be strictly in the "limbo" between sessions 
     (i.e., Day 1 has fully closed, you are computing your numbers overnight, and Day 2 has not yet opened).
@@ -32,15 +19,12 @@ namespace strategy {
     Because every bar in my historical feed is already a finalized session, 
     you do not need to artificially truncate the span or look ahead. The current vector tip is your overnight limbo anchor point.    
     */
-    void EstimatedDevGenerator::add_signal(const string & symbol, vector<Signal> & signals){
-        emit_signal(
-            symbol,
-            signals,
-            [](double x_log_min, double x_log_max, const LogReturnMoments & log_moments) -> optional<Moments> {
-                const auto result = d2_moments(x_log_min, x_log_max, log_moments.log_returns);
-                return result.has_value() ? optional<Moments>(result.value()) : nullopt;
-            }
-        );
+    optional<Moments> EstimatedDevGenerator::transform_moments(
+        double x_log_min,
+        double x_log_max,
+        const LogReturnMoments & log_moments
+    ) const {
+        const auto result = d2_moments(x_log_min, x_log_max, log_moments.log_returns);
+        return result.has_value() ? optional<Moments>(result.value()) : nullopt;
     }
-
 }
