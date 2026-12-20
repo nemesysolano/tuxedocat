@@ -131,6 +131,18 @@ DEFAULT_ACH_OSC_WINDOW = 60           # Causal trailing bars for 4-oscillator Si
 DEFAULT_ACH_OSC_VOL_MAX = 0.65        # Max ACH spherical vol-expansion probability P(q'_vol <= q'_{t,vol}) allowed in 'gate'/'gate-rsi'
 DEFAULT_ACH_OSC_RSI_MAX = 0.60        # Max ACH RSI-reversal probability allowed in 'gate-rsi' mode
 
+# Tsay Ch. 11 Strictly Causal State-Space / Kalman Filter Defaults
+DEFAULT_ENABLE_KALMAN_SV = True            # Ch. 11.3: Harvey-Ruiz-Shephard QML Stochastic Volatility Kalman Filter (R = pi^2/8)
+DEFAULT_KALMAN_SV_Q = 0.040                # Ch. 11.3: Log-vol random-walk process variance Q (wide plateau 0.025..0.060)
+DEFAULT_ENABLE_KALMAN_TVP_BETA_MR = True   # Ch. 11.4: Time-Varying Beta (TVP-beta) residual for Sleeve #3 MEAN_REV
+DEFAULT_KALMAN_BETA_Q = 3e-4               # Ch. 11.4: Beta random-walk process variance q_beta (wide plateau 3e-5..1e-3)
+DEFAULT_KALMAN_BETA_KAPPA = 0.002          # Ch. 11.4: Gentle prior mean-reversion of beta toward 1.0
+DEFAULT_ENABLE_KALMAN_LLT_BEAR = True      # Ch. 11.2.2: Local Linear Trend (LLT) hybrid bear regime (SMA200 OR nu_m < 0)
+DEFAULT_KALMAN_LLT_Q_SLOPE = 5e-6          # Ch. 11.2.2: LLT slope process variance q_slope (wide plateau 2e-6..1e-5)
+
+_KALMAN_HRS_R_OBS = (math.pi * math.pi) / 8.0   # Exact Var(ln|Z|) for Z ~ N(0,1)
+_KALMAN_HRS_E_LN_ABS_Z = -0.6351814227307392    # Exact E[ln|Z|] = -(gamma + ln 2) / 2
+
 # Historical annualized US 3-Month T-Bill yield (SGOV/BIL proxy, net of ~10 bps ETF expense ratio)
 HISTORICAL_TBILL_NET_YIELD = {
     2016: 0.0025,
@@ -1312,6 +1324,156 @@ def build_aligned_market_matrices(symbols_dict: dict, sorted_dates: list):
     )
 
 
+def compute_kalman_hrs_sv_map(symbols_dict: dict, q_proc: float = DEFAULT_KALMAN_SV_Q) -> dict:
+    """
+    Tsay Ch. 11.3: Harvey-Ruiz-Shephard (1994) QML Kalman Filter for Stochastic Volatility:
+        y_t = ln|r_t| - E[ln|Z|] = h_t + eps_t,   Var(eps_t) = pi^2 / 8  (parameter-free)
+        h_t = h_{t-1} + eta_t,                    Var(eta_t) = q_proc
+    Log-domain filtering compresses single-day fat-tail return outliers (unlike r_t^2 EWMA)
+    while tracking persistent volatility regimes with exact Jensen bias correction +0.5*P_{t|t}.
+    Returns dict[sym] -> float32 annualized filtered volatility array (strictly causal).
+    """
+    r_obs = _KALMAN_HRS_R_OBS
+    e_ln_abs_z = _KALMAN_HRS_E_LN_ABS_Z
+    q_val = max(float(q_proc), 1e-6)
+    sqrt252 = math.sqrt(252.0)
+    h_init = math.log(0.25 / sqrt252)
+    out = {}
+
+    for sym, sdata in symbols_dict.items():
+        r1 = sdata["ret1"].astype(np.float64)
+        n = len(r1)
+        kf_vol = np.full(n, 0.25, dtype=np.float32)
+        h_f = h_init
+        P_f = 0.50
+        for t in range(1, n):
+            ar = abs(float(r1[t]))
+            P_pr = P_f + q_val
+            if ar > 1e-6:
+                yt = math.log(ar) - e_ln_abs_z
+                v = yt - h_f
+                F = P_pr + r_obs
+                K = P_pr / F
+                h_f = h_f + K * v
+                P_f = (1.0 - K) * P_pr
+            else:
+                P_f = min(P_pr, 1.0)
+            sig_ann = math.exp(h_f + 0.5 * P_f) * sqrt252
+            kf_vol[t] = float(min(max(sig_ann, 0.05), 2.50))
+        out[sym] = kf_vol
+    return out
+
+
+def compute_kalman_tvp_beta_matrix(
+    ret_mat: np.ndarray,
+    mkt_ret: np.ndarray,
+    q_beta: float = DEFAULT_KALMAN_BETA_Q,
+    kappa: float = DEFAULT_KALMAN_BETA_KAPPA,
+    lam_r: float = 0.96,
+) -> np.ndarray:
+    """
+    Tsay Ch. 11.4: Strictly causal scalar Time-Varying Beta (TVP-beta) state-space filter:
+        r_{i,t} = beta_{i,t} * r_{m,t} + eps_{i,t},                   eps ~ N(0, R_{i,t})
+        beta_{i,t} = (1 - kappa) * beta_{i,t-1} + kappa * 1 + eta_t,  eta ~ N(0, q_beta)
+    Adaptive causal measurement noise R_{i,t} = lam_r * R_{i,t-1} + (1 - lam_r) * v_{i,t-1}^2.
+    Returns float32 matrix beta_filt of shape (N_syms, N_dates).
+    """
+    n_syms, n_dates = ret_mat.shape
+    beta_filt = np.ones((n_syms, n_dates), dtype=np.float32)
+    b = np.ones(n_syms, dtype=np.float64)
+    P = np.full(n_syms, 0.25, dtype=np.float64)
+    R = np.full(n_syms, 0.02 * 0.02, dtype=np.float64)
+    q_b = max(float(q_beta), 1e-8)
+    one_m_k = 1.0 - float(kappa)
+    one_m_k2 = one_m_k * one_m_k
+    one_m_l = 1.0 - float(lam_r)
+
+    for j in range(n_dates):
+        rm = float(mkt_ret[j])
+        b_pr = one_m_k * b + float(kappa)
+        P_pr = np.minimum(one_m_k2 * P + q_b, 1.0)
+        r_col = ret_mat[:, j].astype(np.float64)
+        ok = np.isfinite(r_col)
+        if np.any(ok):
+            v = r_col[ok] - b_pr[ok] * rm
+            F = (rm * rm) * P_pr[ok] + R[ok]
+            K = (P_pr[ok] * rm) / np.maximum(F, 1e-12)
+            b[ok] = np.clip(b_pr[ok] + K * v, -0.5, 3.0)
+            P[ok] = np.maximum((1.0 - K * rm) * P_pr[ok], 1e-6)
+            R[ok] = np.clip(lam_r * R[ok] + one_m_l * (v * v), 0.004 ** 2, 0.15 ** 2)
+        b[~ok] = b_pr[~ok]
+        P[~ok] = P_pr[~ok]
+        beta_filt[:, j] = b.astype(np.float32)
+    return beta_filt
+
+
+def compute_kalman_llt_macro_bear(
+    mkt_index: np.ndarray,
+    q_level: float = 0.02,
+    q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
+    r_obs: float = 1.0,
+) -> np.ndarray:
+    """
+    Tsay Ch. 11.2.2: Strictly causal Local Linear Trend (LLT) state-space filter on ln(mkt_index):
+        y_t  = mu_t + eps_t
+        mu_t = mu_{t-1} + nu_{t-1} + eta_{mu,t}
+        nu_t = nu_{t-1} + eta_{nu,t}
+    Returns boolean bear-slope mask (nu_{t|t} < 0.0) of shape (N_dates,).
+    """
+    n = len(mkt_index)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    log_px = np.log(np.maximum(mkt_index.astype(np.float64), 1e-6))
+    bear_mask = np.zeros(n, dtype=bool)
+    mu = float(log_px[0]) if np.isfinite(log_px[0]) else 0.0
+    nu = 0.0
+    P00, P01, P11 = 1.0, 0.0, 1e-4
+    q_s = max(float(q_slope), 1e-9)
+
+    for t in range(n):
+        yt = float(log_px[t])
+        mu_pr = mu + nu
+        nu_pr = nu
+        p00 = P00 + 2.0 * P01 + P11 + q_level
+        p01 = P01 + P11
+        p11 = P11 + q_s
+        if np.isfinite(yt):
+            v = yt - mu_pr
+            F_norm = p00 + r_obs
+            K0 = p00 / F_norm
+            K1 = p01 / F_norm
+            mu = mu_pr + K0 * v
+            nu = nu_pr + K1 * v
+            P00 = max((1.0 - K0) * p00, 1e-12)
+            P01 = (1.0 - K0) * p01
+            P11 = max(p11 - K1 * p01, 1e-12)
+        else:
+            mu, nu = mu_pr, nu_pr
+            P00, P01, P11 = min(p00, 10.0), p01, min(p11, 1.0)
+        bear_mask[t] = (nu < 0.0)
+    return bear_mask
+
+
+def build_kalman_portfolio_state(
+    symbols_dict: dict,
+    ret_mat: np.ndarray,
+    mkt_ret: np.ndarray,
+    mkt_index: np.ndarray,
+    enable_kalman_sv: bool = DEFAULT_ENABLE_KALMAN_SV,
+    kalman_sv_q: float = DEFAULT_KALMAN_SV_Q,
+    enable_kalman_tvp_beta_mr: bool = DEFAULT_ENABLE_KALMAN_TVP_BETA_MR,
+    kalman_beta_q: float = DEFAULT_KALMAN_BETA_Q,
+    enable_kalman_llt_bear: bool = DEFAULT_ENABLE_KALMAN_LLT_BEAR,
+    kalman_llt_q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
+) -> dict:
+    """Build (or skip when disabled) the 3 strictly causal Tsay Ch. 11 Kalman state arrays."""
+    return {
+        "sv_vol_map": compute_kalman_hrs_sv_map(symbols_dict, q_proc=kalman_sv_q) if enable_kalman_sv else None,
+        "beta_filt": compute_kalman_tvp_beta_matrix(ret_mat, mkt_ret, q_beta=kalman_beta_q) if enable_kalman_tvp_beta_mr else None,
+        "llt_bear_mask": compute_kalman_llt_macro_bear(mkt_index, q_slope=kalman_llt_q_slope) if enable_kalman_llt_bear else None,
+    }
+
+
 def _fit_mnig4d_em(X: np.ndarray, eps_shrink: float = 0.05, n_iter: int = 15):
     """
     Bessel-free exact EM estimator for 4D Multivariate Normal Inverse Gaussian
@@ -2119,6 +2281,13 @@ def run_portfolio_backtest(
     ach_osc_vol_max: float = DEFAULT_ACH_OSC_VOL_MAX,
     ach_osc_rsi_max: float = DEFAULT_ACH_OSC_RSI_MAX,
     ach_osc_engine: OscillatorACHEngine = None,
+    enable_kalman_sv: bool = DEFAULT_ENABLE_KALMAN_SV,
+    kalman_sv_q: float = DEFAULT_KALMAN_SV_Q,
+    enable_kalman_tvp_beta_mr: bool = DEFAULT_ENABLE_KALMAN_TVP_BETA_MR,
+    kalman_beta_q: float = DEFAULT_KALMAN_BETA_Q,
+    enable_kalman_llt_bear: bool = DEFAULT_ENABLE_KALMAN_LLT_BEAR,
+    kalman_llt_q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
+    kalman_cache: dict = None,
 ):
     if sector_map is None:
         sector_map = {}
@@ -2253,6 +2422,28 @@ def run_portfolio_backtest(
             window=ach_osc_window,
         )
 
+    # Strictly causal Tsay Ch. 11 Kalman states (HRS-SV vol, TVP-beta MR, LLT macro bear)
+    if kalman_cache is not None:
+        kf_sv_vol_map = kalman_cache.get("sv_vol_map") if enable_kalman_sv else None
+        kf_beta_filt = kalman_cache.get("beta_filt") if enable_kalman_tvp_beta_mr else None
+        kf_llt_bear_mask = kalman_cache.get("llt_bear_mask") if enable_kalman_llt_bear else None
+    else:
+        kf_state = build_kalman_portfolio_state(
+            symbols_dict=symbols_dict,
+            ret_mat=ret_mat,
+            mkt_ret=mkt_ret,
+            mkt_index=mkt_index,
+            enable_kalman_sv=enable_kalman_sv,
+            kalman_sv_q=kalman_sv_q,
+            enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
+            kalman_beta_q=kalman_beta_q,
+            enable_kalman_llt_bear=enable_kalman_llt_bear,
+            kalman_llt_q_slope=kalman_llt_q_slope,
+        )
+        kf_sv_vol_map = kf_state["sv_vol_map"]
+        kf_beta_filt = kf_state["beta_filt"]
+        kf_llt_bear_mask = kf_state["llt_bear_mask"]
+
     # Vectorized strictly causal candidate pre-index for Sleeve #3 (Low-Vol Quality / Market-Dip Reversal / Residual MR)
     date_to_mr_cands = defaultdict(list)
     if enable_mr_sleeve and mr_top_k > 0 and mr_alloc > 0.0:
@@ -2273,6 +2464,8 @@ def run_portfolio_backtest(
                 continue
             sma200 = mom_sma200_map[sym]
             vol20 = sdata["vol20"]
+            vol_size_arr = kf_sv_vol_map[sym] if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else vol20
+            row_i_mr = sym_to_row[sym]
             bs_arr = mom_bs_map[sym]
             sp60 = split_mask_map.get(sym)
             if sp60 is None:
@@ -2281,6 +2474,7 @@ def run_portfolio_backtest(
             t_idx = np.arange(200, n_s - 1, dtype=np.int64)
             c_cur = closes[t_idx]
             v_cur = vol20[t_idx]
+            vs_cur = vol_size_arr[t_idx]
 
             if mr_mode == "low-vol":
                 c_126 = closes[t_idx - 126]
@@ -2306,7 +2500,7 @@ def run_portfolio_backtest(
                         continue
                     phys_sig = max(float(bs_arr[t]), 0.008)
                     sc = (1.0 / max(float(v_cur[pos_i]), 0.10)) * (1.0 + min(float(r6[pos_i]), 0.50))
-                    date_to_mr_cands[d_str].append((sc, sym, t, float(c_cur[pos_i]), phys_sig, float(v_cur[pos_i])))
+                    date_to_mr_cands[d_str].append((sc, sym, t, float(c_cur[pos_i]), phys_sig, float(vs_cur[pos_i])))
             else:
                 c_prev = closes[t_idx - k_lb]
                 valid_px = np.isfinite(c_cur) & np.isfinite(c_prev) & (c_cur >= min_price) & (c_prev > 0.0)
@@ -2337,7 +2531,8 @@ def run_portfolio_backtest(
                             continue
                         drop_val = -float(r_k[pos_i])
                     else:
-                        ex_ret = float(r_k[pos_i]) - float(mkt_rk[g_i])
+                        beta_hat = float(kf_beta_filt[row_i_mr, g_i]) if kf_beta_filt is not None else 1.0
+                        ex_ret = float(r_k[pos_i]) - beta_hat * float(mkt_rk[g_i])
                         if ex_ret >= 0.0:
                             continue
                         drop_val = -ex_ret
@@ -2345,7 +2540,7 @@ def run_portfolio_backtest(
                     mr_z = drop_val / (phys_sig * sqrt_k)
                     if mr_z < mr_z_min:
                         continue
-                    date_to_mr_cands[d_str].append((mr_z, sym, t, float(c_cur[pos_i]), phys_sig, float(v_cur[pos_i])))
+                    date_to_mr_cands[d_str].append((mr_z, sym, t, float(c_cur[pos_i]), phys_sig, float(vs_cur[pos_i])))
 
     open_positions = []
     closed_trades = []
@@ -2461,7 +2656,9 @@ def run_portfolio_backtest(
                 eff_max_concurrent = min(max_concurrent, 12)
 
         # Layer 5: Macro Regime Volatility Throttle & Bear-Tape Flags (always computed causally)
-        mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
+        mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx]) or (
+            bool(kf_llt_bear_mask[g_idx]) if kf_llt_bear_mask is not None else False
+        )
         mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
         mkt_below_sma200_neg = bool(mkt_below_sma200 and mkt_ret20[g_idx] < 0.0)
         if enable_regime_overlay:
@@ -2552,7 +2749,8 @@ def run_portfolio_backtest(
             if split_mask_map[sym][t]:
                 skip_stats["trailing_split_guard"] += 1
                 continue
-            if max_stock_vol > 0.0 and float(sdata["vol20"][t]) > max_stock_vol:
+            sym_eff_vol = float(kf_sv_vol_map[sym][t]) if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else float(sdata["vol20"][t])
+            if max_stock_vol > 0.0 and sym_eff_vol > max_stock_vol:
                 skip_stats["max_stock_vol_cap"] += 1
                 continue
             if direction == 1 and reason == "REVERSAL":
@@ -2763,7 +2961,7 @@ def run_portfolio_backtest(
             q_stop = (sizing_capital * eff_risk_pct) / max(sl_dist, open_sl_dist)
 
             if enable_vol_target:
-                sym_vol20 = max(float(sdata["vol20"][t]), DEFAULT_VOL_FLOOR)
+                sym_vol20 = max(sym_eff_vol, DEFAULT_VOL_FLOOR)
                 vol_weight = (target_vol / math.sqrt(max(vol_m_eff, 1.0))) / sym_vol20
                 q_vol = (vol_weight * sizing_capital) / max(dec_price, entry_price)
             else:
@@ -2819,7 +3017,7 @@ def run_portfolio_backtest(
                 "score": composite_score,
                 "r_sq": r_sq,
                 "coeff_drift": coeff_drift,
-                "vol20": float(sdata["vol20"][t]),
+                "vol20": sym_eff_vol,
                 "rank_key": (composite_score, bin_confirms, rr_ratio),
             })
 
@@ -2994,7 +3192,7 @@ def run_portfolio_backtest(
                     dec_price = float(sdata["closes"][t])
                     if not np.isfinite(dec_price) or dec_price < min_price:
                         continue
-                    sym_vol20 = float(sdata["vol20"][t])
+                    sym_vol20 = float(kf_sv_vol_map[sym][t]) if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else float(sdata["vol20"][t])
                     # Exclude buyout/merger-arb vol-pins (< 15%) and extreme distressed tails (> 50%)
                     if sym_vol20 < 0.15 or sym_vol20 > mom_max_v:
                         continue
@@ -3461,6 +3659,15 @@ def parse_args():
     parser.add_argument("--ach-osc-vol-max", type=float, default=DEFAULT_ACH_OSC_VOL_MAX, help="Max ACH spherical vol-expansion probability allowed before veto/down-weight (default: 0.65).")
     parser.add_argument("--ach-osc-rsi-max", type=float, default=DEFAULT_ACH_OSC_RSI_MAX, help="Max ACH RSI-reversal probability allowed in 'gate-rsi' mode (default: 0.60).")
 
+    # Tsay Ch. 11 Strictly Causal State-Space / Kalman Filter Controls
+    parser.add_argument("--no-kalman", action="store_true", default=False, help="Disable all 3 Tsay Ch. 11 Kalman Filter modules at once (reverts to boxcar vol20, beta=1 MR, SMA200-only bear).")
+    parser.add_argument("--no-kalman-sv", dest="enable_kalman_sv", action="store_false", default=DEFAULT_ENABLE_KALMAN_SV, help="Disable Ch. 11.3 HRS QML Stochastic Volatility Kalman Filter (reverts sizing & PDE/MOM vol caps to boxcar vol20).")
+    parser.add_argument("--kalman-sv-q", type=float, default=DEFAULT_KALMAN_SV_Q, help="Ch. 11.3 HRS Kalman SV log-vol process variance Q (default: 0.040; R=pi^2/8 fixed by theory).")
+    parser.add_argument("--no-kalman-tvp-beta-mr", dest="enable_kalman_tvp_beta_mr", action="store_false", default=DEFAULT_ENABLE_KALMAN_TVP_BETA_MR, help="Disable Ch. 11.4 Kalman TVP-beta residual in Sleeve #3 MEAN_REV (reverts to naive beta=1).")
+    parser.add_argument("--kalman-beta-q", type=float, default=DEFAULT_KALMAN_BETA_Q, help="Ch. 11.4 Kalman TVP-beta random-walk process variance q_beta (default: 3e-4).")
+    parser.add_argument("--no-kalman-llt-bear", dest="enable_kalman_llt_bear", action="store_false", default=DEFAULT_ENABLE_KALMAN_LLT_BEAR, help="Disable Ch. 11.2.2 Kalman LLT hybrid macro bear regime (reverts to SMA200 only).")
+    parser.add_argument("--kalman-llt-q-slope", type=float, default=DEFAULT_KALMAN_LLT_Q_SLOPE, help="Ch. 11.2.2 Kalman LLT macro slope process variance q_slope (default: 5e-6).")
+
     # Layer 5: Exposure, Sector, Correlation, Regime & Drawdown Controls
     parser.add_argument("--max-net-exposure", type=float, default=DEFAULT_MAX_NET_EXPOSURE, help="Layer 5 max |GrossLong - GrossShort| / equity (default: 0.0 = disabled; pass 0.50 for balanced both-direction runs).")
     parser.add_argument("--sector-csv", default=None, help="Optional CSV (columns: symbol,sector) for Layer 5 GICS sector caps.")
@@ -3664,6 +3871,12 @@ def emit_today_orders(
     ach_osc_window: int = DEFAULT_ACH_OSC_WINDOW,
     ach_osc_vol_max: float = DEFAULT_ACH_OSC_VOL_MAX,
     ach_osc_rsi_max: float = DEFAULT_ACH_OSC_RSI_MAX,
+    enable_kalman_sv: bool = DEFAULT_ENABLE_KALMAN_SV,
+    kalman_sv_q: float = DEFAULT_KALMAN_SV_Q,
+    enable_kalman_tvp_beta_mr: bool = DEFAULT_ENABLE_KALMAN_TVP_BETA_MR,
+    kalman_beta_q: float = DEFAULT_KALMAN_BETA_Q,
+    enable_kalman_llt_bear: bool = DEFAULT_ENABLE_KALMAN_LLT_BEAR,
+    kalman_llt_q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
 ) -> list:
     """
     Production single-source-of-truth daily order blotter emitter.
@@ -3719,6 +3932,22 @@ def emit_today_orders(
             window=ach_osc_window,
         )
 
+    kf_state = build_kalman_portfolio_state(
+        symbols_dict=symbols_dict,
+        ret_mat=ret_mat,
+        mkt_ret=mkt_ret,
+        mkt_index=mkt_index,
+        enable_kalman_sv=enable_kalman_sv,
+        kalman_sv_q=kalman_sv_q,
+        enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
+        kalman_beta_q=kalman_beta_q,
+        enable_kalman_llt_bear=enable_kalman_llt_bear,
+        kalman_llt_q_slope=kalman_llt_q_slope,
+    )
+    kf_sv_vol_map = kf_state["sv_vol_map"]
+    kf_beta_filt = kf_state["beta_filt"]
+    kf_llt_bear_mask = kf_state["llt_bear_mask"]
+
     live_open = load_live_open_positions(positions_csv)
     open_positions = []
     open_syms = set()
@@ -3772,7 +4001,9 @@ def emit_today_orders(
             dd_risk_mult = 0.50
             eff_max_concurrent = min(max_concurrent, 12)
 
-    mkt_below_sma200 = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
+    sma200_bear_today = bool(mkt_index[g_idx] < mkt_sma200[g_idx])
+    llt_bear_today = bool(kf_llt_bear_mask[g_idx]) if kf_llt_bear_mask is not None else False
+    mkt_below_sma200 = sma200_bear_today or llt_bear_today
     mkt_below_sma50_neg = bool(mkt_index[g_idx] < mkt_sma50[g_idx] and mkt_ret20[g_idx] < 0.0)
     mkt_below_sma200_neg = bool(mkt_below_sma200 and mkt_ret20[g_idx] < 0.0)
     if enable_regime_overlay:
@@ -3830,7 +4061,8 @@ def emit_today_orders(
         if has_trailing_split_discontinuity(sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"], t):
             skip_stats["trailing_split_guard"] += 1
             continue
-        if max_stock_vol > 0.0 and float(sdata["vol20"][t]) > max_stock_vol:
+        sym_eff_vol = float(kf_sv_vol_map[sym][t]) if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else float(sdata["vol20"][t])
+        if max_stock_vol > 0.0 and sym_eff_vol > max_stock_vol:
             skip_stats["max_stock_vol_cap"] += 1
             continue
         if direction == 1 and reason == "REVERSAL":
@@ -4020,10 +4252,10 @@ def emit_today_orders(
         eff_risk_pct = risk_pct * l2_risk_mult * dd_risk_mult * (tail_throttle if has_tstate else 1.0) * mnig4f_risk_mult
         q_stop = (mtm_equity * eff_risk_pct) / sl_dist
         if enable_vol_target:
-            sym_vol20 = max(float(sdata["vol20"][t]), DEFAULT_VOL_FLOOR)
+            sym_vol20 = max(sym_eff_vol, DEFAULT_VOL_FLOOR)
             q_vol = ((target_vol / math.sqrt(max(vol_m_eff, 1.0))) / sym_vol20) * mtm_equity / dec_price
         else:
-            sym_vol20 = float(sdata["vol20"][t])
+            sym_vol20 = sym_eff_vol
             q_vol = float("inf")
         q_cap = (mtm_equity * max_position_pct) / dec_price
         shares = float(math.floor(l_regime * min(q_stop, q_vol, q_cap)))
@@ -4210,7 +4442,7 @@ def emit_today_orders(
             dec_price = float(sdata["closes"][t])
             if not np.isfinite(dec_price) or dec_price < min_price:
                 continue
-            sym_vol20 = float(sdata["vol20"][t])
+            sym_vol20 = float(kf_sv_vol_map[sym][t]) if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else float(sdata["vol20"][t])
             if sym_vol20 < 0.15 or sym_vol20 > mom_max_v:
                 continue
             sma200 = float(np.mean(sdata["closes"][max(0, t - 199) : t + 1]))
@@ -4344,6 +4576,7 @@ def emit_today_orders(
                 sym_vol20 = float(sdata["vol20"][t])
                 if sym_vol20 < mr_min_v or sym_vol20 > mr_max_v:
                     continue
+                sym_size_vol = float(kf_sv_vol_map[sym][t]) if (kf_sv_vol_map is not None and sym in kf_sv_vol_map) else sym_vol20
                 sma200 = float(np.mean(sdata["closes"][max(0, t - 199) : t + 1]))
                 if dec_price <= sma200:
                     continue
@@ -4358,7 +4591,7 @@ def emit_today_orders(
                     if r6 <= 0.0:
                         continue
                     sc = (1.0 / max(sym_vol20, 0.10)) * (1.0 + min(r6, 0.50))
-                    mr_cands.append((sc, sym, dec_price, phys_sig, sym_vol20))
+                    mr_cands.append((sc, sym, dec_price, phys_sig, sym_size_vol))
                 else:
                     c_prev = float(sdata["closes"][t - k_lb])
                     if not np.isfinite(c_prev) or c_prev <= 0.0:
@@ -4367,13 +4600,17 @@ def emit_today_orders(
                     min_drop = -0.04 if mr_mode == "mkt-dip" else -0.03
                     if r_k > min_drop:
                         continue
-                    drop_val = -r_k if mr_mode == "mkt-dip" else -(r_k - mkt_rk_cur)
+                    if mr_mode == "mkt-dip":
+                        drop_val = -r_k
+                    else:
+                        beta_hat = float(kf_beta_filt[sym_to_row[sym], g_idx]) if kf_beta_filt is not None else 1.0
+                        drop_val = -(r_k - beta_hat * mkt_rk_cur)
                     if drop_val <= 0.0:
                         continue
                     mr_z = drop_val / (max(phys_sig, 0.01) * sqrt_k)
                     if mr_z < mr_z_min:
                         continue
-                    mr_cands.append((mr_z, sym, dec_price, phys_sig, sym_vol20))
+                    mr_cands.append((mr_z, sym, dec_price, phys_sig, sym_size_vol))
 
         mr_cands.sort(key=lambda x: x[0], reverse=True)
         mr_emitted = 0
@@ -4464,9 +4701,18 @@ def emit_today_orders(
         f"  PRODUCTION DAILY ORDER BLOTTER — Decision Close: {target_date}  "
         f"(Execute Core Session 9:31 AM ET, extended_hours=False)"
     )
+    mkt_regime_lbl = (
+        "BEAR (<SMA200 & LLT<0)"
+        if (sma200_bear_today and llt_bear_today)
+        else (
+            "BEAR (<SMA200)"
+            if sma200_bear_today
+            else ("BEAR (Kalman LLT<0)" if llt_bear_today else ("WEAK (<SMA50)" if mkt_below_sma50_neg else "BULL"))
+        )
+    )
     print(
         f"  Account Equity: ${mtm_equity:,.2f} | Peak: ${hwm:,.2f} (DD: {cur_dd_pct:.2f}%) | "
-        f"Live Open: {len(live_open)} | Market Proxy: {'BEAR (<SMA200)' if mkt_below_sma200 else ('WEAK (<SMA50)' if mkt_below_sma50_neg else 'BULL')}"
+        f"Live Open: {len(live_open)} | Market Proxy: {mkt_regime_lbl}"
     )
     print("=" * 125)
     if admitted:
@@ -4528,6 +4774,18 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
             symbols_dict=symbols_dict,
             window=base_kwargs.get("ach_osc_window", DEFAULT_ACH_OSC_WINDOW),
         )
+    kalman_cache = build_kalman_portfolio_state(
+        symbols_dict=symbols_dict,
+        ret_mat=aligned[3],
+        mkt_ret=aligned[4],
+        mkt_index=aligned[5],
+        enable_kalman_sv=base_kwargs.get("enable_kalman_sv", DEFAULT_ENABLE_KALMAN_SV),
+        kalman_sv_q=base_kwargs.get("kalman_sv_q", DEFAULT_KALMAN_SV_Q),
+        enable_kalman_tvp_beta_mr=base_kwargs.get("enable_kalman_tvp_beta_mr", DEFAULT_ENABLE_KALMAN_TVP_BETA_MR),
+        kalman_beta_q=base_kwargs.get("kalman_beta_q", DEFAULT_KALMAN_BETA_Q),
+        enable_kalman_llt_bear=base_kwargs.get("enable_kalman_llt_bear", DEFAULT_ENABLE_KALMAN_LLT_BEAR),
+        kalman_llt_q_slope=base_kwargs.get("kalman_llt_q_slope", DEFAULT_KALMAN_LLT_Q_SLOPE),
+    )
 
     scenarios = [
         # 1. Walk-Forward Splits
@@ -4567,6 +4825,7 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
             kw["mnig4f_engine"] = mnig4f_engine
         if ach_osc_engine is not None:
             kw["ach_osc_engine"] = ach_osc_engine
+        kw["kalman_cache"] = kalman_cache
         r = run_portfolio_backtest(symbols_dict=symbols_dict, **kw)
         i = r.get("inst", {})
         rec = {
@@ -4821,6 +5080,10 @@ def load_or_build_symbols_cache(
 
 def main():
     args = parse_args()
+    if args.no_kalman:
+        args.enable_kalman_sv = False
+        args.enable_kalman_tvp_beta_mr = False
+        args.enable_kalman_llt_bear = False
     sector_map = load_sector_map(args.sector_csv)
 
     raw_rf = (args.require_filter or "").strip()
@@ -4919,6 +5182,12 @@ def main():
             ach_osc_window=args.ach_osc_window,
             ach_osc_vol_max=args.ach_osc_vol_max,
             ach_osc_rsi_max=args.ach_osc_rsi_max,
+            enable_kalman_sv=args.enable_kalman_sv,
+            kalman_sv_q=args.kalman_sv_q,
+            enable_kalman_tvp_beta_mr=args.enable_kalman_tvp_beta_mr,
+            kalman_beta_q=args.kalman_beta_q,
+            enable_kalman_llt_bear=args.enable_kalman_llt_bear,
+            kalman_llt_q_slope=args.kalman_llt_q_slope,
         )
         return
 
@@ -4958,6 +5227,11 @@ def main():
         f"(rho>={args.corr_threshold:.2f}, max={args.max_corr_cluster}) | Sectors={len(sector_map)} "
         f"| Regime={args.enable_regime_overlay} | DDBreaker={args.enable_dd_breaker} ({args.dd_tier1:.0f}%/{args.dd_tier2:.0f}%) "
         f"| Cooldown={args.reentry_cooldown}d"
+    )
+    print(
+        f"  Kalman Ch.11: HRS-SV={args.enable_kalman_sv} (Q={args.kalman_sv_q:.3f}, R=pi^2/8) "
+        f"| TVP-Beta-MR={args.enable_kalman_tvp_beta_mr} (q={args.kalman_beta_q:.0e}) "
+        f"| LLT-Bear={args.enable_kalman_llt_bear} (q={args.kalman_llt_q_slope:.0e})"
     )
     print("=" * 115)
 
@@ -5049,6 +5323,12 @@ def main():
         ach_osc_window=args.ach_osc_window,
         ach_osc_vol_max=args.ach_osc_vol_max,
         ach_osc_rsi_max=args.ach_osc_rsi_max,
+        enable_kalman_sv=args.enable_kalman_sv,
+        kalman_sv_q=args.kalman_sv_q,
+        enable_kalman_tvp_beta_mr=args.enable_kalman_tvp_beta_mr,
+        kalman_beta_q=args.kalman_beta_q,
+        enable_kalman_llt_bear=args.enable_kalman_llt_bear,
+        kalman_llt_q_slope=args.kalman_llt_q_slope,
     )
 
     if args.stress_test:

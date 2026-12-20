@@ -14,7 +14,7 @@ Run the workflow after market close (session bar $t$) before the next session op
 # 0. (One-time / periodic Layer 1 refresh) Export the liquid core universe & GICS sector map
 pydevs/bin/python3 toolchain/select-portfolio.py --tier core --sectors-csv results/sectors.csv
 
-# 1. Regenerate full unclipped M7 + Quaternion h5 signals into results/ (18 streams: 3 generators × 6 filters)
+# 1. Regenerate full unclipped M7 + Quaternion h5 signals into results/ (24 streams: 4 generators × 6 filters)
 caffeinate -di toolchain/ensemble --generate-input results/ensemble results/ensemble.csv
 
 # 2. Refresh per-symbol signal diagnostics & radar sheet into results/
@@ -43,7 +43,7 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py \
 ```
 
 > **Which output should drive live orders?**
-> - Use **`portfolio-backtest.py --emit-today-orders`** as the **primary live/paper execution blotter**: it enforces Layer 2 causal baseline eligibility, Layer 3 all-filter signed consensus (`sign(sum(all filter signals))` with `MinW >= 20` and `MinHVol >= 10%`), Layer 4 volatility-parity sizing, Layer 5 GICS sector / correlation / bear-tape / drawdown caps, and the optional cross-sectional momentum sleeve. Passing `--emit-today-orders` prints **only** the `PRODUCTION DAILY ORDER BLOTTER` (omitting it prints full backtest stats).
+> - Use **`portfolio-backtest.py --emit-today-orders`** as the **primary live/paper execution blotter**: it enforces Layer 2 causal baseline eligibility, Layer 3 all-filter signed consensus (`sign(sum(all filter signals))` with `MinW >= 20` and `MinHVol >= 10%`), Layer 4 volatility-parity sizing (powered by the Tsay Ch. 11.3 HRS Kalman SV filter), Layer 5 GICS sector / correlation / Kalman LLT hybrid bear-tape / drawdown caps, and the orthogonal Momentum + Kalman TVP-β Residual MR sleeves. Passing `--emit-today-orders` prints **only** the `PRODUCTION DAILY ORDER BLOTTER` (omitting it prints full backtest stats).
 > - Use **`results/signal-accuracy.csv`** as a **symbol-level diagnostic and radar sheet** for inspecting individual ticker kinematics (`tau_bars`, `whipsaw_pct`, `win_mae_pct`), transform telemetry (`p`, `r_squared`, `pred_ret_pct`, `weyl_bias`, `spectral_centroid`, `coeff_drift`), and manual `REVERSAL` probe management.
 > - Optional: run `toolchain/trade results/ensemble results/trading.csv --notify-today` and `toolchain/place-order --notify-today --dry-run` if using the standalone Alpaca paper bracket helper (Section 8).
 
@@ -58,7 +58,7 @@ Every row in `results/signal-accuracy.csv` has passed both historical fee-adjust
 | Column | Meaning | How to Use It |
 | :--- | :--- | :--- |
 | `Symbol` | Ticker plus channel status (`✅` or `💀`) | Trade **only `✅`** tickers (current reference close remains strictly inside the active `[SL, TP]` channel). Skip `💀`. |
-| `Best Generator` | Winning signal generator (`normalized-z`, `estimated-stdev`, `log-variance`) | Identifies the volatility/moment estimator driving the ticker's historical edge. |
+| `Best Generator` | Winning signal generator (`normalized-z`, `estimated-stdev`, `log-variance`, `ar-log-vol`) | Identifies the volatility/moment estimator driving the ticker's historical edge (`ar-log-vol` uses causal `AR(3, 50)` on 5-day Yang–Zhang OHLC log-volatility gated on `R² >= 0.70`). |
 | `Best Filter` | Winning active transform filter from the **`h5` Hyperbolic + Quaternion PDE** set: 4 Complex (`hyperbolic-general`, `hyperbolic-prime-ratio`, `hyperbolic-pde-matrix-product`, `hyperbolic-pde-prime-ratio`) + 1 Quaternion PDE (`hyperbolic-quaternion-pde-matrix-product`) | Confirms which coherent integral-transform or Quaternion (`ℍ`) PDE filter achieved plurality on this symbol (`baseline` is reserved strictly for causal Layer 2 eligibility and never traded). |
 | `Evaluations` | Count of resolved historical signal windows | Prefer symbols with sufficient sample size (`Evaluations >= 12`). |
 | `Profit Factor` | Historical fee-adjusted gross profit / gross loss | Prefer `Profit Factor >= 1.25` (`>= 1.50` for high-conviction sizing). |
@@ -237,7 +237,7 @@ Suppose a row shows `direction = -1`, `reason = REVERSAL`, `window_size = 14`, `
 
 ## 7. Automated Playbook & Portfolio Simulation (`trading.py`, `ensemble.py` & `portfolio-backtest.py`) ##
 
-[`toolchain/trade`](../toolchain/trade), [`toolchain/trading.py`](../toolchain/trading.py), [`toolchain/ensemble`](../toolchain/ensemble), [`toolchain/ensemble.py`](../toolchain/ensemble.py), and [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) automate the execution rules in Sections 2–5 across the **18-stream `(generator, filter)` ensemble** (`3` generators × `(1 baseline + 5 active h5 transform filters)`) in strictly causal walk-forward simulations.
+[`toolchain/trade`](../toolchain/trade), [`toolchain/trading.py`](../toolchain/trading.py), [`toolchain/ensemble`](../toolchain/ensemble), [`toolchain/ensemble.py`](../toolchain/ensemble.py), and [`toolchain/portfolio-backtest.py`](../toolchain/portfolio-backtest.py) automate the execution rules in Sections 2–5 across the **24-stream `(generator, filter)` ensemble** (`4` generators × `(1 baseline + 5 active h5 transform filters)`) in strictly causal walk-forward simulations.
 
 ### Continuous Complex & Quaternion (`ℍ`) Transform Layer ###
 
@@ -249,7 +249,12 @@ Rather than reducing the 5 active Hyperbolic + Quaternion PDE filters (`hyperbol
 4. **Causally Centered Weyl Phase-Space Asymmetry (`weyl_bias`)**: Subtracts each symbol's strictly causal running mean of `weyl_bias` (using prior bars `< t`) before directional scoring so the static negative baseline of MPT/PRT dictionaries never biases rankings toward `SHORT` over `LONG`.
 5. **Tail Contrast (`tail_risk_index`) & Spectral Regime (`spectral_centroid`)**: Computes cross-filter divergence and spectral choppiness ($\bar{\nu} > 1.60$) to gently throttle risk/leverage and widen the `REVERSAL` stop-loss cushion (`beta_sl_eff`) during high-frequency microstructure regimes.
 6. **`M7_PARAMETRIC` + GBM Drift Barriers (`--barrier-mode m7`, default)**: Computes physical volatility-scaled barriers (`base_σ · √W`) blended with channel distance and shifted by the bounded Geometric Brownian Motion drift factor $\exp(\operatorname{clip}(\mu \cdot W,\; -0.20,\; +0.20))$ (protected by a 60-bar trailing split-discontinuity guard `>= 1.85×`). C++ retains a `4%` raw `TP` floor (`m7_min_rr = 1.5`) so Layer 2 `baseline` keeps full historical observations, while Layer 3 in `portfolio-backtest.py` enforces `--min-window-size 20` and `--min-horizon-vol 0.10` (`~15%+` target amplitude).
-7. **Orthogonal Multi-Sleeve Book + Idle-Cash T-Bill Sweep (Default ON)**: Pairs the Complex + Quaternion PDE sleeve with **Sleeve #2 (`6-1-sharpe` Cross-Sectional Momentum, `35%` cap, top `10`, `21d` rebalance)**, **Sleeve #3 (Monthly `5d` Residual Mean Reversion, `25%` cap, top `5`, `z >= 2.0`, `5d` hold)**, and **Idle-Cash 3M T-Bill Sweep (`--cash-yield-mode tbill`, `SGOV`/`BIL` proxy)** accruing realistic historical T-bill carry on positive uninvested cash while reporting true Excess Sharpe vs. 3M T-bills. All three remain 1-flag toggleable (`--no-momentum-sleeve`, `--no-mr-sleeve`, `--cash-yield-mode off`), and entries always trade both directions as indicated by signal (with bear-gated shorts via `--short-regime`).
+7. **Orthogonal Multi-Sleeve Book + Idle-Cash T-Bill Sweep (Default ON)**: Pairs the Complex + Quaternion PDE sleeve with **Sleeve #2 (`6-1-sharpe` Cross-Sectional Momentum, `35%` cap, top `10`, `21d` rebalance)**, **Sleeve #3 (Monthly `5d` Kalman TVP-β Residual Mean Reversion, `25%` cap, top `5`, `z >= 2.0`, `5d` hold)**, and **Idle-Cash 3M T-Bill Sweep (`--cash-yield-mode tbill`, `SGOV`/`BIL` proxy)** accruing realistic historical T-bill carry on positive uninvested cash while reporting true Excess Sharpe vs. 3M T-bills. All three remain 1-flag toggleable (`--no-momentum-sleeve`, `--no-mr-sleeve`, `--cash-yield-mode off`), and entries always trade both directions as indicated by signal (with bear-gated shorts via `--short-regime`).
+8. **Tsay Ch. 11 Strictly Causal Kalman Filter Suite (Default ON in `portfolio-backtest.py`)**: Three parameter-lean state-space modules shared across backtesting, `--stress-test`, and `--emit-today-orders`:
+   - **HRS QML Stochastic Volatility (Ch. 11.3, `--kalman-sv-q 0.040`)**: Log-domain local-level filter on `ln|r_t| − E[ln|Z|]` with exact theoretical observation variance `R = π²/8` (compresses single-day fat-tail outliers instead of squaring them). Drives Layer 4 vol-parity sizing across all sleeves and PDE/Momentum volatility caps while keeping Sleeve #3 MR's short-term entry gate on `vol20`.
+   - **Time-Varying Beta Residual MR (Ch. 11.4, `--kalman-beta-q 3e-4`)**: Scalar state-space beta `β̂_t` with adaptive EWMA measurement variance replacing hardcoded `β ≡ 1` in Sleeve #3 Residual MR (`r_k − β̂_t · r_{m,k}`).
+   - **Local Linear Trend Hybrid Bear Regime (Ch. 11.2.2, `--kalman-llt-q-slope 5e-6`)**: 2-state `[μ_t, ν_t]` filter on `ln(mkt_index)`, augmenting the bear-tape flag as `SMA200 OR ν̂_m < 0` (`Market Proxy: BEAR (Kalman LLT<0)` in live blotter output).
+   - Toggle all three off at once with `--no-kalman` (or individually via `--no-kalman-sv`, `--no-kalman-tvp-beta-mr`, `--no-kalman-llt-bear`).
 
 ### Usage ###
 
@@ -294,7 +299,7 @@ toolchain/trade results/ensemble results/trading.csv --notify-today
 ### Optional Flags ###
 
 - **`toolchain/trade` / `toolchain/trading.py`** and **`toolchain/ensemble` / `toolchain/ensemble.py`**:
-  - `--generate-input` (first flag on `toolchain/trade` or `toolchain/ensemble`): Rebuilds `bin/tuxedocat` and regenerates all `3 × 6 = 18` `(generator, filter)` CSV directories under `results/ensemble/` before running the simulation.
+  - `--generate-input` (first flag on `toolchain/trade` or `toolchain/ensemble`): Rebuilds `bin/tuxedocat` and regenerates all `4 × 6 = 24` `(generator, filter)` CSV directories under `results/ensemble/` before running the simulation.
   - `--transform-mode {continuous,binary,binary-strict}` (default: `continuous`): Selects full continuous transform-state mode (excluding raw `baseline`), strict binary mask across the 6 active transform filters only, or legacy binary mode (including `baseline`).
   - `--notify-today`: Prints actionable signals generated on today's session bar $t$ **only for tickers with positive `Hist Ret (%)` (`> 0`)**, ready for execution at next open ($t + 1$), including `Reason`, `Entry Plan`, `TP ($)`, `SL ($)`, continuous transform diagnostics (`R^2`, `PredRet (%)`, `Weyl`, `Nu`, `Drift`), and historical performance (`Hist Win (%)`, `Hist PF`, `Hist DD (%)`, `Hist Ret (%)`).
   - `--barrier-mode {m7,legacy}` (default: `m7`) and `--no-drift-barriers`: Controls `M7_PARAMETRIC` scaling and the GBM drift shift $\exp(\operatorname{clip}(\mu \cdot W, -0.20, +0.20))$ for ablation testing.
@@ -303,6 +308,7 @@ toolchain/trade results/ensemble results/trading.csv --notify-today
   - **Execution & Diagnostics**: `--emit-today-orders` (blotter-only mode), `--stress-test` (16-scenario walk-forward / slippage / plateau suite), `--refresh-cache` (required after regenerating `results/ensemble/`), `--output-csv`, `--output-trades`, `--output-equity`.
   - **Signal Consensus & Layer 2/3 Gates**: `--require-filter` (default: `any`, all-filter signed consensus), `--min-filter-votes` (default: `5`), `--min-window-size` (default: `20`), `--min-horizon-vol` (default: `0.10`), `--l2-min-pf` (default: `1.00`), `--barrier-mode` (default: `m7`), `--transform-mode` (default: `continuous`), `--min-r2` (`0.50`), `--max-coeff-drift` (`6.0`), `--min-pred-z` (`-0.50`).
   - **Portfolio Risk, Multi-Sleeve & Cash Sweep**: `--sector-csv results/sectors.csv`, `--max-sector-gross` (`0.25`; recommended `0.30`), `--max-sector-net` (`0.15`; recommended `0.25`), `--enable-momentum-sleeve` / `--no-momentum-sleeve` (default `True`; `--mom-mode 6-1-sharpe`, `--mom-alloc 0.35`, `--mom-top-k 10`, `--mom-rebalance-days 21`), `--enable-mr-sleeve` / `--no-mr-sleeve` (default `True`; `--mr-mode resid`, `--mr-alloc 0.25`, `--mr-top-k 5`, `--mr-lookback 5`, `--mr-hold-days 5`, `--mr-z-min 2.0`), `--cash-yield-mode {tbill,fixed,off}` (default `tbill`), `--short-regime` (default `bear-sma200`, trades both directions as indicated by signal).
+  - **Tsay Ch. 11 Kalman Filter Controls**: `--no-kalman` (disables all 3 Kalman modules at once), `--no-kalman-sv` / `--kalman-sv-q` (default `0.040`, HRS log-vol process variance with `R = π²/8`), `--no-kalman-tvp-beta-mr` / `--kalman-beta-q` (default `3e-4`, TVP-β process variance for Sleeve #3 MR), `--no-kalman-llt-bear` / `--kalman-llt-q-slope` (default `5e-6`, LLT macro slope process variance).
 
 ### Historical 409-Symbol Ablation Summary (Legacy `$10k` Benchmark, `2026-12-04`) ###
 
@@ -392,7 +398,7 @@ pydevs/bin/python3 toolchain/signal-accuracy.py \
   --sort timestamp --sort-order desc
 ```
 
-3) Rebuild `h5` cache and run portfolio backtest (Momentum, Residual MR, 4F-MNIG `tilt`, and 3M T-Bill sweep are ON by default)
+3) Rebuild `h5_g4` cache and run portfolio backtest (Momentum, TVP-β Residual MR, 4F-MNIG `tilt`, 4Osc-ACH `gate`, Kalman Ch. 11 suite, and 3M T-Bill sweep are ON by default)
 ```bash
 pydevs/bin/python3 toolchain/portfolio-backtest.py --refresh-cache \
   --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25 \

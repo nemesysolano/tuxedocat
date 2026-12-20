@@ -28,6 +28,7 @@ namespace timeseries::model {
             virtual int ν() const = 0;
             inline double σ() const { return σ_; }
             inline double μ() const { return μ_; }
+            virtual double operator()(size_t horizon) const noexcept = 0;
     };
 
     /**
@@ -45,7 +46,6 @@ namespace timeseries::model {
             LinearModel(size_t size_);
             inline size_t size() const { return size_; }
             inline double r2() const { return r2_; }
-            virtual double operator()(size_t horizon) const noexcept = 0;
     };
 
     /**
