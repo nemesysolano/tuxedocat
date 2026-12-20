@@ -143,6 +143,13 @@ DEFAULT_KALMAN_LLT_Q_SLOPE = 5e-6          # Ch. 11.2.2: LLT slope process varia
 _KALMAN_HRS_R_OBS = (math.pi * math.pi) / 8.0   # Exact Var(ln|Z|) for Z ~ N(0,1)
 _KALMAN_HRS_E_LN_ABS_Z = -0.6351814227307392    # Exact E[ln|Z|] = -(gamma + ln 2) / 2
 
+# Monte Carlo Robustness Defaults (Stationary Block Bootstrap + PSR / DSR + Trade Reshuffle)
+DEFAULT_ENABLE_MONTE_CARLO = True
+DEFAULT_MC_SAMPLES = 2000
+DEFAULT_MC_BLOCK_LEN = 20
+DEFAULT_MC_TRIALS = 101
+DEFAULT_MC_TRIAL_SR_STD = 0.095                 # Annualized cross-trial Sharpe dispersion for DSR deflation
+
 # Historical annualized US 3-Month T-Bill yield (SGOV/BIL proxy, net of ~10 bps ETF expense ratio)
 HISTORICAL_TBILL_NET_YIELD = {
     2016: 0.0025,
@@ -2187,6 +2194,127 @@ def compute_institutional_metrics(equity_curve: list, mkt_ret: np.ndarray, date_
     }
 
 
+def compute_monte_carlo_robustness(
+    equity_curve: list,
+    closed_trades: list,
+    initial_capital: float,
+    n_boot: int = DEFAULT_MC_SAMPLES,
+    block_len: int = DEFAULT_MC_BLOCK_LEN,
+    n_trials: int = DEFAULT_MC_TRIALS,
+    trial_sr_std: float = DEFAULT_MC_TRIAL_SR_STD,
+    seed: int = 20261220,
+) -> dict:
+    """
+    Monte Carlo robustness audit (Politis & Romano 1994 stationary block bootstrap +
+    Bailey & Lopez de Prado 2012/2014 PSR/DSR + trade-order reshuffle) computed directly
+    from the realized daily MTM equity curve and closed trade log.
+    """
+    if len(equity_curve) < 30 or n_boot < 100:
+        return {}
+
+    from statistics import NormalDist
+
+    mtm_eq = np.array([row[1] for row in equity_curve], dtype=np.float64)
+    prev_eq = np.maximum(mtm_eq[:-1], 1e-6)
+    daily_rets = (mtm_eq[1:] - mtm_eq[:-1]) / prev_eq
+    T = len(daily_rets)
+    if T < 20:
+        return {}
+
+    rng = np.random.default_rng(int(seed))
+    n_b = int(n_boot)
+    L = max(int(block_len), 1)
+    p_jump = 1.0 / float(L)
+
+    # Stationary block bootstrap index matrix (n_b x T)
+    idx = np.empty((n_b, T), dtype=np.int32)
+    idx[:, 0] = rng.integers(0, T, size=n_b)
+    for t in range(1, T):
+        jump = rng.random(n_b) < p_jump
+        nxt = idx[:, t - 1] + 1
+        nxt[nxt >= T] = 0
+        idx[:, t] = np.where(jump, rng.integers(0, T, size=n_b), nxt)
+
+    R = daily_rets[idx]
+    eq_paths = np.cumprod(1.0 + R, axis=1)
+    cagr_b = (eq_paths[:, -1] ** (252.0 / float(T)) - 1.0) * 100.0
+    sd_b = R.std(axis=1, ddof=1)
+    sharpe_b = np.where(sd_b > 1e-12, (R.mean(axis=1) / sd_b) * math.sqrt(252.0), 0.0)
+    peak_b = np.maximum.accumulate(eq_paths, axis=1)
+    dd_b = ((peak_b - eq_paths) / np.maximum(peak_b, 1e-12)).max(axis=1) * 100.0
+
+    # Probabilistic & Deflated Sharpe Ratio (Bailey & Lopez de Prado 2012/2014)
+    r_sd = float(daily_rets.std(ddof=1))
+    sr_d = (float(daily_rets.mean()) / r_sd) if r_sd > 1e-12 else 0.0
+    z_r = (daily_rets - float(daily_rets.mean())) / max(r_sd, 1e-12)
+    skew = float(np.mean(z_r ** 3))
+    kurt = float(np.mean(z_r ** 4))
+
+    def _psr(sr_daily, bench_daily):
+        denom = math.sqrt(max(1.0 - skew * sr_daily + ((kurt - 1.0) / 4.0) * (sr_daily ** 2), 1e-12))
+        z_val = (sr_daily - bench_daily) * math.sqrt(max(T - 1, 1)) / denom
+        return 0.5 * (1.0 + math.erf(z_val / math.sqrt(2.0))) * 100.0
+
+    psr_pct = _psr(sr_d, 0.0)
+    nt = max(int(n_trials), 2)
+    nd = NormalDist()
+    euler_g = 0.5772156649015329
+    sd_trials_d = float(trial_sr_std) / math.sqrt(252.0)
+    sr_star_d = sd_trials_d * ((1.0 - euler_g) * nd.inv_cdf(1.0 - 1.0 / nt) + euler_g * nd.inv_cdf(1.0 - 1.0 / (nt * math.e)))
+    dsr_pct = _psr(sr_d, sr_star_d)
+
+    # Trade-order reshuffle (path-luck stress on closed-trade sequence)
+    realized_seq_dd = 0.0
+    perm_dd_q = (0.0, 0.0, 0.0, 0.0)
+    if closed_trades and len(closed_trades) >= 10:
+        eq_at = {row[0]: row[1] for row in equity_curve}
+        ordered = sorted(closed_trades, key=lambda tr: str(tr.get("exit_date", "")))
+        tr_ret = np.array(
+            [float(tr["net_pnl"]) / max(float(eq_at.get(tr.get("entry_date"), initial_capital)), 1.0) for tr in ordered],
+            dtype=np.float64,
+        )
+        n_tr = len(tr_ret)
+        eq_seq = np.cumprod(1.0 + tr_ret)
+        pk_seq = np.maximum.accumulate(eq_seq)
+        realized_seq_dd = float(((pk_seq - eq_seq) / np.maximum(pk_seq, 1e-12)).max()) * 100.0
+
+        perm_dd = np.empty(n_b, dtype=np.float64)
+        for i in range(n_b):
+            seq = tr_ret[rng.permutation(n_tr)]
+            eq_p = np.cumprod(1.0 + seq)
+            pk_p = np.maximum.accumulate(eq_p)
+            perm_dd[i] = float(((pk_p - eq_p) / np.maximum(pk_p, 1e-12)).max()) * 100.0
+        perm_dd_q = tuple(float(np.percentile(perm_dd, q)) for q in (5, 50, 95, 99))
+
+    return {
+        "n_boot": n_b,
+        "block_len": L,
+        "n_trials": nt,
+        "sr_star": sr_star_d * math.sqrt(252.0),
+        "skew": skew,
+        "kurt": kurt,
+        "psr_pct": psr_pct,
+        "dsr_pct": dsr_pct,
+        "sharpe_p05": float(np.percentile(sharpe_b, 5)),
+        "sharpe_p50": float(np.percentile(sharpe_b, 50)),
+        "sharpe_p95": float(np.percentile(sharpe_b, 95)),
+        "cagr_p05": float(np.percentile(cagr_b, 5)),
+        "cagr_p50": float(np.percentile(cagr_b, 50)),
+        "cagr_p95": float(np.percentile(cagr_b, 95)),
+        "p_cagr_neg_pct": float(np.mean(cagr_b < 0.0)) * 100.0,
+        "dd_p05": float(np.percentile(dd_b, 5)),
+        "dd_p50": float(np.percentile(dd_b, 50)),
+        "dd_p95": float(np.percentile(dd_b, 95)),
+        "p_dd_gt_15_pct": float(np.mean(dd_b > 15.0)) * 100.0,
+        "p_dd_gt_20_pct": float(np.mean(dd_b > 20.0)) * 100.0,
+        "realized_seq_dd": realized_seq_dd,
+        "perm_dd_p05": perm_dd_q[0],
+        "perm_dd_p50": perm_dd_q[1],
+        "perm_dd_p95": perm_dd_q[2],
+        "perm_dd_p99": perm_dd_q[3],
+    }
+
+
 def compute_causal_sma(closes: np.ndarray, window: int = 60) -> np.ndarray:
     """Strictly causal trailing simple moving average (matches Generator.cpp simple_moving_moments(60))."""
     n = len(closes)
@@ -3706,8 +3834,13 @@ def parse_args():
     parser.add_argument("--output-equity", default=None, help="Optional daily MTM equity curve CSV.")
 
     # Production Validation & Live Daily Order Emitter
-    parser.add_argument("--stress-test", action="store_true", default=False, help="Run walk-forward split validation, slippage sensitivity (0-25 bps), and parameter stability plateau checks.")
+    parser.add_argument("--stress-test", dest="stress_test", action="store_true", default=True, help="Run 16-scenario walk-forward split, slippage (0-25 bps), and parameter plateau suite after the main backtest (default: True).")
+    parser.add_argument("--no-stress-test", dest="stress_test", action="store_false", help="Skip the 16-scenario --stress-test suite after the main backtest.")
     parser.add_argument("--stress-csv", default="results/portfolio-stress-test.csv", help="Output CSV for --stress-test results.")
+    parser.add_argument("--no-monte-carlo", dest="enable_monte_carlo", action="store_false", default=DEFAULT_ENABLE_MONTE_CARLO, help="Disable Monte Carlo stationary block-bootstrap & PSR/DSR robustness report.")
+    parser.add_argument("--mc-samples", type=int, default=DEFAULT_MC_SAMPLES, help="Monte Carlo bootstrap & trade-reshuffle replicate count (default: 2000).")
+    parser.add_argument("--mc-block-len", type=int, default=DEFAULT_MC_BLOCK_LEN, help="Stationary block-bootstrap mean block length in trading days (default: 20).")
+    parser.add_argument("--mc-trials", type=int, default=DEFAULT_MC_TRIALS, help="Number of research trials for Deflated Sharpe Ratio (default: 101).")
     parser.add_argument("--emit-today-orders", action="store_true", default=False, help="Emit the ranked Layers 2-6 daily order blotter for --as-of-date (default: latest bar in universe) respecting live open positions.")
     parser.add_argument("--as-of-date", default=None, help="Decision close date (YYYY-MM-DD) for --emit-today-orders (default: latest date present across loaded symbols).")
     parser.add_argument("--positions-csv", default=None, help="Optional live positions CSV (from fetch-positions.py) for --emit-today-orders heat/sector/correlation accounting.")
@@ -4746,7 +4879,16 @@ def emit_today_orders(
     return admitted
 
 
-def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str = None) -> list:
+def run_stress_test_suite(
+    symbols_dict: dict,
+    base_kwargs: dict,
+    stress_csv: str = None,
+    market_cache: tuple = None,
+    mnig4f_engine=None,
+    ach_osc_engine=None,
+    kalman_cache: dict = None,
+    full_sample_res: dict = None,
+) -> list:
     """
     Production robustness validation suite:
       1. Walk-Forward Split Validation (In-Sample <= 2021 vs. Out-of-Sample Holdout >= 2022,
@@ -4754,38 +4896,38 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
       2. Slippage & Transaction-Cost Sensitivity (0, 5, 10, 15, 25 bps per leg).
       3. Parameter Stability Plateau (corr_threshold, vol_m_eff, and sizing pairs).
     """
-    all_dates_set = set()
-    for sdata in symbols_dict.values():
-        all_dates_set.update(str(d) for d in sdata["timestamps"])
-    sorted_dates = sorted(all_dates_set)
-    aligned = build_aligned_market_matrices(symbols_dict, sorted_dates)
-    market_cache = (*aligned, sorted_dates)
-    mnig4f_engine = None
-    if base_kwargs.get("mnig4f_mode", DEFAULT_MNIG4F_MODE) != "off":
+    if market_cache is None:
+        all_dates_set = set()
+        for sdata in symbols_dict.values():
+            all_dates_set.update(str(d) for d in sdata["timestamps"])
+        sorted_dates = sorted(all_dates_set)
+        aligned = build_aligned_market_matrices(symbols_dict, sorted_dates)
+        market_cache = (*aligned, sorted_dates)
+    if mnig4f_engine is None and base_kwargs.get("mnig4f_mode", DEFAULT_MNIG4F_MODE) != "off":
         mnig4f_engine = FourFactorMNIGEngine(
-            sym_to_row=aligned[0],
-            ret_mat=aligned[3],
+            sym_to_row=market_cache[0],
+            ret_mat=market_cache[3],
             sector_map=base_kwargs.get("sector_map"),
             window=base_kwargs.get("mnig4f_window", DEFAULT_MNIG4F_WINDOW),
         )
-    ach_osc_engine = None
-    if base_kwargs.get("ach_osc_mode", DEFAULT_ACH_OSC_MODE) != "off":
+    if ach_osc_engine is None and base_kwargs.get("ach_osc_mode", DEFAULT_ACH_OSC_MODE) != "off":
         ach_osc_engine = OscillatorACHEngine(
             symbols_dict=symbols_dict,
             window=base_kwargs.get("ach_osc_window", DEFAULT_ACH_OSC_WINDOW),
         )
-    kalman_cache = build_kalman_portfolio_state(
-        symbols_dict=symbols_dict,
-        ret_mat=aligned[3],
-        mkt_ret=aligned[4],
-        mkt_index=aligned[5],
-        enable_kalman_sv=base_kwargs.get("enable_kalman_sv", DEFAULT_ENABLE_KALMAN_SV),
-        kalman_sv_q=base_kwargs.get("kalman_sv_q", DEFAULT_KALMAN_SV_Q),
-        enable_kalman_tvp_beta_mr=base_kwargs.get("enable_kalman_tvp_beta_mr", DEFAULT_ENABLE_KALMAN_TVP_BETA_MR),
-        kalman_beta_q=base_kwargs.get("kalman_beta_q", DEFAULT_KALMAN_BETA_Q),
-        enable_kalman_llt_bear=base_kwargs.get("enable_kalman_llt_bear", DEFAULT_ENABLE_KALMAN_LLT_BEAR),
-        kalman_llt_q_slope=base_kwargs.get("kalman_llt_q_slope", DEFAULT_KALMAN_LLT_Q_SLOPE),
-    )
+    if kalman_cache is None:
+        kalman_cache = build_kalman_portfolio_state(
+            symbols_dict=symbols_dict,
+            ret_mat=market_cache[3],
+            mkt_ret=market_cache[4],
+            mkt_index=market_cache[5],
+            enable_kalman_sv=base_kwargs.get("enable_kalman_sv", DEFAULT_ENABLE_KALMAN_SV),
+            kalman_sv_q=base_kwargs.get("kalman_sv_q", DEFAULT_KALMAN_SV_Q),
+            enable_kalman_tvp_beta_mr=base_kwargs.get("enable_kalman_tvp_beta_mr", DEFAULT_ENABLE_KALMAN_TVP_BETA_MR),
+            kalman_beta_q=base_kwargs.get("kalman_beta_q", DEFAULT_KALMAN_BETA_Q),
+            enable_kalman_llt_bear=base_kwargs.get("enable_kalman_llt_bear", DEFAULT_ENABLE_KALMAN_LLT_BEAR),
+            kalman_llt_q_slope=base_kwargs.get("kalman_llt_q_slope", DEFAULT_KALMAN_LLT_Q_SLOPE),
+        )
 
     scenarios = [
         # 1. Walk-Forward Splits
@@ -4818,15 +4960,29 @@ def run_stress_test_suite(symbols_dict: dict, base_kwargs: dict, stress_csv: str
     print("-" * len(hdr))
 
     for cat, label, overrides in scenarios:
-        kw = dict(base_kwargs)
-        kw.update(overrides)
-        kw["market_cache"] = market_cache
-        if mnig4f_engine is not None:
-            kw["mnig4f_engine"] = mnig4f_engine
-        if ach_osc_engine is not None:
-            kw["ach_osc_engine"] = ach_osc_engine
-        kw["kalman_cache"] = kalman_cache
-        r = run_portfolio_backtest(symbols_dict=symbols_dict, **kw)
+        can_reuse_full = (
+            full_sample_res is not None
+            and (
+                (not overrides)
+                or (
+                    label == "5 bps / leg (Base Model)"
+                    and base_kwargs.get("apply_fees", True)
+                    and abs(float(base_kwargs.get("slippage_bps", SLIPPAGE_BPS)) - 5.0) < 1e-9
+                )
+            )
+        )
+        if can_reuse_full:
+            r = full_sample_res
+        else:
+            kw = dict(base_kwargs)
+            kw.update(overrides)
+            kw["market_cache"] = market_cache
+            if mnig4f_engine is not None:
+                kw["mnig4f_engine"] = mnig4f_engine
+            if ach_osc_engine is not None:
+                kw["ach_osc_engine"] = ach_osc_engine
+            kw["kalman_cache"] = kalman_cache
+            r = run_portfolio_backtest(symbols_dict=symbols_dict, **kw)
         i = r.get("inst", {})
         rec = {
             "Category": cat,
@@ -5331,11 +5487,53 @@ def main():
         kalman_llt_q_slope=args.kalman_llt_q_slope,
     )
 
+    shared_market_cache = None
+    shared_mnig4f_engine = None
+    shared_ach_osc_engine = None
+    shared_kalman_cache = None
     if args.stress_test:
-        run_stress_test_suite(symbols_dict=symbols_dict, base_kwargs=run_kwargs, stress_csv=args.stress_csv)
-        return
+        all_dates_set = set()
+        for sdata in symbols_dict.values():
+            all_dates_set.update(str(d) for d in sdata["timestamps"])
+        sorted_dates = sorted(all_dates_set)
+        aligned = build_aligned_market_matrices(symbols_dict, sorted_dates)
+        shared_market_cache = (*aligned, sorted_dates)
+        if args.mnig4f_mode != "off":
+            shared_mnig4f_engine = FourFactorMNIGEngine(
+                sym_to_row=aligned[0],
+                ret_mat=aligned[3],
+                sector_map=sector_map,
+                window=args.mnig4f_window,
+            )
+        if args.ach_osc_mode != "off":
+            shared_ach_osc_engine = OscillatorACHEngine(
+                symbols_dict=symbols_dict,
+                window=args.ach_osc_window,
+            )
+        shared_kalman_cache = build_kalman_portfolio_state(
+            symbols_dict=symbols_dict,
+            ret_mat=aligned[3],
+            mkt_ret=aligned[4],
+            mkt_index=aligned[5],
+            enable_kalman_sv=args.enable_kalman_sv,
+            kalman_sv_q=args.kalman_sv_q,
+            enable_kalman_tvp_beta_mr=args.enable_kalman_tvp_beta_mr,
+            kalman_beta_q=args.kalman_beta_q,
+            enable_kalman_llt_bear=args.enable_kalman_llt_bear,
+            kalman_llt_q_slope=args.kalman_llt_q_slope,
+        )
 
-    res = run_portfolio_backtest(symbols_dict=symbols_dict, **run_kwargs)
+    main_kwargs = dict(run_kwargs)
+    if shared_market_cache is not None:
+        main_kwargs["market_cache"] = shared_market_cache
+    if shared_mnig4f_engine is not None:
+        main_kwargs["mnig4f_engine"] = shared_mnig4f_engine
+    if shared_ach_osc_engine is not None:
+        main_kwargs["ach_osc_engine"] = shared_ach_osc_engine
+    if shared_kalman_cache is not None:
+        main_kwargs["kalman_cache"] = shared_kalman_cache
+
+    res = run_portfolio_backtest(symbols_dict=symbols_dict, **main_kwargs)
 
     inst = res.get("inst", {})
     print("\n" + "=" * 115)
@@ -5378,6 +5576,36 @@ def main():
     if inst.get("yearly_rows"):
         print("\nCalendar-Year Performance:")
         print(pd.DataFrame(inst["yearly_rows"]).to_string(index=False))
+
+    mc = {}
+    if args.enable_monte_carlo and res.get("equity_curve"):
+        mc = compute_monte_carlo_robustness(
+            equity_curve=res["equity_curve"],
+            closed_trades=res.get("trades_list", []),
+            initial_capital=args.capital,
+            n_boot=args.mc_samples,
+            block_len=args.mc_block_len,
+            n_trials=args.mc_trials,
+        )
+        if mc:
+            print(f"\nMonte Carlo Robustness ({mc['n_boot']:,} Stationary Block-Bootstrap Replicates, L={mc['block_len']}d):")
+            print(
+                f"  Bootstrap Sharpe (5/50/95%):     {mc['sharpe_p05']:.3f} / {mc['sharpe_p50']:.3f} / {mc['sharpe_p95']:.3f}"
+                f"  | PSR(SR>0): {mc['psr_pct']:.2f}% | DSR(N={mc['n_trials']}, SR*={mc['sr_star']:.3f}): {mc['dsr_pct']:.2f}%"
+            )
+            print(
+                f"  Bootstrap CAGR   (5/50/95%):     {mc['cagr_p05']:+.2f}% / {mc['cagr_p50']:+.2f}% / {mc['cagr_p95']:+.2f}%"
+                f"  | P(CAGR < 0): {mc['p_cagr_neg_pct']:.2f}% | Skew: {mc['skew']:+.2f} | Kurt: {mc['kurt']:.2f}"
+            )
+            print(
+                f"  Bootstrap Max DD (5/50/95%):     {mc['dd_p05']:.2f}% / {mc['dd_p50']:.2f}% / {mc['dd_p95']:.2f}%"
+                f"  | P(DD > 15%): {mc['p_dd_gt_15_pct']:.1f}% | P(DD > 20%): {mc['p_dd_gt_20_pct']:.1f}%"
+            )
+            if mc["realized_seq_dd"] > 0.0:
+                print(
+                    f"  Trade Reshuffle DD (5/50/95/99%): {mc['perm_dd_p05']:.2f}% / {mc['perm_dd_p50']:.2f}% / "
+                    f"{mc['perm_dd_p95']:.2f}% / {mc['perm_dd_p99']:.2f}%  (Realized Seq DD: {mc['realized_seq_dd']:.2f}%)"
+                )
 
     if args.output_trades and res["trades_list"]:
         out_tr = Path(args.output_trades)
@@ -5433,9 +5661,28 @@ def main():
             "Avg Net (%)": round(inst.get("avg_net_pct", 0.0), 2),
             "Max Heat (%)": round(inst.get("max_heat_pct", 0.0), 2),
             "Positive Years (%)": round(inst.get("pos_year_pct", 0.0), 1),
+            "MC Sharpe P05": round(mc.get("sharpe_p05", 0.0), 3) if mc else "",
+            "MC MaxDD P95 (%)": round(mc.get("dd_p95", 0.0), 2) if mc else "",
+            "PSR (%)": round(mc.get("psr_pct", 0.0), 2) if mc else "",
+            "DSR (%)": round(mc.get("dsr_pct", 0.0), 2) if mc else "",
         }
         pd.DataFrame([summary_record]).to_csv(out_sum, index=False)
         print(f"[INFO] Summary performance record saved to {args.output_csv}.")
+
+    if args.stress_test:
+        stress_base_kwargs = dict(run_kwargs)
+        stress_base_kwargs["start_date"] = None
+        stress_base_kwargs["end_date"] = None
+        run_stress_test_suite(
+            symbols_dict=symbols_dict,
+            base_kwargs=stress_base_kwargs,
+            stress_csv=args.stress_csv,
+            market_cache=shared_market_cache,
+            mnig4f_engine=shared_mnig4f_engine,
+            ach_osc_engine=shared_ach_osc_engine,
+            kalman_cache=shared_kalman_cache,
+            full_sample_res=(res if (args.start_date is None and args.end_date is None) else None),
+        )
 
 
 if __name__ == "__main__":

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 
 function prepare_folder {
-    FOLDER=$1
-    if [ ! -d "${FOLDER}"  ];
-    then
-        mkdir -p "$FOLDER"
+    local FOLDER="$1"
+    if [ -z "${FOLDER}" ] || [ "${FOLDER}" = "/" ]; then
+        echo "Error: refusing to clean invalid folder '${FOLDER}'." >&2
+        exit 1
+    fi
+    if [ ! -d "${FOLDER}" ]; then
+        mkdir -p "${FOLDER}"
     else
-        rm -rf "${FOLDER}/*"
-    fi    
+        rm -rf "${FOLDER}"/*
+    fi
 }
 
 function has_csv_files {
@@ -47,6 +50,7 @@ SIGNALS_FOLDER=$(realpath "${SCRIPT_DIR}/../results/signals")
 PYTHON_ENV="${SCRIPT_DIR}/../pydevs"
 
 GENERATE_INPUT=false
+UPDATE_INPUT=false
 
 case "${1:-}" in
     --generate-input=*)
@@ -55,6 +59,14 @@ case "${1:-}" in
         ;;
     --generate-input)
         GENERATE_INPUT=true
+        shift
+        ;;
+    --update-input=*)
+        UPDATE_INPUT="${1#*=}"
+        shift
+        ;;
+    --update-input)
+        UPDATE_INPUT=true
         shift
         ;;
 esac
@@ -69,6 +81,18 @@ if [ "${GENERATE_INPUT}" = "true" ]; then
             prepare_folder "$OUTPUT_FOLDER"
             "${BIN_FOLDER}/tuxedocat" play "${GENERATOR}" "${FILTER}" "${ENSEMBLE_DSN}" "${ENSEMBLE_UID}" "${ENSEMBLE_PWD}" "$OUTPUT_FOLDER"
             echo "Generated ensemble info ${GENERATOR} ${FILTER}"
+        done
+    done
+elif [ "${UPDATE_INPUT}" = "true" ]; then
+    make -C "${SCRIPT_DIR}/.." __CLI_MAIN__=true -j8 || exit 1
+    mkdir -p "$ENSEMBLE_FOLDER"
+
+    for GENERATOR in "${GENERATORS[@]}"; do
+        for FILTER in "${FILTERS[@]}"; do
+            OUTPUT_FOLDER="${ENSEMBLE_FOLDER}/${GENERATOR}/${FILTER}"
+            mkdir -p "$OUTPUT_FOLDER"
+            "${BIN_FOLDER}/tuxedocat" play "${GENERATOR}" "${FILTER}" "${ENSEMBLE_DSN}" "${ENSEMBLE_UID}" "${ENSEMBLE_PWD}" "$OUTPUT_FOLDER"
+            echo "Updated ensemble info ${GENERATOR} ${FILTER}"
         done
     done
 else

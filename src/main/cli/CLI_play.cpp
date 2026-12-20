@@ -9,9 +9,12 @@
 #include "signal/EstimatedDevGenerator.h"
 #include "feed/DataFrameFeed.h"
 #include "timeseries/timeseries.h"
+#include <algorithm>
 #include <cassert>
+#include <ctime>
 #include <functional>
 #include <iomanip>
+#include <sstream>
 #include "utils/names.h"
 #include <fstream>
 #include "process/ThreadPool.h"
@@ -56,21 +59,125 @@ namespace cli {
         }
     }
 
-   void print_journal(
+    // Trailing warmup bars replayed prior to next_timestamp during incremental appends:
+    // covers Generator (MIN_FILTER_BARS=60), ARLogVol (55), *_SCALE_WINDOW (360),
+    // Quaternion PDE (126+60), plus cushion for prev_coefficients_ (coeff_drift).
+    constexpr size_t INCREMENTAL_WARMUP_BARS = 500;
+
+    optional<sys_seconds> parse_journal_timestamp(const string & cell) {
+        std::tm tm_val = {};
+        std::istringstream iss(cell);
+        iss >> std::get_time(&tm_val, "%Y-%m-%d %H:%M:%S");
+        if (iss.fail()) {
+            tm_val = {};
+            iss.clear();
+            iss.str(cell);
+            iss >> std::get_time(&tm_val, "%Y-%m-%d");
+            if (iss.fail()) {
+                return nullopt;
+            }
+        }
+#ifdef _WIN32
+        const std::time_t tt = _mkgmtime(&tm_val);
+#else
+        const std::time_t tt = timegm(&tm_val);
+#endif
+        return chrono::time_point_cast<chrono::seconds>(chrono::system_clock::from_time_t(tt));
+    }
+
+    optional<sys_seconds> get_last_timestamp(const string & file_path) {
+        if (!Files::is_regular_file(file_path)) {
+            return nullopt;
+        }
+
+        ifstream in(file_path);
+        if (!in.is_open()) {
+            return nullopt;
+        }
+
+        string header;
+        if (!std::getline(in, header)) {
+            return nullopt;
+        }
+        if (!header.empty() && header.back() == '\r') {
+            header.pop_back();
+        }
+
+        // Locate the "timestamp" column (col 1 in 24-column journal CSVs; col 0 in OHLCV CSVs).
+        size_t ts_col = string::npos;
+        size_t col = 0;
+        size_t start = 0;
+        while (true) {
+            const size_t end = header.find(',', start);
+            const string cell = (end == string::npos) ? header.substr(start) : header.substr(start, end - start);
+            if (cell == "timestamp" || cell == "TIMESTAMP") {
+                ts_col = col;
+                break;
+            }
+            ++col;
+            if (end == string::npos) {
+                break;
+            }
+            start = end + 1;
+        }
+        if (ts_col == string::npos) {
+            return nullopt;
+        }
+
+        optional<sys_seconds> max_ts = nullopt;
+        string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            size_t c_idx = 0;
+            size_t pos = 0;
+            while (c_idx < ts_col) {
+                const size_t next = line.find(',', pos);
+                if (next == string::npos) {
+                    pos = string::npos;
+                    break;
+                }
+                pos = next + 1;
+                ++c_idx;
+            }
+            if (pos == string::npos) {
+                continue;
+            }
+            const size_t end = line.find(',', pos);
+            const string ts_cell = (end == string::npos) ? line.substr(pos) : line.substr(pos, end - pos);
+            const auto parsed = parse_journal_timestamp(ts_cell);
+            if (parsed.has_value() && (!max_ts.has_value() || *parsed > *max_ts)) {
+                max_ts = parsed;
+            }
+        }
+
+        return max_ts;
+    }
+
+    void print_journal(
         ostream & output,
         const vector<Signal> & signals,
-        const DataFrameFeed & dataframe_feed
+        const DataFrameFeed & dataframe_feed,
+        bool append_mode = false,
+        const optional<sys_seconds> & min_timestamp = nullopt
     ) {
         journal_map journal(create_journal_map(signals, dataframe_feed));
 
-        // Output `journal` into standard output as json format.
-        
-        output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,reason,window_size,r,x_min,x_max,acceleration,p,r_squared,predicted_return,weyl_bias,spectral_centroid,coeff_drift" << endl;
+        if (!append_mode) {
+            output << "symbol,timestamp,open,high,low,close,volume,μ,σ,M,δ,signal,reason,window_size,r,x_min,x_max,acceleration,p,r_squared,predicted_return,weyl_bias,spectral_centroid,coeff_drift" << endl;
+        }
         for (const auto & [symbol, entries] : journal) {
             bool first = true;
-            for(const auto & [timestamp, pair]: entries) {
-                if(first) {
+            for (const auto & [timestamp, pair] : entries) {
+                if (!append_mode && first) {
                     first = false;
+                    continue;
+                }
+                if (min_timestamp.has_value() && timestamp < *min_timestamp) {
                     continue;
                 }
 
@@ -100,23 +207,20 @@ namespace cli {
                     pair.second.weyl_bias(),
                     pair.second.spectral_centroid(),
                     pair.second.coeff_drift()
-                ) << endl;                
+                ) << endl;
             }
         }
     }
 
-
     bool play(const string & input_file, const string & strategy_name, const string & portfolio_name, const string & output_directory) {
         const string output_file = (filesystem::path(output_directory) / filesystem::path(input_file).filename()).string();
-        ofstream out(output_file);
-        
-        if(!out.is_open()) {
-            return false;
-        }
-        
+        const optional<sys_seconds> last_timestamp = get_last_timestamp(output_file);
+        const optional<sys_seconds> next_timestamp =
+            last_timestamp.has_value() ? optional(sys_seconds_add_days(*last_timestamp, 1)) : nullopt;
+
         unique_ptr<Generator> generator(generator_factory(strategy_name));
         unique_ptr<Filter> portfolio(filter_factory(portfolio_name));
-        vector<Signal> signals;        
+        vector<Signal> signals;
         vector<string> files({input_file});
 
         auto market_event_handler_test_impl = [&generator, &portfolio, &signals](
@@ -139,22 +243,38 @@ namespace cli {
 
         auto dataframe_feed_result = DataFrameFeed::Create(files);
 
-        if(!dataframe_feed_result.has_value()) {
+        if (!dataframe_feed_result.has_value()) {
             log_error_message(std::format("No valid csv file in '{}'", input_file));
-            return false;              
+            return false;
         }
 
         auto & dataframe_feed = dataframe_feed_result.value();
 
-        dataframe_feed.process_dataframes(market_event_handler_test_impl);
-        print_journal(out, signals, dataframe_feed);
+        dataframe_feed.process_dataframes(market_event_handler_test_impl, last_timestamp, INCREMENTAL_WARMUP_BARS);
+
+        if (next_timestamp.has_value()) {
+            const bool has_new = std::any_of(signals.begin(), signals.end(), [&](const Signal & sig) {
+                return sig.timestamp() >= *next_timestamp;
+            });
+            if (!has_new) {
+                return true;
+            }
+        }
+
+        ofstream out(output_file, last_timestamp.has_value() ? std::ios::app : std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+
+        print_journal(out, signals, dataframe_feed, last_timestamp.has_value(), next_timestamp);
 
         out.flush();
         out.close();
         return true;
     }
 
-    vector<Signal> play(const DataFrameFeed & dataframe_feed, const string & symbol, Generator & generator, Filter & filter) {
+    vector<Signal> play(const DataFrameFeed & dataframe_feed, const string & symbol, Generator & generator, Filter & filter, const optional<sys_seconds> & last_timestamp) {
+        (void)symbol;
         vector<Signal> signals;
 
         auto market_event_handler_test_impl = [&generator, &filter, &signals](
@@ -176,35 +296,45 @@ namespace cli {
             signals.append_range(filter.process_signals(signal_event.signals()));
         };
 
-        dataframe_feed.process_dataframes(market_event_handler_test_impl);
+        dataframe_feed.process_dataframes(market_event_handler_test_impl, last_timestamp, INCREMENTAL_WARMUP_BARS);
         return signals;
     }
 
     bool play(dataframe::ODBCDataSource & datasource, const string & symbol, const string & strategy_name, const string & portfolio_name, const string & output_directory) {
         const string output_file = (filesystem::path(output_directory) / format("{}.csv", symbol)).string();
-        ofstream out(output_file);
-
-        if(!out.is_open()) {
-            return false;
-        }
+        const optional<sys_seconds> last_timestamp = get_last_timestamp(output_file);
+        const optional<sys_seconds> next_timestamp =
+            last_timestamp.has_value() ? optional(sys_seconds_add_days(*last_timestamp, 1)) : nullopt;
 
         unique_ptr<Generator> generator(generator_factory(strategy_name));
         unique_ptr<Filter> filter(filter_factory(portfolio_name));
         auto dataframe_feed_result = DataFrameFeed::Create(datasource, symbol);
 
-        if(!dataframe_feed_result.has_value()) {
+        if (!dataframe_feed_result.has_value()) {
             log_error_message(std::format("Failed to fetch dataframe for symbol '{}'", symbol));
             return false;
         }
 
         const DataFrameFeed & dataframe_feed = dataframe_feed_result.value();
-        vector<Signal> signals = play(dataframe_feed, symbol, *generator, *filter);
+        vector<Signal> signals = play(dataframe_feed, symbol, *generator, *filter, last_timestamp);
 
-        if(signals.size() == 0) {            
+        if (next_timestamp.has_value()) {
+            const bool has_new = std::any_of(signals.begin(), signals.end(), [&](const Signal & sig) {
+                return sig.timestamp() >= *next_timestamp;
+            });
+            if (!has_new) {
+                return true;
+            }
+        } else if (signals.empty()) {
             return false;
         }
 
-        print_journal(out, signals, dataframe_feed);
+        ofstream out(output_file, last_timestamp.has_value() ? std::ios::app : std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+
+        print_journal(out, signals, dataframe_feed, last_timestamp.has_value(), next_timestamp);
 
         out.flush();
         out.close();

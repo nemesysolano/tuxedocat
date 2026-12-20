@@ -1,6 +1,7 @@
 #include "DataFrameFeed.h"
 #include "events/MarketEvent.h"
 #include "utils/log.h"
+#include <algorithm>
 #include <functional>
 #include <vector>
 #include <format>
@@ -11,7 +12,8 @@
 #include "process/ThreadPool.h"
 #include "utils/names.h"
 #include "nanodbc/nanodbc.h"
-#include "process/ThreadPool.h"
+#include "timeseries/timeseries.h"
+using namespace timeseries;
 using namespace std;
 using namespace events;
 using namespace dataframe;
@@ -35,27 +37,44 @@ namespace feed {
         (void)records_loaded;
     }
 
-    void DataFrameFeed::process_dataframes(MarketEventHandler market_event_handler_) const{
-        bool has_records = true;
+    void DataFrameFeed::process_dataframes(
+        MarketEventHandler market_event_handler_,
+        const optional<sys_seconds> & last_timestamp,
+        size_t warmup_bars
+    ) const {
+        const optional<sys_seconds> next_timestamp =
+            last_timestamp.has_value() ? optional(sys_seconds_add_days(*last_timestamp, 1)) : nullopt;
         auto symbols(views::keys(dataframes_));
 
-        unordered_map<string, size_t> records_loaded = symbols |
-            views::transform([](const auto & symbol) {
-                return pair<string, size_t>{symbol, 0};
-            }) |
-            ranges::to<unordered_map<string, size_t>>();
+        unordered_map<string, size_t> records_loaded;
+        records_loaded.reserve(dataframes_.size());
+
+        for (const string & symbol : symbols) {
+            const auto & ts = dataframes_.at(symbol)->timestamps_vector();
+            size_t start_index = 0;
+            if (next_timestamp.has_value()) {
+                const auto it = std::lower_bound(ts.begin(), ts.end(), *next_timestamp);
+                const size_t new_index = static_cast<size_t>(std::distance(ts.begin(), it));
+                if (new_index >= ts.size()) {
+                    start_index = ts.size();
+                } else {
+                    start_index = (new_index > warmup_bars) ? (new_index - warmup_bars) : 0;
+                }
+            }
+            records_loaded.emplace(symbol, start_index);
+        }
 
         unordered_map<string, Bar> bars;
+        bars.reserve(dataframes_.size());
 
-        while(has_records) {
-            size_t exhausted_dataframes = 0;
-
-            for(const string & symbol: symbols) {
-                const DataFrame & dataframe = * dataframes_.at(symbol);
+        while (true) {
+            bars.clear();
+            for (const string & symbol : symbols) {
+                const DataFrame & dataframe = *dataframes_.at(symbol);
                 const vector<sys_seconds> & timestamps_vector = dataframe.timestamps_vector();
-                size_t index = records_loaded[symbol];
+                const size_t index = records_loaded[symbol];
 
-                if(index < dataframe.rows()) {
+                if (index < dataframe.rows()) {
                     const auto & timestamp = timestamps_vector.at(index);
                     bars.emplace(symbol, Bar(
                         timestamp,
@@ -67,14 +86,14 @@ namespace feed {
                         (int)dataframe[timestamp, names::VOLUME].value()
                     ));
                     records_loaded[symbol] = index + 1;
-                } else {
-                    exhausted_dataframes++;
                 }
             }
 
+            if (bars.empty()) {
+                break;
+            }
+
             market_event_handler_(make_unique<MarketEvent>(std::move(bars)), *this, records_loaded);
-            has_records = exhausted_dataframes != dataframes_.size();
-            bars.clear();
         }
     }
 

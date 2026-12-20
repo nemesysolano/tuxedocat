@@ -3,10 +3,12 @@
 #include "data/dataframe.h"
 #include "utils/tuxedo-error.h"
 #include "events/MarketEvent.h"
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -36,7 +38,11 @@ namespace feed {
             DataFrameFeed& operator=(const DataFrameFeed&) = delete;
             DataFrameFeed(DataFrameFeed&&) noexcept = default;
             DataFrameFeed& operator=(DataFrameFeed&&) noexcept = default;
-            void process_dataframes(MarketEventHandler market_event_handler_) const;
+            void process_dataframes(
+                MarketEventHandler market_event_handler_,
+                const std::optional<std::chrono::sys_seconds> & last_timestamp = std::nullopt,
+                std::size_t warmup_bars = 0
+            ) const;
             
             inline const std::vector<std::string> & symbols() const { return symbols_; }
             inline const std::expected<std::reference_wrapper<const dataframe::DataFrame>, TuxedoError> dataframe(const std::string & symbol) const {
