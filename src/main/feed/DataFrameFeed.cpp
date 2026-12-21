@@ -83,7 +83,7 @@ namespace feed {
                         dataframe[timestamp, names::HIGH_PRICE].value(),
                         dataframe[timestamp, names::LOW_PRICE].value(),
                         dataframe[timestamp, names::CLOSE_PRICE].value(),
-                        (int)dataframe[timestamp, names::VOLUME].value()
+                        dataframe[timestamp, names::VOLUME].value()
                     ));
                     records_loaded[symbol] = index + 1;
                 }

@@ -200,6 +200,9 @@ DEFAULT_MIN_R2 = 0.50                 # Minimum mean QR coherence R^2 in continu
 DEFAULT_MAX_COEFF_DRIFT = 6.0         # Maximum structural-break coefficient drift
 DEFAULT_MIN_PRED_Z = -0.50            # Veto trades when forward Fourier synthesis opposes direction
 DEFAULT_MIN_PRICE = 10.0              # Layer 1: Causal minimum decision close price ($)
+DEFAULT_ENABLE_VOLUME_GATE = True     # Layer 3: Combined Volume Gate (LMSW_20 > 0 || VW_DIV_20 > 0)
+DEFAULT_VOLUME_GATE_WINDOW = 20       # Layer 3: Tactical volume-return covariance window L (days)
+DEFAULT_VOLUME_GATE_BASELINE = 60     # Layer 3: Causal log-volume baseline window B (days) for LMSW
 
 TRANSFORM_FILTER_NAMES = (
     # "gaussian-general",
@@ -241,7 +244,64 @@ FILTER_FAMILY_WEIGHTS = {
 FILTER_SET_A = (PLAY_HYPERBOLIC_GENERAL_FILTER,)
 FILTER_SET_B = ("gaussian-general",)
 
-CACHE_SCHEMA_VERSION = "v3_l2_l5"
+CACHE_SCHEMA_VERSION = "v3_l2_l5_vol"
+
+
+def compute_volume_gate_series(
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    window: int = DEFAULT_VOLUME_GATE_WINDOW,
+    baseline_window: int = DEFAULT_VOLUME_GATE_BASELINE,
+) -> tuple:
+    """
+    Strictly-causal O(N) combined Volume Gate (see documents/VolumeGate.md):
+      1. LMSW_L(t): Llorente-Michaely-Saar-Wang (2002) normalized sum(r_k * (ln V_k - mean_B(ln V))).
+      2. VW_DIV_L(t): Ane-Geman (2000) Volume-Clock Drift Divergence (mu_V - mean_L(r)) / sigma_L.
+    Returns (lmsw, vw_div) float64 arrays of length N. Bars without valid volume return NaN (fail-open).
+    """
+    c = np.asarray(closes, dtype=np.float64)
+    n = len(c)
+    nan_arr = np.full(n, np.nan, dtype=np.float64)
+    if volumes is None or len(volumes) != n or n < max(window, 15):
+        return nan_arr, nan_arr.copy()
+    v = np.asarray(volumes, dtype=np.float64)
+    if not np.any(v > 0.0):
+        return nan_arr, nan_arr.copy()
+
+    w = max(int(window), 2)
+    b = max(int(baseline_window), w)
+
+    def _rsum(arr: np.ndarray, win: int) -> np.ndarray:
+        cs = np.concatenate(([0.0], np.cumsum(arr)))
+        idx = np.arange(len(arr))
+        lo = np.maximum(0, idx - win + 1)
+        return cs[idx + 1] - cs[lo]
+
+    ret = np.zeros(n, dtype=np.float64)
+    ret[1:] = np.log(np.maximum(c[1:], 1e-9) / np.maximum(c[:-1], 1e-9))
+
+    v_pos = np.where(np.isfinite(v) & (v > 0.0), v, 0.0)
+    is_pos = (v_pos > 0.0).astype(np.float64)
+    log_v = np.where(v_pos > 0.0, np.log(np.maximum(v_pos, 1.0)), 0.0)
+
+    r_w = _rsum(ret, w)
+    r_sq_w = _rsum(ret * ret, w)
+    vol_w = np.sqrt(np.maximum(r_sq_w / float(w) - (r_w / float(w)) ** 2, 1e-10))
+
+    sum_v_w = _rsum(v_pos, w)
+    sum_vr_w = _rsum(v_pos * ret, w)
+    vw_mean_w = np.divide(sum_vr_w, sum_v_w, out=np.zeros(n, dtype=np.float64), where=sum_v_w > 0.0)
+    vw_div = (vw_mean_w - (r_w / float(w))) / np.maximum(vol_w, 1e-5)
+
+    lv_cnt = _rsum(is_pos, b)
+    lv_mean_b = np.divide(_rsum(log_v, b), lv_cnt, out=np.zeros(n, dtype=np.float64), where=lv_cnt > 10.0)
+    abn_lv = np.where((v_pos > 0.0) & (lv_cnt > 10.0), log_v - lv_mean_b, 0.0)
+    lmsw = _rsum(ret * abn_lv, w) / np.maximum(vol_w * math.sqrt(float(w)), 1e-5)
+
+    valid = (sum_v_w > 0.0) & (lv_cnt > 10.0)
+    lmsw_out = np.where(valid, lmsw, np.nan)
+    vw_div_out = np.where(valid, vw_div, np.nan)
+    return lmsw_out, vw_div_out
 
 
 # ==============================================================================
@@ -679,7 +739,7 @@ def load_symbol_ensemble_sum_task(task_tuple):
         return None
 
     timestamps = None
-    opens = highs = lows = closes = None
+    opens = highs = lows = closes = volumes = None
     ts_to_idx = None
     n = 0
 
@@ -704,6 +764,7 @@ def load_symbol_ensemble_sum_task(task_tuple):
                 i_high = col_idx["high"]
                 i_low = col_idx["low"]
                 i_close = col_idx["close"]
+                i_vol = col_idx.get("volume", -1)
                 i_mu = col_idx.get("μ", -1)
                 i_sigma = col_idx.get("σ", -1)
                 i_delta = col_idx.get("δ", -1)
@@ -730,6 +791,10 @@ def load_symbol_ensemble_sum_task(task_tuple):
                     highs = np.array([float(r[i_high]) for r in rows], dtype=np.float64)
                     lows = np.array([float(r[i_low]) for r in rows], dtype=np.float64)
                     closes = np.array([float(r[i_close]) for r in rows], dtype=np.float64)
+                    volumes = np.array(
+                        [float(r[i_vol]) if (i_vol >= 0 and len(r) > i_vol and r[i_vol]) else 0.0 for r in rows],
+                        dtype=np.float64,
+                    )
                     ts_to_idx = {timestamps[idx]: idx for idx in range(n)}
                     row_iter = enumerate(rows)
                 else:
@@ -835,6 +900,7 @@ def load_symbol_ensemble_sum_task(task_tuple):
         "highs": highs,
         "lows": lows,
         "closes": closes,
+        "volumes": volumes,
         "ret1": ret1,
         "vol20": vol20,
         "ts_to_idx": ts_to_idx,
@@ -861,7 +927,7 @@ def load_symbol_continuous_transform_task(task_tuple):
         by_gen[gen_name][fil_name] = csv_path
 
     timestamps = None
-    opens = highs = lows = closes = None
+    opens = highs = lows = closes = volumes = None
     ts_to_idx = None
     vel_arr = None
     n = 0
@@ -886,6 +952,7 @@ def load_symbol_continuous_transform_task(task_tuple):
                 i_high = col_idx["high"]
                 i_low = col_idx["low"]
                 i_close = col_idx["close"]
+                i_vol = col_idx.get("volume", -1)
                 i_mu = col_idx.get("μ", -1)
                 i_sigma = col_idx.get("σ", -1)
                 i_delta = col_idx.get("δ", -1)
@@ -912,6 +979,10 @@ def load_symbol_continuous_transform_task(task_tuple):
                     highs = np.array([float(r[i_high]) for r in rows], dtype=np.float64)
                     lows = np.array([float(r[i_low]) for r in rows], dtype=np.float64)
                     closes = np.array([float(r[i_close]) for r in rows], dtype=np.float64)
+                    volumes = np.array(
+                        [float(r[i_vol]) if (i_vol >= 0 and len(r) > i_vol and r[i_vol]) else 0.0 for r in rows],
+                        dtype=np.float64,
+                    )
                     ts_to_idx = {timestamps[idx]: idx for idx in range(n)}
                     vel_arr = compute_weighted_velocity_series(closes)
                     row_iter = enumerate(rows)
@@ -1175,6 +1246,7 @@ def load_symbol_continuous_transform_task(task_tuple):
         "highs": highs,
         "lows": lows,
         "closes": closes,
+        "volumes": volumes,
         "ret1": ret1,
         "vol20": vol20,
         "ts_to_idx": ts_to_idx,
@@ -2416,6 +2488,9 @@ def run_portfolio_backtest(
     enable_kalman_llt_bear: bool = DEFAULT_ENABLE_KALMAN_LLT_BEAR,
     kalman_llt_q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
     kalman_cache: dict = None,
+    enable_volume_gate: bool = DEFAULT_ENABLE_VOLUME_GATE,
+    volume_gate_window: int = DEFAULT_VOLUME_GATE_WINDOW,
+    volume_gate_baseline: int = DEFAULT_VOLUME_GATE_BASELINE,
 ):
     if sector_map is None:
         sector_map = {}
@@ -2443,11 +2518,17 @@ def run_portfolio_backtest(
     sma60_map = {}
     base_sigma_map = {}
     split_mask_map = {}
+    volume_gate_map = {}
     for sym, sdata in active_symbols_dict.items():
         split_mask_map[sym] = compute_trailing_split_mask(
             sdata["opens"], sdata["highs"], sdata["lows"], sdata["closes"]
         )
         base_sigma_map[sym] = compute_causal_base_sigma_series(sdata["closes"])
+        if enable_volume_gate:
+            volume_gate_map[sym] = compute_volume_gate_series(
+                sdata["closes"], sdata.get("volumes"),
+                window=volume_gate_window, baseline_window=volume_gate_baseline,
+            )
     if enable_reversal_kinematics or barrier_mode == "m7":
         for sym, sdata in active_symbols_dict.items():
             vel = compute_weighted_velocity_series(sdata["closes"])
@@ -3007,6 +3088,15 @@ def run_portfolio_backtest(
                         continue
                     mnig4f_risk_mult *= ach_mult
                     mnig4f_score_bonus += ach_bonus
+
+                if enable_volume_gate and sym in volume_gate_map:
+                    lmsw_arr, vw_div_arr = volume_gate_map[sym]
+                    lmsw_v = float(lmsw_arr[t])
+                    vw_v = float(vw_div_arr[t])
+                    if np.isfinite(lmsw_v) and np.isfinite(vw_v):
+                        if not ((direction * lmsw_v > 0.0) or (direction * vw_v > 0.0)):
+                            skip_stats["volume_gate"] += 1
+                            continue
 
                 stability_mult = 1.0 / (1.0 + 0.15 * min(coeff_drift, 10.0))
                 tail_throttle = max(0.85, 1.0 - 0.20 * tail_risk_idx)
@@ -3796,6 +3886,11 @@ def parse_args():
     parser.add_argument("--no-kalman-llt-bear", dest="enable_kalman_llt_bear", action="store_false", default=DEFAULT_ENABLE_KALMAN_LLT_BEAR, help="Disable Ch. 11.2.2 Kalman LLT hybrid macro bear regime (reverts to SMA200 only).")
     parser.add_argument("--kalman-llt-q-slope", type=float, default=DEFAULT_KALMAN_LLT_Q_SLOPE, help="Ch. 11.2.2 Kalman LLT macro slope process variance q_slope (default: 5e-6).")
 
+    # Layer 3 Combined Volume Gate Controls (LMSW_20 > 0 || VW_DIV_20 > 0; see documents/VolumeGate.md)
+    parser.add_argument("--no-volume-gate", dest="enable_volume_gate", action="store_false", default=DEFAULT_ENABLE_VOLUME_GATE, help="Disable Layer 3 combined Volume Gate (LMSW_20 > 0 || VW_DIV_20 > 0) on PDE entries.")
+    parser.add_argument("--volume-gate-window", type=int, default=DEFAULT_VOLUME_GATE_WINDOW, help="Tactical volume-return covariance window L in trading days (default: 20).")
+    parser.add_argument("--volume-gate-baseline", type=int, default=DEFAULT_VOLUME_GATE_BASELINE, help="Causal log-volume baseline window B in trading days for LMSW (default: 60).")
+
     # Layer 5: Exposure, Sector, Correlation, Regime & Drawdown Controls
     parser.add_argument("--max-net-exposure", type=float, default=DEFAULT_MAX_NET_EXPOSURE, help="Layer 5 max |GrossLong - GrossShort| / equity (default: 0.0 = disabled; pass 0.50 for balanced both-direction runs).")
     parser.add_argument("--sector-csv", default=None, help="Optional CSV (columns: symbol,sector) for Layer 5 GICS sector caps.")
@@ -4010,6 +4105,9 @@ def emit_today_orders(
     kalman_beta_q: float = DEFAULT_KALMAN_BETA_Q,
     enable_kalman_llt_bear: bool = DEFAULT_ENABLE_KALMAN_LLT_BEAR,
     kalman_llt_q_slope: float = DEFAULT_KALMAN_LLT_Q_SLOPE,
+    enable_volume_gate: bool = DEFAULT_ENABLE_VOLUME_GATE,
+    volume_gate_window: int = DEFAULT_VOLUME_GATE_WINDOW,
+    volume_gate_baseline: int = DEFAULT_VOLUME_GATE_BASELINE,
 ) -> list:
     """
     Production single-source-of-truth daily order blotter emitter.
@@ -4300,6 +4398,17 @@ def emit_today_orders(
                     continue
                 mnig4f_risk_mult *= ach_mult
                 mnig4f_score_bonus += ach_bonus
+            if enable_volume_gate:
+                lmsw_arr, vw_div_arr = compute_volume_gate_series(
+                    sdata["closes"], sdata.get("volumes"),
+                    window=volume_gate_window, baseline_window=volume_gate_baseline,
+                )
+                lmsw_v = float(lmsw_arr[t])
+                vw_v = float(vw_div_arr[t])
+                if np.isfinite(lmsw_v) and np.isfinite(vw_v):
+                    if not ((direction * lmsw_v > 0.0) or (direction * vw_v > 0.0)):
+                        skip_stats["volume_gate"] += 1
+                        continue
             prior_wbs = [
                 float(sdata["signals_by_bar"][bt].get("weyl_bias", 0.0))
                 for bt in sdata["signals_by_bar"].keys()
@@ -5344,6 +5453,9 @@ def main():
             kalman_beta_q=args.kalman_beta_q,
             enable_kalman_llt_bear=args.enable_kalman_llt_bear,
             kalman_llt_q_slope=args.kalman_llt_q_slope,
+            enable_volume_gate=args.enable_volume_gate,
+            volume_gate_window=args.volume_gate_window,
+            volume_gate_baseline=args.volume_gate_baseline,
         )
         return
 
@@ -5387,7 +5499,8 @@ def main():
     print(
         f"  Kalman Ch.11: HRS-SV={args.enable_kalman_sv} (Q={args.kalman_sv_q:.3f}, R=pi^2/8) "
         f"| TVP-Beta-MR={args.enable_kalman_tvp_beta_mr} (q={args.kalman_beta_q:.0e}) "
-        f"| LLT-Bear={args.enable_kalman_llt_bear} (q={args.kalman_llt_q_slope:.0e})"
+        f"| LLT-Bear={args.enable_kalman_llt_bear} (q={args.kalman_llt_q_slope:.0e}) "
+        f"| VolumeGate={args.enable_volume_gate} (LMSW_{args.volume_gate_window}>0 || VW_DIV_{args.volume_gate_window}>0)"
     )
     print("=" * 115)
 
@@ -5485,6 +5598,9 @@ def main():
         kalman_beta_q=args.kalman_beta_q,
         enable_kalman_llt_bear=args.enable_kalman_llt_bear,
         kalman_llt_q_slope=args.kalman_llt_q_slope,
+        enable_volume_gate=args.enable_volume_gate,
+        volume_gate_window=args.volume_gate_window,
+        volume_gate_baseline=args.volume_gate_baseline,
     )
 
     shared_market_cache = None

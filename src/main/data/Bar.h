@@ -11,6 +11,12 @@ using namespace std::chrono;
 using namespace std;
 
 namespace data {
+#ifdef _WIN32
+    using volume_t = long long;
+#else
+    using volume_t = long;
+#endif
+
     class Bar {
 
         private:
@@ -20,7 +26,7 @@ namespace data {
             double high_price_;
             double low_price_;
             double close_price_;
-            int volume_;
+            volume_t volume_;
 
         public:
             inline Bar(sys_seconds timestamp,
@@ -29,7 +35,7 @@ namespace data {
                 double high_price,
                 double low_price,
                 double close_price,
-                int volume
+                volume_t volume
             )
                 : timestamp_(timestamp),
                   symbol_(symbol),
@@ -47,7 +53,7 @@ namespace data {
             double high_price() const { return high_price_; }
             double low_price() const { return low_price_; }
             double close_price() const { return close_price_; }
-            int volume() const { return volume_; }
+            volume_t volume() const { return volume_; }
 
             inline void update(
                 sys_seconds timestamp, 
@@ -55,7 +61,7 @@ namespace data {
                 double high_price, 
                 double low_price, 
                 double close_price, 
-                int volume  
+                volume_t volume  
             ) {
                 this->timestamp_ = timestamp;
                 this->open_price_ = open_price; 

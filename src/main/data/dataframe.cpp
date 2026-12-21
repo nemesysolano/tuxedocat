@@ -669,11 +669,12 @@ std::expected<DataFrame, TuxedoError> DataFrame::Create(ODBCDataSource & odbc_da
             // Quote the symbol literal and alias column names directly to names::* constants
             // so DB2 uppercase folding does not mismatch nanodbc::result::get<double>(column_name)
             const string select_sql(format(
-                "SELECT SYMBOL, TIMESTAMP, OPEN_PRICE AS \"{}\", HIGH_PRICE AS \"{}\", LOW_PRICE AS \"{}\", CLOSE_PRICE AS \"{}\" FROM QUOTE WHERE SYMBOL='{}' ORDER BY TIMESTAMP",
+                "SELECT SYMBOL, TIMESTAMP, OPEN_PRICE AS \"{}\", HIGH_PRICE AS \"{}\", LOW_PRICE AS \"{}\", CLOSE_PRICE AS \"{}\", VOLUME AS \"{}\" FROM QUOTE WHERE SYMBOL='{}' ORDER BY TIMESTAMP",
                 names::OPEN_PRICE,
                 names::HIGH_PRICE,
                 names::LOW_PRICE,
                 names::CLOSE_PRICE,
+                names::VOLUME,
                 symbol
             ));
 
@@ -699,7 +700,7 @@ std::expected<DataFrame, TuxedoError> DataFrame::Create(ODBCDataSource & odbc_da
                 double high_price  = cursor.get<double>(3, 0.0);
                 double low_price   = cursor.get<double>(4, 0.0);
                 double close_price = cursor.get<double>(5, 0.0);
-                double volume = 0.0;
+                double volume = cursor.get<double>(6, 0.0);
 
                 timestamp_to_row_index_[row_sys_seconds] = rows;
                 timestamps_.insert(row_sys_seconds);
