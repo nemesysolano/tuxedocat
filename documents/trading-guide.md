@@ -411,3 +411,15 @@ pydevs/bin/python3 toolchain/portfolio-backtest.py --emit-today-orders \
   --sector-csv results/sectors.csv --max-sector-gross 0.30 --max-sector-net 0.25
 ```
 *(For live trading, pass `--capital <equity> --peak-equity <hwm> --positions-csv results/open-positions.csv`.)*
+
+### End-to-End Daily Command ###
+
+```bash
+source env.sh && \
+pydevs/bin/python3 toolchain/portfolio-backtest.py \
+  --emit-today-orders \
+  --sector-csv results/sectors.csv \
+  --max-sector-gross 0.30 --max-sector-net 0.25 \
+  --orders-csv results/today-orders.csv && \
+toolchain/place-order --orders-csv results/today-orders.csv --dry-run
+```

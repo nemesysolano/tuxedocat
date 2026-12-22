@@ -1,5 +1,6 @@
 
 import argparse
+import csv
 import datetime
 import importlib.util
 import math
@@ -38,6 +39,8 @@ REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_ENSEMBLE_DIR = str(REPO_ROOT / "results" / "ensemble")
 DEFAULT_REPORT_CSV = str(REPO_ROOT / "results" / "trading.csv")
 DEFAULT_RISK_PCT = 0.01            # 1.0% equity risk per trade at SL
+DEFAULT_MAX_BATCH_RISK_PCT = 0.03  # 3.0% max cumulative equity risk per batch at SL
+DEFAULT_MAX_PER_SECTOR = 1         # Max orders per GICS sector per diversified batch
 DEFAULT_MAX_POSITION_PCT = 0.05    # 5.0% max notional cap per position (portfolio-backtest sizing)
 DEFAULT_MAX_CONCURRENT = 20        # Maximum concurrent open positions
 DEFAULT_MAX_LEVERAGE = 4           # Maximum margin leverage cap
@@ -680,6 +683,233 @@ def submit_protective_option_leg(
     )
 
 
+def place_orders_from_orders_csv(args):
+    """
+    Funnel viable (Feasible == 'YES') orders from portfolio-backtest.py --emit-today-orders
+    (results/today-orders.csv) into Alpaca bracket orders in a sector-diversified batch:
+      - Strict per-order SL risk cap: <= --risk-pct (default 1.0% of live equity)
+      - Strict total batch SL risk cap: <= --max-batch-risk-pct (default 3.0% of live equity)
+      - Sector diversification: round-robin across GICS sectors (max --max-per-sector per sector)
+      - Skips symbols already open/pending on Alpaca (unless --allow-duplicate)
+    """
+    csv_path = Path(args.orders_csv)
+    if not csv_path.is_file():
+        print(f"Error: orders CSV not found: {csv_path}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(csv_path, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    viable = [r for r in rows if str(r.get("Feasible", "")).strip().upper() == "YES"]
+    if not viable:
+        print(f"[INFO] No Feasible='YES' orders found in {csv_path} ({len(rows)} total rows). No orders placed.")
+        return
+
+    api_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
+    secret_key = os.environ.get("ALPACA_API_SECRET") or os.environ.get("APCA_API_SECRET_KEY")
+    client = None
+    equity = float(args.capital)
+    open_syms = set()
+    open_position_count = 0
+
+    if api_key and secret_key:
+        try:
+            client = TradingClient(api_key, secret_key, paper=True)
+            account = client.get_account()
+            equity = float(account.equity)
+            positions = client.get_all_positions()
+            open_position_count = len(positions)
+            open_syms.update(str(p.symbol).upper() for p in positions)
+            open_orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+            open_syms.update(str(o.symbol).upper() for o in open_orders)
+        except Exception as err:
+            if not args.dry_run:
+                print(f"Error connecting to Alpaca paper account: {err}", file=sys.stderr)
+                sys.exit(1)
+            print(
+                f"[WARN] Could not query live Alpaca account in --dry-run ({err}); "
+                f"using fallback capital=${equity:,.2f}."
+            )
+            client = None
+    else:
+        if not args.dry_run:
+            print("Error: ALPACA_API_KEY and ALPACA_API_SECRET environment variables are required.", file=sys.stderr)
+            sys.exit(1)
+        print(f"[INFO] ALPACA API credentials not set; --dry-run using fallback capital=${equity:,.2f}.")
+
+    max_order_risk_dollars = equity * float(args.risk_pct)
+    max_batch_risk_dollars = equity * float(args.max_batch_risk_pct)
+    max_pos_notional = equity * float(args.max_position_pct)
+    max_per_sector = max(1, int(args.max_per_sector))
+
+    # Group viable orders by GICS sector (preserving Rank order within each sector)
+    # and interleave round-robin across sectors so the batch is maximally diversified.
+    by_sector = {}
+    sector_order = []
+    for rec in viable:
+        sym = str(rec.get("Symbol", "")).strip().upper()
+        if not sym:
+            continue
+        if sym in open_syms and not args.allow_duplicate:
+            continue
+        sec = str(rec.get("Sector", "")).strip() or "UNMAPPED"
+        if sec not in by_sector:
+            by_sector[sec] = []
+            sector_order.append(sec)
+        by_sector[sec].append(rec)
+
+    diversified_queue = []
+    for round_idx in range(max_per_sector):
+        for sec in sector_order:
+            if round_idx < len(by_sector[sec]):
+                diversified_queue.append(by_sector[sec][round_idx])
+
+    mode_label = "DRY-RUN" if args.dry_run else "PAPER LIVE"
+    print("=" * 115)
+    print(f"  ALPACA DIVERSIFIED --orders-csv EXECUTOR [{mode_label}] (source: {csv_path})")
+    print(
+        f"  Account Equity: ${equity:,.2f} | Max Order Risk: {args.risk_pct*100:.2f}% (${max_order_risk_dollars:,.2f}) | "
+        f"Max Batch Risk: {args.max_batch_risk_pct*100:.2f}% (${max_batch_risk_dollars:,.2f}) | "
+        f"Max/Sector: {max_per_sector} | Open: {open_position_count}/{args.max_concurrent}"
+    )
+    print(f"  Viable Feasible='YES' pool: {len(viable)} rows across {len(sector_order)} sector(s) -> {len(diversified_queue)} diversified candidates")
+    print("=" * 115)
+
+    available_slots = max(0, args.max_concurrent - open_position_count)
+    if available_slots == 0 and not args.allow_duplicate:
+        print(f"[INFO] Portfolio already at max concurrent positions ({open_position_count}/{args.max_concurrent}).")
+        return
+
+    placed_count = 0
+    skipped_count = 0
+    batch_risk_used = 0.0
+    batch_notional_used = 0.0
+    sectors_used = {}
+
+    for rec in diversified_queue:
+        if placed_count >= available_slots:
+            print(f"[INFO] Reached max concurrent position cap ({args.max_concurrent}); stopping batch.")
+            break
+        remaining_batch_risk = max_batch_risk_dollars - batch_risk_used
+        if remaining_batch_risk <= 1.0:
+            print(f"[INFO] Reached max batch risk cap ({args.max_batch_risk_pct*100:.2f}% = ${max_batch_risk_dollars:,.2f}); stopping batch.")
+            break
+
+        sym = str(rec.get("Symbol", "")).strip().upper()
+        direction = str(rec.get("Side", "")).strip().upper()
+        sec = str(rec.get("Sector", "")).strip() or "UNMAPPED"
+        sleeve = str(rec.get("Sleeve", "")).strip() or "PDE"
+        if direction not in ("BUY", "SELL"):
+            skipped_count += 1
+            continue
+        if sectors_used.get(sec, 0) >= max_per_sector:
+            continue
+
+        live_px = _parse_float(rec.get("LivePx ($)"), None)
+        collar_px = _parse_float(rec.get("LimitCollar ($)"), None)
+        ref_px = _parse_float(rec.get("RefClose ($)"), None)
+        tp_val = _parse_float(rec.get("TP ($)"), None)
+        sl_val = _parse_float(rec.get("SL ($)"), None)
+        entry_px = live_px if (live_px is not None and live_px > 0.0) else (collar_px or ref_px)
+        limit_px = collar_px if (collar_px is not None and collar_px > 0.0) else entry_px
+
+        if not entry_px or not limit_px or not tp_val or not sl_val:
+            skipped_count += 1
+            continue
+
+        tp_dec = truncate_to_cent(Decimal(str(tp_val)))
+        sl_dec = truncate_to_cent(Decimal(str(sl_val)))
+        lmt_dec = truncate_to_cent(Decimal(str(limit_px)))
+        if (direction == "BUY" and not (sl_dec < lmt_dec < tp_dec)) or (
+            direction == "SELL" and not (tp_dec < lmt_dec < sl_dec)
+        ):
+            print(f"[SKIP] {sym}: invalid bracket geometry (LMT=${lmt_dec}, TP=${tp_dec}, SL=${sl_dec}).")
+            skipped_count += 1
+            continue
+
+        # Size strictly within <= 1% order risk, <= remaining 3% batch risk, and <= max-position-pct notional
+        sl_dist = abs(float(lmt_dec) - float(sl_dec))
+        if sl_dist <= 0.01:
+            skipped_count += 1
+            continue
+        allowed_risk = min(max_order_risk_dollars, remaining_batch_risk)
+        qty_risk = int(math.floor(allowed_risk / sl_dist))
+        qty_notional = int(math.floor(max_pos_notional / float(lmt_dec)))
+        qty = min(qty_risk, qty_notional)
+        if qty < 1:
+            print(
+                f"[SKIP] {sym} ({sec}): 1 share risk=${sl_dist:.2f} / price=${float(lmt_dec):.2f} exceeds "
+                f"remaining budget (risk<=${allowed_risk:.2f}, notional<=${max_pos_notional:.2f})."
+            )
+            skipped_count += 1
+            continue
+
+        order_risk = qty * sl_dist
+        order_notional = qty * float(lmt_dec)
+        if batch_risk_used + order_risk > max_batch_risk_dollars + 1e-6:
+            skipped_count += 1
+            continue
+
+        if client is not None:
+            try:
+                verify_equity_liquidity_and_borrow(
+                    client=client,
+                    symbol=sym,
+                    direction=direction,
+                    allow_htb=args.allow_htb,
+                )
+            except Exception as err:
+                print(f"[SKIP] {sym}: {err}")
+                skipped_count += 1
+                continue
+
+        print(
+            f"  [{direction}] {sym:<6s} ({sleeve:<8s} | {sec:<18s}) qty={qty:3d} @ LMT ${lmt_dec} "
+            f"(Live=${entry_px:.2f}, TP=${tp_dec}, SL=${sl_dec}) | "
+            f"Risk=${order_risk:6.2f} ({100.0*order_risk/equity:.2f}%) | "
+            f"Notional=${order_notional:7.2f} ({100.0*order_notional/equity:.2f}%)"
+        )
+
+        if args.dry_run:
+            batch_risk_used += order_risk
+            batch_notional_used += order_notional
+            sectors_used[sec] = sectors_used.get(sec, 0) + 1
+            open_syms.add(sym)
+            placed_count += 1
+            continue
+
+        try:
+            order = LimitOrderRequest(
+                symbol=sym,
+                qty=qty,
+                side=OrderSide(direction.lower()),
+                type=OrderType.LIMIT,
+                time_in_force=TimeInForce.DAY,
+                limit_price=float(lmt_dec),
+                order_class=OrderClass.BRACKET,
+                take_profit=TakeProfitRequest(limit_price=float(tp_dec)),
+                stop_loss=StopLossRequest(stop_price=float(sl_dec)),
+            )
+            sub = client.submit_order(order_data=order)
+            print(f"    -> Submitted LMT bracket: {sub.id} ({sub.status})")
+            batch_risk_used += order_risk
+            batch_notional_used += order_notional
+            sectors_used[sec] = sectors_used.get(sec, 0) + 1
+            open_syms.add(sym)
+            placed_count += 1
+        except Exception as err:
+            print(f"    [ERROR] Failed to submit {sym}: {err}", file=sys.stderr)
+            skipped_count += 1
+
+    print("-" * 115)
+    print(
+        f"  BATCH SUMMARY [{mode_label}]: {placed_count} order(s) across {len(sectors_used)} sector(s) | "
+        f"Total Risk: ${batch_risk_used:,.2f} ({100.0*batch_risk_used/equity:.2f}% / {args.max_batch_risk_pct*100:.2f}% cap) | "
+        f"Total Notional: ${batch_notional_used:,.2f} ({100.0*batch_notional_used/equity:.2f}%) | Skipped: {skipped_count}"
+    )
+    print("=" * 115)
+
+
 def place_orders_from_notify_today(args):
     # 1. Auto-detect source: parse non-empty piped stdin if piped, else scan results/ensemble + report CSV
     piped_text = ""
@@ -1033,6 +1263,23 @@ if __name__ == "__main__":
         help="Fallback equity ($) used only if --dry-run cannot query live Alpaca account (default: 10000.0).",
     )
     parser.add_argument(
+        "--orders-csv",
+        default=None,
+        help="Funnel Feasible='YES' orders from portfolio-backtest.py --emit-today-orders CSV (e.g. results/today-orders.csv) in a sector-diversified batch.",
+    )
+    parser.add_argument(
+        "--max-batch-risk-pct",
+        type=float,
+        default=DEFAULT_MAX_BATCH_RISK_PCT,
+        help=f"Max cumulative equity risk fraction across the entire --orders-csv batch (default: {DEFAULT_MAX_BATCH_RISK_PCT} = 3%%).",
+    )
+    parser.add_argument(
+        "--max-per-sector",
+        type=int,
+        default=DEFAULT_MAX_PER_SECTOR,
+        help=f"Max orders per GICS sector per --orders-csv batch (default: {DEFAULT_MAX_PER_SECTOR}).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview computed orders and share quantities without submitting to Alpaca.",
@@ -1072,6 +1319,12 @@ if __name__ == "__main__":
 
     if not (7 <= args.option_dte <= 90):
         parser.error("--option-dte must be between 7 and 90 days")
+
+    if args.orders_csv:
+        if args.risk_pct <= 0.0 or args.max_batch_risk_pct <= 0.0 or args.max_position_pct <= 0.0 or args.max_concurrent <= 0:
+            parser.error("--risk-pct, --max-batch-risk-pct, --max-position-pct, and --max-concurrent must be positive")
+        place_orders_from_orders_csv(args)
+        sys.exit(0)
 
     if args.notify_today:
         if args.risk_pct <= 0.0 or args.max_position_pct <= 0.0 or args.max_concurrent <= 0:

@@ -3941,6 +3941,9 @@ def parse_args():
     parser.add_argument("--positions-csv", default=None, help="Optional live positions CSV (from fetch-positions.py) for --emit-today-orders heat/sector/correlation accounting.")
     parser.add_argument("--peak-equity", type=float, default=None, help="Optional live account high-water-mark equity ($) for --emit-today-orders drawdown circuit breaker (default: --capital).")
     parser.add_argument("--orders-csv", default="results/today-orders.csv", help="Output CSV for --emit-today-orders daily order blotter.")
+    parser.add_argument("--lookback-days", type=int, default=90, help="Trailing trading days to scan for still-feasible orders in --emit-today-orders (default: 90; 0 = single-day today-or-latest-fallback).")
+    parser.add_argument("--feasible-only", action="store_true", default=False, help="In --emit-today-orders, keep only YES / CHASING feasible orders in console and CSV output.")
+    parser.add_argument("--no-live-check", dest="enable_live_check", action="store_false", default=True, help="Skip live Alpaca snapshot feasibility check in --emit-today-orders even when ALPACA_API_KEY/ALPACA_API_SECRET are exported.")
     return parser.parse_args()
 
 
@@ -4019,6 +4022,131 @@ def load_live_open_positions(positions_csv: str) -> list:
                 "risk_dollars": risk_dollars,
             })
     return positions
+
+
+def annotate_orders_live_feasibility(admitted: list, min_rr: float = MIN_RR_RATIO) -> dict:
+    """
+    When ALPACA_API_KEY and ALPACA_API_SECRET (or APCA_API_KEY_ID / APCA_API_SECRET_KEY) are
+    exported in the environment, fetch live snapshots in a single batched Alpaca Data API call
+    and annotate each order with LivePx ($), Drift (%), LiveRR, and Feasible:
+      - YES                : SL < LivePx <= LimitCollar (BUY) / LimitCollar <= LivePx < SL (SELL) and LiveRR >= min_rr
+      - CHASING            : Inside (SL, TP) with LiveRR >= min_rr, but gapped past the +/-0.5% limit collar
+      - NO (BREACHED_SL)   : Live price already breached SL
+      - NO (PAST_TP)       : Live price already reached/exceeded TP
+      - NO (POOR_RR)       : Remaining reward/risk < min_rr
+      - UNKNOWN (NO_QUOTE) : Snapshot missing live price
+    Gracefully no-ops if credentials are unset, alpaca-py is missing, or the network call fails.
+    """
+    if not admitted:
+        return {"checked": False, "reason": "no_orders"}
+
+    api_key = (os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID") or "").strip()
+    api_secret = (os.environ.get("ALPACA_API_SECRET") or os.environ.get("APCA_API_SECRET_KEY") or "").strip()
+    if not api_key or not api_secret:
+        return {"checked": False, "reason": "keys_not_set"}
+
+    try:
+        from alpaca.data.enums import DataFeed
+        from alpaca.data.historical import StockHistoricalDataClient
+        from alpaca.data.requests import StockSnapshotRequest
+    except Exception as exc:
+        return {"checked": False, "reason": f"alpaca_import_error: {exc}"}
+
+    feed_env = (os.environ.get("ALPACA_DATA_FEED") or "iex").strip().lower()
+    feed = DataFeed.SIP if feed_env == "sip" else DataFeed.IEX
+    syms = sorted({str(o["Symbol"]).strip().upper() for o in admitted if o.get("Symbol")})
+    if not syms:
+        return {"checked": False, "reason": "no_symbols"}
+
+    try:
+        client = StockHistoricalDataClient(api_key=api_key, secret_key=api_secret)
+        snaps = client.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=syms, feed=feed))
+    except Exception as exc:
+        return {"checked": False, "reason": f"api_error: {exc}"}
+
+    counts = Counter()
+    for ord_row in admitted:
+        sym = str(ord_row["Symbol"]).strip().upper()
+        snap = snaps.get(sym) if isinstance(snaps, dict) else None
+        live_px = None
+        if snap is not None:
+            for attr_chain in (
+                ("latest_trade", "price"),
+                ("minute_bar", "close"),
+                ("daily_bar", "close"),
+                ("prev_daily_bar", "close"),
+            ):
+                obj = getattr(snap, attr_chain[0], None)
+                val = getattr(obj, attr_chain[1], None) if obj is not None else None
+                if val is not None and np.isfinite(float(val)) and float(val) > 0.0:
+                    live_px = float(val)
+                    break
+
+        if live_px is None:
+            ord_row["LivePx ($)"] = np.nan
+            ord_row["Drift (%)"] = np.nan
+            ord_row["LiveRR"] = np.nan
+            ord_row["Feasible"] = "UNKNOWN (NO_QUOTE)"
+            counts["UNKNOWN"] += 1
+            continue
+
+        ref_px = float(ord_row["RefClose ($)"])
+        collar = float(ord_row["LimitCollar ($)"])
+        tp_px = float(ord_row["TP ($)"])
+        sl_px = float(ord_row["SL ($)"])
+        side = str(ord_row["Side"]).upper()
+        drift_pct = ((live_px / ref_px) - 1.0) * 100.0 if ref_px > 0.0 else 0.0
+
+        if side == "BUY":
+            if live_px <= sl_px:
+                status, live_rr = "NO (BREACHED_SL)", 0.0
+            elif live_px >= tp_px:
+                status, live_rr = "NO (PAST_TP)", 0.0
+            else:
+                live_rr = (tp_px - live_px) / max(live_px - sl_px, 1e-6)
+                if live_rr < min_rr:
+                    status = "NO (POOR_RR)"
+                elif live_px > collar:
+                    status = "CHASING"
+                else:
+                    status = "YES"
+        else:
+            if live_px >= sl_px:
+                status, live_rr = "NO (BREACHED_SL)", 0.0
+            elif live_px <= tp_px:
+                status, live_rr = "NO (PAST_TP)", 0.0
+            else:
+                live_rr = (live_px - tp_px) / max(sl_px - live_px, 1e-6)
+                if live_rr < min_rr:
+                    status = "NO (POOR_RR)"
+                elif live_px < collar:
+                    status = "CHASING"
+                else:
+                    status = "YES"
+
+        ord_row["LivePx ($)"] = round(live_px, 2)
+        ord_row["Drift (%)"] = round(drift_pct, 2)
+        ord_row["LiveRR"] = round(live_rr, 2)
+        hist_invalid = ord_row.pop("_hist_invalid", None)
+        sma200_ref = ord_row.pop("_sma200_ref", None)
+        vol_flow_bad = (str(ord_row.get("VolFlowOK", "YES")).upper() == "NO")
+        trend_bad = False
+        if sma200_ref is not None and np.isfinite(sma200_ref) and sma200_ref > 0.0:
+            trend_bad = (live_px <= sma200_ref) if side == "BUY" else (live_px >= sma200_ref)
+        if hist_invalid:
+            status = hist_invalid
+            ord_row["LiveRR"] = 0.0
+        elif status in ("YES", "CHASING") and (vol_flow_bad or trend_bad):
+            status = "NO (STALE_FLOW)"
+        ord_row["Feasible"] = status
+        if status == "YES":
+            counts["YES"] += 1
+        elif status == "CHASING":
+            counts["CHASING"] += 1
+        else:
+            counts["NO"] += 1
+
+    return {"checked": True, "feed": feed.value.upper(), "counts": dict(counts)}
 
 
 def emit_today_orders(
@@ -4108,78 +4236,346 @@ def emit_today_orders(
     enable_volume_gate: bool = DEFAULT_ENABLE_VOLUME_GATE,
     volume_gate_window: int = DEFAULT_VOLUME_GATE_WINDOW,
     volume_gate_baseline: int = DEFAULT_VOLUME_GATE_BASELINE,
+    enable_live_check: bool = True,
+    lookback_days: int = 90,
+    feasible_only: bool = False,
+    _precomputed: dict = None,
+    _requested_date: str = None,
+    _max_fallback_days: int = 252,
+    _collect_only: bool = False,
 ) -> list:
     """
     Production single-source-of-truth daily order blotter emitter.
     Evaluates signals on `as_of_date` (default: latest date in universe) through the exact
     Layers 2-6 gates used in run_portfolio_backtest, incorporating live open positions for
     concurrent slot, stop-risk heat, GICS sector, and 60-day pairwise correlation checks.
+    If 0 orders are admitted on `as_of_date`, automatically falls back to the latest prior
+    trading day with >= 1 admitted order.
     """
     if sector_map is None:
         sector_map = {}
 
-    all_dates_set = set()
-    for sdata in symbols_dict.values():
-        all_dates_set.update(str(d) for d in sdata["timestamps"])
-    sorted_dates = sorted(all_dates_set)
-    if not sorted_dates:
-        print("[INFO] No trading dates available to emit orders.")
-        return []
-
-    target_date = as_of_date.strip() if as_of_date else sorted_dates[-1]
-    if target_date not in all_dates_set:
-        prior = [d for d in sorted_dates if d <= target_date]
-        if not prior:
-            print(f"[INFO] No bar data on or before {target_date}.")
+    if _precomputed is None:
+        all_dates_set = set()
+        for sdata in symbols_dict.values():
+            all_dates_set.update(str(d) for d in sdata["timestamps"])
+        sorted_dates = sorted(all_dates_set)
+        if not sorted_dates:
+            print("[INFO] No trading dates available to emit orders.")
             return []
-        target_date = prior[-1]
 
-    (
-        sym_to_row,
-        date_to_gidx,
-        close_mat,
-        ret_mat,
-        mkt_ret,
-        mkt_index,
-        mkt_vol20,
-        mkt_sma50,
-        mkt_sma200,
-        mkt_ret20,
-    ) = build_aligned_market_matrices(symbols_dict, sorted_dates)
-    g_idx = date_to_gidx[target_date]
+        target_date = as_of_date.strip() if as_of_date else sorted_dates[-1]
+        if target_date not in all_dates_set:
+            prior = [d for d in sorted_dates if d <= target_date]
+            if not prior:
+                print(f"[INFO] No bar data on or before {target_date}.")
+                return []
+            target_date = prior[-1]
 
-    mnig4f_engine = None
-    if mnig4f_mode != "off":
-        mnig4f_engine = FourFactorMNIGEngine(
-            sym_to_row=sym_to_row,
-            ret_mat=ret_mat,
-            sector_map=sector_map,
-            window=mnig4f_window,
-        )
-    ach_osc_engine = None
-    if ach_osc_mode != "off":
-        ach_osc_engine = OscillatorACHEngine(
+        (
+            sym_to_row,
+            date_to_gidx,
+            close_mat,
+            ret_mat,
+            mkt_ret,
+            mkt_index,
+            mkt_vol20,
+            mkt_sma50,
+            mkt_sma200,
+            mkt_ret20,
+        ) = build_aligned_market_matrices(symbols_dict, sorted_dates)
+
+        mnig4f_engine = None
+        if mnig4f_mode != "off":
+            mnig4f_engine = FourFactorMNIGEngine(
+                sym_to_row=sym_to_row,
+                ret_mat=ret_mat,
+                sector_map=sector_map,
+                window=mnig4f_window,
+            )
+        ach_osc_engine = None
+        if ach_osc_mode != "off":
+            ach_osc_engine = OscillatorACHEngine(
+                symbols_dict=symbols_dict,
+                window=ach_osc_window,
+            )
+
+        kf_state = build_kalman_portfolio_state(
             symbols_dict=symbols_dict,
-            window=ach_osc_window,
+            ret_mat=ret_mat,
+            mkt_ret=mkt_ret,
+            mkt_index=mkt_index,
+            enable_kalman_sv=enable_kalman_sv,
+            kalman_sv_q=kalman_sv_q,
+            enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
+            kalman_beta_q=kalman_beta_q,
+            enable_kalman_llt_bear=enable_kalman_llt_bear,
+            kalman_llt_q_slope=kalman_llt_q_slope,
         )
+        live_open = load_live_open_positions(positions_csv)
+        _requested_date = target_date
+        _precomputed = {
+            "all_dates_set": all_dates_set,
+            "sorted_dates": sorted_dates,
+            "sym_to_row": sym_to_row,
+            "date_to_gidx": date_to_gidx,
+            "close_mat": close_mat,
+            "ret_mat": ret_mat,
+            "mkt_ret": mkt_ret,
+            "mkt_index": mkt_index,
+            "mkt_vol20": mkt_vol20,
+            "mkt_sma50": mkt_sma50,
+            "mkt_sma200": mkt_sma200,
+            "mkt_ret20": mkt_ret20,
+            "mnig4f_engine": mnig4f_engine,
+            "ach_osc_engine": ach_osc_engine,
+            "kf_state": kf_state,
+            "live_open": live_open,
+            "requested_g_idx": date_to_gidx[target_date],
+        }
+        if lookback_days and int(lookback_days) > 0:
+            req_idx = date_to_gidx[target_date]
+            lo_idx = max(0, req_idx - int(lookback_days) + 1)
+            seen_syms = set()
+            collected = []
+            for d_idx in range(req_idx, lo_idx - 1, -1):
+                eval_d = sorted_dates[d_idx]
+                day_orders = emit_today_orders(
+                    symbols_dict=symbols_dict,
+                    as_of_date=eval_d,
+                    capital=capital,
+                    peak_equity=peak_equity,
+                    positions_csv=positions_csv,
+                    sector_map=sector_map,
+                    orders_csv=None,
+                    max_position_pct=max_position_pct,
+                    max_concurrent=max_concurrent,
+                    max_daily_entries=max_daily_entries,
+                    max_portfolio_heat=max_portfolio_heat,
+                    portfolio_leverage_cap=portfolio_leverage_cap,
+                    min_abs_sum=min_abs_sum,
+                    min_filter_votes=min_filter_votes,
+                    min_window_size=min_window_size,
+                    min_horizon_vol=min_horizon_vol,
+                    apply_fees=apply_fees,
+                    slippage_bps=slippage_bps,
+                    transform_mode=transform_mode,
+                    min_r2=min_r2,
+                    max_coeff_drift=max_coeff_drift,
+                    min_pred_z=min_pred_z,
+                    require_binary_confirm=require_binary_confirm,
+                    drift_barriers=drift_barriers,
+                    barrier_mode=barrier_mode,
+                    vol_blend_alpha=vol_blend_alpha,
+                    m7_k_tp=m7_k_tp,
+                    min_price=min_price,
+                    layer2_mode=layer2_mode,
+                    l2_min_pf=l2_min_pf,
+                    enable_momentum_sleeve=enable_momentum_sleeve,
+                    mom_alloc=mom_alloc,
+                    mom_top_k=mom_top_k,
+                    mom_rebalance_days=mom_rebalance_days,
+                    mom_mode=mom_mode,
+                    enable_mr_sleeve=enable_mr_sleeve,
+                    mr_mode=mr_mode,
+                    mr_alloc=mr_alloc,
+                    mr_top_k=mr_top_k,
+                    mr_lookback=mr_lookback,
+                    mr_hold_days=mr_hold_days,
+                    mr_z_min=mr_z_min,
+                    mr_mkt_dip=mr_mkt_dip,
+                    mr_max_vol=mr_max_vol,
+                    cash_yield_mode=cash_yield_mode,
+                    cash_yield_rate=cash_yield_rate,
+                    enable_vol_target=enable_vol_target,
+                    target_vol=target_vol,
+                    vol_m_eff=vol_m_eff,
+                    risk_pct=risk_pct,
+                    max_net_exposure=max_net_exposure,
+                    max_sector_gross=max_sector_gross,
+                    max_sector_net=max_sector_net,
+                    enable_corr_throttle=enable_corr_throttle,
+                    corr_window=corr_window,
+                    corr_threshold=corr_threshold,
+                    max_corr_cluster=max_corr_cluster,
+                    enable_regime_overlay=enable_regime_overlay,
+                    enable_dd_breaker=enable_dd_breaker,
+                    dd_tier1_pct=dd_tier1_pct,
+                    dd_tier2_pct=dd_tier2_pct,
+                    enable_reversal_kinematics=enable_reversal_kinematics,
+                    reason_mode=reason_mode,
+                    require_filters=require_filters,
+                    short_regime=short_regime,
+                    long_rev_bear_gate=long_rev_bear_gate,
+                    max_stock_vol=max_stock_vol,
+                    directional_layer2=directional_layer2,
+                    allow_cold_start=allow_cold_start,
+                    mnig4f_mode=mnig4f_mode,
+                    mnig4f_window=mnig4f_window,
+                    mnig4f_high_mult=mnig4f_high_mult,
+                    mnig4f_low_mult=mnig4f_low_mult,
+                    ach_osc_mode=ach_osc_mode,
+                    ach_osc_window=ach_osc_window,
+                    ach_osc_vol_max=ach_osc_vol_max,
+                    ach_osc_rsi_max=ach_osc_rsi_max,
+                    enable_kalman_sv=enable_kalman_sv,
+                    kalman_sv_q=kalman_sv_q,
+                    enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
+                    kalman_beta_q=kalman_beta_q,
+                    enable_kalman_llt_bear=enable_kalman_llt_bear,
+                    kalman_llt_q_slope=kalman_llt_q_slope,
+                    enable_volume_gate=enable_volume_gate,
+                    volume_gate_window=volume_gate_window,
+                    volume_gate_baseline=volume_gate_baseline,
+                    enable_live_check=False,
+                    lookback_days=0,
+                    feasible_only=False,
+                    _precomputed=_precomputed,
+                    _requested_date=target_date,
+                    _collect_only=True,
+                )
+                for o in day_orders:
+                    sym = o["Symbol"]
+                    if sym in seen_syms:
+                        continue
+                    seen_syms.add(sym)
+                    o["Age (d)"] = req_idx - d_idx
+                    # Zombie-setup guard + current-bar VolFlowOK (LMSW_20 > 0 || VW_DIV_20 > 0) & SMA200 check
+                    sdata = symbols_dict.get(sym)
+                    vol_flow_ok = True
+                    sma200_ref = None
+                    if sdata is not None:
+                        t_end = sdata["ts_to_idx"].get(target_date)
+                        if t_end is None:
+                            t_end = sdata["n"] - 1
+                        side_dir = 1.0 if str(o["Side"]).upper() == "BUY" else -1.0
+                        # Current-bar VolumeGate (LMSW_20 > 0 || VW_DIV_20 > 0)
+                        lmsw_cur, vw_cur = compute_volume_gate_series(
+                            sdata["closes"], sdata.get("volumes"),
+                            window=volume_gate_window, baseline_window=volume_gate_baseline,
+                        )
+                        lv = float(lmsw_cur[t_end])
+                        wv = float(vw_cur[t_end])
+                        if np.isfinite(lv) and np.isfinite(wv):
+                            vol_flow_ok = (side_dir * lv > 0.0) or (side_dir * wv > 0.0)
+                        # Current-bar SMA200 reference for live trend check
+                        if t_end >= 50:
+                            sma200_ref = float(np.mean(sdata["closes"][max(0, t_end - 199) : t_end + 1]))
+                        if d_idx < req_idx:
+                            t_ord = sdata["ts_to_idx"].get(eval_d)
+                            if t_ord is not None and t_ord + 1 <= t_end:
+                                hi_seg = sdata["highs"][t_ord + 1 : t_end + 1]
+                                lo_seg = sdata["lows"][t_ord + 1 : t_end + 1]
+                                tp_v = float(o["TP ($)"])
+                                sl_v = float(o["SL ($)"])
+                                if side_dir > 0.0:
+                                    if len(lo_seg) > 0 and float(np.nanmin(lo_seg)) <= sl_v:
+                                        o["_hist_invalid"] = "NO (HIST_SL)"
+                                    elif len(hi_seg) > 0 and float(np.nanmax(hi_seg)) >= tp_v:
+                                        o["_hist_invalid"] = "NO (HIST_TP)"
+                                else:
+                                    if len(hi_seg) > 0 and float(np.nanmax(hi_seg)) >= sl_v:
+                                        o["_hist_invalid"] = "NO (HIST_SL)"
+                                    elif len(lo_seg) > 0 and float(np.nanmin(lo_seg)) <= tp_v:
+                                        o["_hist_invalid"] = "NO (HIST_TP)"
+                    o["VolFlowOK"] = "YES" if vol_flow_ok else "NO"
+                    if sma200_ref is not None:
+                        o["_sma200_ref"] = sma200_ref
+                    collected.append(o)
 
-    kf_state = build_kalman_portfolio_state(
-        symbols_dict=symbols_dict,
-        ret_mat=ret_mat,
-        mkt_ret=mkt_ret,
-        mkt_index=mkt_index,
-        enable_kalman_sv=enable_kalman_sv,
-        kalman_sv_q=kalman_sv_q,
-        enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
-        kalman_beta_q=kalman_beta_q,
-        enable_kalman_llt_bear=enable_kalman_llt_bear,
-        kalman_llt_q_slope=kalman_llt_q_slope,
-    )
+            live_status = None
+            if collected and enable_live_check:
+                live_status = annotate_orders_live_feasibility(collected, min_rr=MIN_RR_RATIO)
+            for o in collected:
+                # If live check didn't run, still surface any historical SL/TP or stale flow invalidation cleanly
+                hi_inv = o.pop("_hist_invalid", None)
+                sma_ref = o.pop("_sma200_ref", None)
+                if "Feasible" not in o:
+                    if hi_inv:
+                        o["Feasible"] = hi_inv
+                    elif o.get("VolFlowOK") == "NO":
+                        o["Feasible"] = "NO (STALE_FLOW)"
+                    elif sma_ref is not None:
+                        sd_c = symbols_dict.get(o["Symbol"])
+                        if sd_c is not None:
+                            c_last = float(sd_c["closes"][-1])
+                            is_buy = str(o["Side"]).upper() == "BUY"
+                            if (is_buy and c_last <= sma_ref) or ((not is_buy) and c_last >= sma_ref):
+                                o["Feasible"] = "NO (STALE_FLOW)"
+
+            def _feas_sort_key(row):
+                f = str(row.get("Feasible", ""))
+                tier = 0 if f == "YES" else (1 if f == "CHASING" else (2 if f.startswith("UNKNOWN") else 3))
+                return (tier, int(row.get("Age (d)", 0)), -float(row.get("Score", 0.0)))
+
+            collected.sort(key=_feas_sort_key)
+            if feasible_only:
+                collected = [o for o in collected if o.get("Feasible") in ("YES", "CHASING")]
+            for idx_r, o in enumerate(collected, 1):
+                o["Rank"] = idx_r
+
+            start_d = sorted_dates[lo_idx]
+            print("\n" + "=" * 125)
+            print(
+                f"  PRODUCTION ORDER FEASIBILITY SCAN — Window: {start_d} -> {target_date} ({req_idx - lo_idx + 1} trading days)  "
+                f"(Unique Symbols: {len(collected)})"
+            )
+            print("=" * 125)
+            if collected:
+                df_ord = pd.DataFrame(collected)
+                print(df_ord.to_string(index=False))
+                if live_status is not None:
+                    if live_status.get("checked"):
+                        c = live_status["counts"]
+                        print(
+                            f"\n[LIVE] Alpaca Feasibility ({live_status['feed']}): "
+                            f"{c.get('YES', 0)} YES | {c.get('CHASING', 0)} CHASING | "
+                            f"{c.get('NO', 0)} NO | {c.get('UNKNOWN', 0)} UNKNOWN"
+                        )
+                    elif live_status.get("reason") not in ("keys_not_set", "no_orders"):
+                        print(f"\n[WARN] Live Alpaca feasibility check skipped ({live_status['reason']}).")
+                if orders_csv:
+                    out_ord = Path(orders_csv)
+                    out_ord.parent.mkdir(parents=True, exist_ok=True)
+                    df_ord.to_csv(out_ord, index=False)
+                    print(f"[INFO] Emitted {len(collected)} order(s) to {orders_csv}.")
+            else:
+                print(f"  [INFO] 0 feasible orders found in {start_d} -> {target_date}.")
+                if orders_csv:
+                    out_ord = Path(orders_csv)
+                    out_ord.parent.mkdir(parents=True, exist_ok=True)
+                    pd.DataFrame(columns=[
+                        "Rank", "Sleeve", "Date", "Age (d)", "Symbol", "Side", "Qty", "OrderType",
+                        "LimitCollar ($)", "RefClose ($)", "TP ($)", "SL ($)", "R/R", "Risk ($)",
+                        "Notional ($)", "Score", "BestFilter", "Reason", "L2Tier", "L2N", "L2PF",
+                        "Vol20 (%)", "Sector", "OpenGuard", "LivePx ($)", "Drift (%)", "LiveRR", "Feasible",
+                    ]).to_csv(out_ord, index=False)
+                    print(f"[INFO] Wrote empty order blotter header to {orders_csv}.")
+            print("=" * 125 + "\n")
+            return collected
+    else:
+        all_dates_set = _precomputed["all_dates_set"]
+        sorted_dates = _precomputed["sorted_dates"]
+        sym_to_row = _precomputed["sym_to_row"]
+        date_to_gidx = _precomputed["date_to_gidx"]
+        close_mat = _precomputed["close_mat"]
+        ret_mat = _precomputed["ret_mat"]
+        mkt_ret = _precomputed["mkt_ret"]
+        mkt_index = _precomputed["mkt_index"]
+        mkt_vol20 = _precomputed["mkt_vol20"]
+        mkt_sma50 = _precomputed["mkt_sma50"]
+        mkt_sma200 = _precomputed["mkt_sma200"]
+        mkt_ret20 = _precomputed["mkt_ret20"]
+        mnig4f_engine = _precomputed["mnig4f_engine"]
+        ach_osc_engine = _precomputed["ach_osc_engine"]
+        kf_state = _precomputed["kf_state"]
+        live_open = _precomputed["live_open"]
+        target_date = as_of_date
+
+    g_idx = date_to_gidx[target_date]
     kf_sv_vol_map = kf_state["sv_vol_map"]
     kf_beta_filt = kf_state["beta_filt"]
     kf_llt_bear_mask = kf_state["llt_bear_mask"]
-
-    live_open = load_live_open_positions(positions_csv)
     open_positions = []
     open_syms = set()
     gross_long_val = 0.0
@@ -4938,9 +5334,117 @@ def emit_today_orders(
                 sector_net[sec] += pos_cost
             mr_emitted += 1
 
+    if _collect_only:
+        return admitted
+
+    # If 0 orders were admitted on target_date, walk back to the latest prior day with >= 1 order
+    requested_g_idx = _precomputed["requested_g_idx"]
+    if not admitted and g_idx > 0 and (requested_g_idx - g_idx) < _max_fallback_days:
+        return emit_today_orders(
+            symbols_dict=symbols_dict,
+            as_of_date=sorted_dates[g_idx - 1],
+            capital=capital,
+            peak_equity=peak_equity,
+            positions_csv=positions_csv,
+            sector_map=sector_map,
+            orders_csv=orders_csv,
+            max_position_pct=max_position_pct,
+            max_concurrent=max_concurrent,
+            max_daily_entries=max_daily_entries,
+            max_portfolio_heat=max_portfolio_heat,
+            portfolio_leverage_cap=portfolio_leverage_cap,
+            min_abs_sum=min_abs_sum,
+            min_filter_votes=min_filter_votes,
+            min_window_size=min_window_size,
+            min_horizon_vol=min_horizon_vol,
+            apply_fees=apply_fees,
+            slippage_bps=slippage_bps,
+            transform_mode=transform_mode,
+            min_r2=min_r2,
+            max_coeff_drift=max_coeff_drift,
+            min_pred_z=min_pred_z,
+            require_binary_confirm=require_binary_confirm,
+            drift_barriers=drift_barriers,
+            barrier_mode=barrier_mode,
+            vol_blend_alpha=vol_blend_alpha,
+            m7_k_tp=m7_k_tp,
+            min_price=min_price,
+            layer2_mode=layer2_mode,
+            l2_min_pf=l2_min_pf,
+            enable_momentum_sleeve=enable_momentum_sleeve,
+            mom_alloc=mom_alloc,
+            mom_top_k=mom_top_k,
+            mom_rebalance_days=mom_rebalance_days,
+            mom_mode=mom_mode,
+            enable_mr_sleeve=enable_mr_sleeve,
+            mr_mode=mr_mode,
+            mr_alloc=mr_alloc,
+            mr_top_k=mr_top_k,
+            mr_lookback=mr_lookback,
+            mr_hold_days=mr_hold_days,
+            mr_z_min=mr_z_min,
+            mr_mkt_dip=mr_mkt_dip,
+            mr_max_vol=mr_max_vol,
+            cash_yield_mode=cash_yield_mode,
+            cash_yield_rate=cash_yield_rate,
+            enable_vol_target=enable_vol_target,
+            target_vol=target_vol,
+            vol_m_eff=vol_m_eff,
+            risk_pct=risk_pct,
+            max_net_exposure=max_net_exposure,
+            max_sector_gross=max_sector_gross,
+            max_sector_net=max_sector_net,
+            enable_corr_throttle=enable_corr_throttle,
+            corr_window=corr_window,
+            corr_threshold=corr_threshold,
+            max_corr_cluster=max_corr_cluster,
+            enable_regime_overlay=enable_regime_overlay,
+            enable_dd_breaker=enable_dd_breaker,
+            dd_tier1_pct=dd_tier1_pct,
+            dd_tier2_pct=dd_tier2_pct,
+            enable_reversal_kinematics=enable_reversal_kinematics,
+            reason_mode=reason_mode,
+            require_filters=require_filters,
+            short_regime=short_regime,
+            long_rev_bear_gate=long_rev_bear_gate,
+            max_stock_vol=max_stock_vol,
+            directional_layer2=directional_layer2,
+            allow_cold_start=allow_cold_start,
+            mnig4f_mode=mnig4f_mode,
+            mnig4f_window=mnig4f_window,
+            mnig4f_high_mult=mnig4f_high_mult,
+            mnig4f_low_mult=mnig4f_low_mult,
+            ach_osc_mode=ach_osc_mode,
+            ach_osc_window=ach_osc_window,
+            ach_osc_vol_max=ach_osc_vol_max,
+            ach_osc_rsi_max=ach_osc_rsi_max,
+            enable_kalman_sv=enable_kalman_sv,
+            kalman_sv_q=kalman_sv_q,
+            enable_kalman_tvp_beta_mr=enable_kalman_tvp_beta_mr,
+            kalman_beta_q=kalman_beta_q,
+            enable_kalman_llt_bear=enable_kalman_llt_bear,
+            kalman_llt_q_slope=kalman_llt_q_slope,
+            enable_volume_gate=enable_volume_gate,
+            volume_gate_window=volume_gate_window,
+            volume_gate_baseline=volume_gate_baseline,
+            enable_live_check=enable_live_check,
+            _precomputed=_precomputed,
+            _requested_date=_requested_date,
+            _max_fallback_days=_max_fallback_days,
+        )
+
+    live_status = None
+    if admitted and enable_live_check:
+        live_status = annotate_orders_live_feasibility(admitted, min_rr=MIN_RR_RATIO)
+
+    fallback_note = (
+        f"  [Fallback from {_requested_date}: 0 orders on {_requested_date}]"
+        if (_requested_date and target_date != _requested_date)
+        else ""
+    )
     print("\n" + "=" * 125)
     print(
-        f"  PRODUCTION DAILY ORDER BLOTTER — Decision Close: {target_date}  "
+        f"  PRODUCTION DAILY ORDER BLOTTER — Decision Close: {target_date}{fallback_note}  "
         f"(Execute Core Session 9:31 AM ET, extended_hours=False)"
     )
     mkt_regime_lbl = (
@@ -4960,11 +5464,21 @@ def emit_today_orders(
     if admitted:
         df_ord = pd.DataFrame(admitted)
         print(df_ord.to_string(index=False))
+        if live_status is not None:
+            if live_status.get("checked"):
+                c = live_status["counts"]
+                print(
+                    f"\n[LIVE] Alpaca Feasibility ({live_status['feed']}): "
+                    f"{c.get('YES', 0)} YES | {c.get('CHASING', 0)} CHASING | "
+                    f"{c.get('NO', 0)} NO | {c.get('UNKNOWN', 0)} UNKNOWN"
+                )
+            elif live_status.get("reason") not in ("keys_not_set", "no_orders"):
+                print(f"\n[WARN] Live Alpaca feasibility check skipped ({live_status['reason']}).")
         if orders_csv:
             out_ord = Path(orders_csv)
             out_ord.parent.mkdir(parents=True, exist_ok=True)
             df_ord.to_csv(out_ord, index=False)
-            print(f"\n[INFO] Emitted {len(admitted)} order(s) to {orders_csv}.")
+            print(f"[INFO] Emitted {len(admitted)} order(s) to {orders_csv}.")
     else:
         print(f"  [INFO] 0 orders admitted on {target_date} (qualified pre-throttle: {len(evaluated)}).")
         if orders_csv:
@@ -5456,6 +5970,9 @@ def main():
             enable_volume_gate=args.enable_volume_gate,
             volume_gate_window=args.volume_gate_window,
             volume_gate_baseline=args.volume_gate_baseline,
+            enable_live_check=args.enable_live_check,
+            lookback_days=args.lookback_days,
+            feasible_only=args.feasible_only,
         )
         return
 
